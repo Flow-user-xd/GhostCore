@@ -1,0 +1,321 @@
+/* GhostCore mismatch probe. Runs like a website would: no automation attached, results POSTed to /report.
+   Collects signals from the main page, same-origin iframe (appended and read synchronously), sandboxed iframe, srcdoc iframe,
+   blob/data iframes, window.open popup, dedicated worker, shared worker and service worker, then a few coherence checks. */
+(async function () {
+  const out = { main: {}, ctx: {}, canvas: {}, media: {}, geom: {}, net: {}, ch: {} };
+  const T = (f, d) => { try { const v = f(); return v === undefined ? null : v; } catch (e) { return d === undefined ? 'ERR:' + e.message : d; } };
+  const TA = async (f, d) => { try { const v = await f(); return v === undefined ? null : v; } catch (e) { return d === undefined ? 'ERR:' + e.message : d; } };
+
+  // ---------- core identity as read from one window/worker global ----------
+  function ident(g) {
+    const n = g.navigator, r = {};
+    r.ua = T(() => n.userAgent); r.platform = T(() => n.platform); r.vendor = T(() => n.vendor);
+    r.lang = T(() => n.language); r.langs = T(() => Array.from(n.languages));
+    r.cores = T(() => n.hardwareConcurrency); r.mem = T(() => n.deviceMemory);
+    r.webdriver = T(() => n.webdriver);
+    r.tz = T(() => new g.Intl.DateTimeFormat().resolvedOptions().timeZone);
+    r.locale = T(() => new g.Intl.DateTimeFormat().resolvedOptions().locale);
+    r.off = T(() => new g.Date(2026, 6, 1, 12).getTimezoneOffset());
+    r.offW = T(() => new g.Date(2026, 0, 1, 12).getTimezoneOffset());
+    r.touch = T(() => n.maxTouchPoints);
+    r.uadBrands = T(() => n.userAgentData && n.userAgentData.brands.map(b => b.brand + '/' + b.version).join(', '));
+    r.uadPlatform = T(() => n.userAgentData && n.userAgentData.platform);
+    r.uadMobile = T(() => n.userAgentData && n.userAgentData.mobile);
+    r.ownNavKeys = T(() => Object.getOwnPropertyNames(n).join(','));
+    // how many WebRTC names (RTCPeerConnection, RTCDataChannel, ...) this global holds: 24 in a Chrome page, 5 in a worker, 0 when WebRTC is switched off
+    r.rtcNames = T(() => Object.getOwnPropertyNames(g).filter(x => /^(webkitRTC|RTC)/.test(x)).length);
+    return r;
+  }
+  out.main = ident(window);
+
+  // ---------- other contexts, read the moment they exist ----------
+  const ctx = {};
+  try { const f = document.createElement('iframe'); document.body.appendChild(f); ctx.iframe_sync = ident(f.contentWindow); } catch (e) { ctx.iframe_sync = 'ERR:' + e.message; }
+  try { const f = document.createElement('iframe'); f.setAttribute('sandbox', 'allow-scripts allow-same-origin'); f.srcdoc = '<p>x</p>'; document.body.appendChild(f);
+        await new Promise(r => { f.onload = r; setTimeout(r, 1500); }); ctx.iframe_srcdoc_sandbox = ident(f.contentWindow); } catch (e) { ctx.iframe_srcdoc_sandbox = 'ERR:' + e.message; }
+  try { const f = document.createElement('iframe'); f.setAttribute('sandbox', 'allow-scripts'); f.srcdoc = '<script>parent.postMessage({sb:(function(){const n=navigator;return {ua:n.userAgent,platform:n.platform,cores:n.hardwareConcurrency,tz:Intl.DateTimeFormat().resolvedOptions().timeZone,webdriver:n.webdriver,langs:Array.from(n.languages),lang:n.language,uadBrands:n.userAgentData&&n.userAgentData.brands.map(b=>b.brand+"/"+b.version).join(", "),ownNavKeys:Object.getOwnPropertyNames(n).join(","),vendor:n.vendor,mem:n.deviceMemory,rtcNames:Object.getOwnPropertyNames(window).filter(function(x){return /^(webkitRTC|RTC)/.test(x)}).length}})()},"*")<\/script>';
+        const p = new Promise(r => { window.addEventListener('message', e => { if (e.data && e.data.sb) r(e.data.sb); }); setTimeout(() => r('timeout'), 3000); });
+        document.body.appendChild(f); ctx.iframe_sandbox_opaque = await p; } catch (e) { ctx.iframe_sandbox_opaque = 'ERR:' + e.message; }
+  try { const f = document.createElement('iframe'); f.src = 'about:blank'; document.body.appendChild(f); const w = f.contentWindow; w.document.open(); w.document.write('<b>x</b>'); w.document.close(); ctx.iframe_blank_written = ident(w); } catch (e) { ctx.iframe_blank_written = 'ERR:' + e.message; }
+  try { const b = new Blob(['<script>parent.postMessage({bl:(function(){const n=navigator;return {ua:n.userAgent,platform:n.platform,cores:n.hardwareConcurrency,tz:Intl.DateTimeFormat().resolvedOptions().timeZone,webdriver:n.webdriver,langs:Array.from(n.languages),uadBrands:n.userAgentData&&n.userAgentData.brands.map(b=>b.brand+"/"+b.version).join(", "),rtcNames:Object.getOwnPropertyNames(window).filter(function(x){return /^(webkitRTC|RTC)/.test(x)}).length}})()},"*")<\/script>'], { type: 'text/html' });
+        const f = document.createElement('iframe'); f.src = URL.createObjectURL(b); const p = new Promise(r => { window.addEventListener('message', e => { if (e.data && e.data.bl) r(e.data.bl); }); setTimeout(() => r('timeout'), 3000); });
+        document.body.appendChild(f); ctx.iframe_blob = await p; } catch (e) { ctx.iframe_blob = 'ERR:' + e.message; }
+  try { const w = window.open('about:blank', '_blank', 'width=300,height=200'); if (w) { ctx.popup_blank = ident(w); w.close(); } else ctx.popup_blank = 'blocked'; } catch (e) { ctx.popup_blank = 'ERR:' + e.message; }
+  async function viaWorker(make) {
+    return await new Promise(res => { let w; try { w = make(); } catch (e) { return res('ERR:' + e.message); } const to = setTimeout(() => res('timeout'), 4000);
+      const h = e => { clearTimeout(to); res(e.data); }; (w.port || w).onmessage = h; (w.port || w).onerror = e => res('ERR'); if (w.port) w.port.start(); (w.port || w).postMessage('go'); });
+  }
+  const wsrc = `(${function () {
+    function id(g) { const n = g.navigator, r = {}; const T = f => { try { return f(); } catch (e) { return 'ERR:' + e.message; } };
+      r.ua = n.userAgent; r.platform = n.platform; r.cores = n.hardwareConcurrency; r.mem = n.deviceMemory; r.webdriver = n.webdriver; r.lang = n.language; r.langs = Array.from(n.languages);
+      r.tz = Intl.DateTimeFormat().resolvedOptions().timeZone; r.locale = Intl.DateTimeFormat().resolvedOptions().locale; r.off = new Date(2026, 6, 1, 12).getTimezoneOffset();
+      r.uadBrands = T(() => n.userAgentData && n.userAgentData.brands.map(b => b.brand + '/' + b.version).join(', '));
+      r.uadPlatform = T(() => n.userAgentData && n.userAgentData.platform);
+      r.ownNavKeys = Object.getOwnPropertyNames(n).join(',');
+      r.rtcNames = Object.getOwnPropertyNames(g).filter(function (x) { return /^(webkitRTC|RTC)/.test(x); }).length;
+      try { const oc = new OffscreenCanvas(200, 120), ox = oc.getContext('2d'); const g2 = ox.createLinearGradient(0, 0, 200, 0); g2.addColorStop(0, '#f60'); g2.addColorStop(1, '#09f'); ox.fillStyle = g2; ox.fillRect(0, 0, 200, 120); ox.font = '18px Arial'; ox.fillStyle = '#222'; ox.fillText('Cwm fjordbank glyphs vext quiz', 8, 40);
+        r.canvasHash = Array.from(ox.getImageData(0, 0, 200, 120).data.slice(0, 4000)).reduce((a, b) => (a * 31 + b) >>> 0, 7);
+        ox.font = '16px Arial'; r.mtWidth = ox.measureText('Cwm fjordbank glyphs vext quiz').width; r.mtOwnWidth = !!Object.getOwnPropertyDescriptor(ox.measureText('x'), 'width'); } catch (e) { r.canvasHash = 'ERR:' + e.message; }
+      try { const g = typeof navigator.gpu !== 'undefined'; r.hasGpu = g; if (g) { const a = self.__a = null; } } catch (e) {}
+      try { const c = new OffscreenCanvas(16, 16), gl = c.getContext('webgl'); const e = gl.getExtension('WEBGL_debug_renderer_info');
+        r.glVendor = gl.getParameter(e.UNMASKED_VENDOR_WEBGL); r.glRenderer = gl.getParameter(e.UNMASKED_RENDERER_WEBGL);
+        r.glMaxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE); r.glExt = (gl.getSupportedExtensions() || []).length; } catch (e) { r.gl = 'ERR:' + e.message; }
+      return r; }
+    const h = async e => { try { const r = id(self); try { if (navigator.gpu) { const a = await navigator.gpu.requestAdapter(); if (a) { const i = a.info; r.gpuVendor = i.vendor; r.gpuArch = i.architecture; r.gpuDevice = i.device; } } } catch (x) { r.gpuErr = x.message; } postMessage(r); } catch (x) { postMessage('ERR:' + x.message); } };
+    if (typeof onconnect !== 'undefined' || typeof SharedWorkerGlobalScope !== 'undefined') { self.onconnect = e => { const p = e.ports[0]; p.onmessage = () => p.postMessage(id(self)); p.start(); }; } else { self.onmessage = h; }
+  }.toString()})()`;
+  ctx.worker = await viaWorker(() => new Worker(URL.createObjectURL(new Blob([wsrc], { type: 'text/javascript' }))));
+  ctx.worker_dataurl_module = await viaWorker(() => new Worker('data:text/javascript,' + encodeURIComponent(wsrc)));
+  ctx.shared = await viaWorker(() => new SharedWorker(URL.createObjectURL(new Blob([wsrc], { type: 'text/javascript' }))));
+  // Service worker, timed like the official CreepJS asks it (register, then wait for the first answer; CreepJS gives up after 4 s and falls back to a
+  // shared worker).  `cold` = no worker of this scope existed before, i.e. this is a real first start.  (Fix 19, 2026-12-07: before it a service worker of a
+  // profile started about 8 s late because the DevTools supervisor configured it before resuming it; `ready` has no time limit here, so only the timing shows it.)
+  try { const known = await navigator.serviceWorker.getRegistration('/'); const cold = !(known && known.active); const t0 = performance.now();
+        const reg = await navigator.serviceWorker.register('/sw.js'); const t1 = performance.now(); await navigator.serviceWorker.ready; const t2 = performance.now(); const sw = reg.active;
+        ctx.service = await new Promise(res => { const to = setTimeout(() => res('timeout'), 4000); navigator.serviceWorker.onmessage = e => { clearTimeout(to); res(e.data); }; sw.postMessage('go'); });
+        const t3 = performance.now(); out.serviceStart = { cold, registerMs: Math.round(t1 - t0), readyMs: Math.round(t2 - t0), replyMs: Math.round(t3 - t0), scope: ctx.service && ctx.service.scope }; } catch (e) { ctx.service = 'ERR:' + e.message; }
+  out.ctx = ctx;
+
+  // ---------- native-ness of things a patch tends to touch ----------
+  out.seams = {
+    webdriverDesc: T(() => { const d = Object.getOwnPropertyDescriptor(Navigator.prototype, 'webdriver'); return d ? { acc: !!d.get, enum: d.enumerable, cfg: d.configurable, getStr: Function.prototype.toString.call(d.get), getName: d.get.name } : null; }),
+    hasChrome: T(() => typeof window.chrome), chromeKeys: T(() => Object.keys(window.chrome || {}).join(',')),
+    plugins: T(() => Array.from(navigator.plugins).map(p => p.name).join('|')), pdf: T(() => navigator.pdfViewerEnabled),
+    nativeToStringNav: T(() => Function.prototype.toString.call(Object.getOwnPropertyDescriptor(Navigator.prototype, 'userAgent').get)),
+    // what a pristine toString (the one of an empty iframe, which is what CreepJS uses) prints for functions the page script replaced
+    freshFrame: T(() => { const f = document.createElement('iframe'); document.body.appendChild(f); const p = f.contentWindow.Function.prototype.toString; const gg = (pr, n) => Object.getOwnPropertyDescriptor(pr, n).get;
+      const subs = { toDataURL: HTMLCanvasElement.prototype.toDataURL, getImageData: CanvasRenderingContext2D.prototype.getImageData, getChannelData: AudioBuffer.prototype.getChannelData, copyToChannel: AudioBuffer.prototype.copyToChannel,
+        hardwareConcurrency: gg(Navigator.prototype, 'hardwareConcurrency'), platform: gg(Navigator.prototype, 'platform'), userAgent: gg(Navigator.prototype, 'userAgent'), plugins: gg(Navigator.prototype, 'plugins'),
+        screenWidth: gg(Screen.prototype, 'width'), toString: Function.prototype.toString, getParameter: WebGLRenderingContext.prototype.getParameter };
+      const r = {}; for (const k in subs) r[k] = p.call(subs[k]); f.remove(); return r; }),
+    pluginValuesOk: T(() => Array.from(navigator.plugins).every(pl => Object.values(pl).length > 0 && Object.values(pl).every(v => Object.getPrototypeOf(v).constructor.name === 'MimeType'))),
+    mimeTypes: T(() => Array.from(navigator.mimeTypes).map(m => m.type).join('|')),
+    stackHasExt: T(() => { try { null.x } catch (e) { return /chrome-extension:/.test(e.stack); } }),
+    resEntriesExt: T(() => performance.getEntriesByType('resource').filter(e => e.name.startsWith('chrome-extension')).length),
+  };
+
+  // ---------- canvas coherence ----------
+  const cv = {};
+  function mk(w, h) { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; }
+  { // solid fill must read back exactly
+    const c = mk(64, 64), x = c.getContext('2d'); x.fillStyle = 'rgb(100,150,200)'; x.fillRect(0, 0, 64, 64);
+    const d = x.getImageData(0, 0, 64, 64).data; let bad = 0; for (let i = 0; i < d.length; i += 4) if (d[i] !== 100 || d[i + 1] !== 150 || d[i + 2] !== 200 || d[i + 3] !== 255) bad++;
+    cv.solidBadPixels = bad; cv.solidTotal = 64 * 64;
+  }
+  { // Pixelscan's mandatory "canvas noise" test: 14 solid colour blocks (5x5) drawn, sent through toDataURL, loaded as an image, drawn on a
+    // second canvas and read back; every pixel of every block must be the drawn colour (the same test is run twice and must agree).
+    const cols = [[255,0,0],[0,255,0],[0,0,255],[255,255,0],[255,0,255],[0,255,255],[1,1,1],[254,254,254],[0,0,0],[51,51,51],[102,102,102],[153,153,153],[204,204,204],[255,255,255]];
+    const run = async () => {
+      const c = mk(70, 5), x = c.getContext('2d');
+      cols.forEach((v, n) => { x.fillStyle = '#' + v.map(q => q.toString(16).padStart(2, '0')).join(''); x.fillRect(5 * n, 0, 5 * (n + 1), 5); });
+      const url = c.toDataURL(); const img = new Image(); img.src = url; await img.decode().catch(() => 0);
+      const c2 = mk(70, 5), x2 = c2.getContext('2d'); x2.drawImage(img, 0, 0); const d = x2.getImageData(0, 0, 70, 5).data; let bad = 0;
+      cols.forEach((v, n) => { for (let yy = 0; yy < 5; yy++) for (let xx = 0; xx < 5; xx++) { const o = (yy * 70 + 5 * n + xx) * 4; if (d[o] !== v[0] || d[o + 1] !== v[1] || d[o + 2] !== v[2] || d[o + 3] !== 255) bad++; } });
+      return { bad, url };
+    };
+    const a = await run(), b = await run(); cv.colourBlocksBad = a.bad + b.bad; cv.colourBlocksSame = a.url === b.url;
+  }
+  { // roi vs full read
+    const c = mk(200, 120), x = c.getContext('2d'); const g = x.createLinearGradient(0, 0, 200, 0); g.addColorStop(0, '#f60'); g.addColorStop(1, '#09f'); x.fillStyle = g; x.fillRect(0, 0, 200, 120);
+    x.font = '18px Arial'; x.fillStyle = '#222'; x.fillText('Cwm fjordbank glyphs vext quiz', 8, 40);
+    const full = x.getImageData(0, 0, 200, 120).data, roi = x.getImageData(37, 21, 53, 29).data; let diff = 0, tot = 0;
+    for (let yy = 0; yy < 29; yy++) for (let xx = 0; xx < 53; xx++) { const a = ((21 + yy) * 200 + 37 + xx) * 4, b = (yy * 53 + xx) * 4; tot++; if (full[a] !== roi[b] || full[a + 1] !== roi[b + 1] || full[a + 2] !== roi[b + 2]) diff++; }
+    cv.roiDiffPixels = diff; cv.roiTotal = tot;
+    const f2 = x.getImageData(0, 0, 200, 120).data; let rep = 0; for (let i = 0; i < full.length; i++) if (full[i] !== f2[i]) rep++; cv.repeatDiffBytes = rep;
+    // toDataURL vs getImageData (decode the png in a clean canvas)
+    const url = c.toDataURL('image/png'); const img = new Image(); img.src = url; await img.decode().catch(() => 0);
+    const c2 = mk(200, 120), x2 = c2.getContext('2d'); x2.drawImage(img, 0, 0); const dec = x2.getImageData(0, 0, 200, 120).data; let dd = 0; for (let i = 0; i < full.length; i++) if (Math.abs(full[i] - dec[i]) > 0) dd++; cv.dataUrlVsGetImageDataBytes = dd;
+    // toBlob vs toDataURL
+    const blob = await new Promise(r => c.toBlob(r, 'image/png')); const bu = await new Promise(r => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(blob); }); cv.blobEqualsDataUrl = (bu === url);
+    // offscreen canvas with the same drawing
+    try { const oc = new OffscreenCanvas(200, 120), ox = oc.getContext('2d'); const g2 = ox.createLinearGradient(0, 0, 200, 0); g2.addColorStop(0, '#f60'); g2.addColorStop(1, '#09f'); ox.fillStyle = g2; ox.fillRect(0, 0, 200, 120); ox.font = '18px Arial'; ox.fillStyle = '#222'; ox.fillText('Cwm fjordbank glyphs vext quiz', 8, 40);
+      const od = ox.getImageData(0, 0, 200, 120).data; let o = 0; for (let i = 0; i < full.length; i++) if (full[i] !== od[i]) o++; cv.offscreenVsMainBytes = o; } catch (e) { cv.offscreen = 'ERR:' + e.message; }
+    cv.mainHash = Array.from(full.slice(0, 4000)).reduce((a, b) => (a * 31 + b) >>> 0, 7);
+  }
+  { // webgl solid clear + readPixels
+    try { const c = mk(32, 32), gl = c.getContext('webgl'); gl.clearColor(0.4, 0.6, 0.8, 1); gl.clear(gl.COLOR_BUFFER_BIT); const px = new Uint8Array(32 * 32 * 4); gl.readPixels(0, 0, 32, 32, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      const set = new Set(); for (let i = 0; i < px.length; i += 4) set.add(px[i] + ',' + px[i + 1] + ',' + px[i + 2] + ',' + px[i + 3]); cv.glSolidDistinct = set.size; cv.glSolidSample = Array.from(set).slice(0, 3).join(' | ');
+      const e = gl.getExtension('WEBGL_debug_renderer_info'); cv.glVendor = gl.getParameter(e.UNMASKED_VENDOR_WEBGL); cv.glRenderer = gl.getParameter(e.UNMASKED_RENDERER_WEBGL);
+      cv.glMaxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE); cv.glExt = (gl.getSupportedExtensions() || []).length; cv.glVendorPlain = gl.getParameter(gl.VENDOR); cv.glRendererPlain = gl.getParameter(gl.RENDERER); cv.glVersion = gl.getParameter(gl.VERSION);
+      cv.glPrecision = (() => { const p = gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT); return p.rangeMin + '/' + p.rangeMax + '/' + p.precision; })();
+      cv.glMaxVP = Array.from(gl.getParameter(gl.MAX_VIEWPORT_DIMS)).join('x'); cv.glLineW = Array.from(gl.getParameter(gl.ALIASED_LINE_WIDTH_RANGE)).join('-');
+    } catch (e) { cv.gl = 'ERR:' + e.message; }
+  }
+  out.canvas = cv;
+
+  // ---------- WebGPU ----------
+  out.gpu = await TA(async () => { if (!navigator.gpu) return 'no navigator.gpu'; const a = await navigator.gpu.requestAdapter(); if (!a) return 'no adapter'; const i = a.info || (a.requestAdapterInfo && await a.requestAdapterInfo()) || {};
+    return { vendor: i.vendor, arch: i.architecture, device: i.device, desc: i.description, maxTex2D: a.limits.maxTextureDimension2D, maxBuf: String(a.limits.maxBufferSize), feats: a.features.size }; });
+
+  // ---------- media / codecs / DRM / speech ----------
+  const v = document.createElement('video'), au = document.createElement('audio');
+  out.media = {
+    h264: T(() => v.canPlayType('video/mp4; codecs="avc1.42E01E"')), aac: T(() => au.canPlayType('audio/mp4; codecs="mp4a.40.2"')), mp3: T(() => au.canPlayType('audio/mpeg')),
+    vp9: T(() => v.canPlayType('video/webm; codecs="vp9"')), av1: T(() => v.canPlayType('video/mp4; codecs="av01.0.05M.08"')), hevc: T(() => v.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"')),
+    msH264: T(() => MediaSource.isTypeSupported('video/mp4; codecs="avc1.42E01E"')),
+    widevine: await TA(async () => { try { const a = await navigator.requestMediaKeySystemAccess('com.widevine.alpha', [{ initDataTypes: ['cenc'], videoCapabilities: [{ contentType: 'video/mp4; codecs="avc1.42E01E"' }] }]); return 'yes'; } catch (e) { return 'no:' + (e.name || e.message); } }),
+    voices: await TA(async () => { const s = speechSynthesis; let vs = s.getVoices(); if (!vs.length) await new Promise(r => { s.onvoiceschanged = r; setTimeout(r, 1500); }); vs = s.getVoices(); return vs.length + ':' + vs.slice(0, 3).map(x => x.name).join('|'); }),
+    mediaDevices: await TA(async () => { const d = await navigator.mediaDevices.enumerateDevices(); return d.map(x => x.kind).join(','); }),
+  };
+
+  // ---------- geometry coherence ----------
+  const mq = q => T(() => matchMedia(q).matches);
+  out.geom = {
+    screen: [screen.width, screen.height, screen.availWidth, screen.availHeight, screen.colorDepth, screen.pixelDepth].join('x'),
+    inner: innerWidth + 'x' + innerHeight, outer: outerWidth + 'x' + outerHeight, dpr: devicePixelRatio, screenXY: screenX + ',' + screenY, screenLeftTop: [screen.availLeft, screen.availTop].join(','),
+    vv: T(() => visualViewport.width + 'x' + visualViewport.height + '@' + visualViewport.scale), clientW: document.documentElement.clientWidth, scrollbarW: innerWidth - document.documentElement.clientWidth,
+    mqDeviceW: mq(`(device-width: ${screen.width}px)`), mqDeviceH: mq(`(device-height: ${screen.height}px)`), mqRes: mq(`(resolution: ${devicePixelRatio}dppx)`), mqMinW: mq(`(min-width: ${innerWidth}px)`),
+    mqHoverNone: mq('(hover: none)'), mqPointerCoarse: mq('(pointer: coarse)'), mqAnyPointerFine: mq('(any-pointer: fine)'), mqDark: mq('(prefers-color-scheme: dark)'), mqReduced: mq('(prefers-reduced-motion: reduce)'),
+    orient: T(() => screen.orientation.type + ':' + screen.orientation.angle), touchEvt: T(() => 'ontouchstart' in window),
+    dprFromMq: (() => { let lo = 0.5, hi = 4; for (let i = 0; i < 20; i++) { const m = (lo + hi) / 2; if (matchMedia(`(min-resolution: ${m}dppx)`).matches) lo = m; else hi = m; } return +lo.toFixed(3); })(),
+    scrScrollbar: T(() => { const d = document.createElement('div'); d.style.cssText = 'width:100px;height:100px;overflow:scroll;position:absolute;left:-999px'; document.body.appendChild(d); const w = d.offsetWidth - d.clientWidth; d.remove(); return w; }),
+  };
+
+  // ---------- fonts (does the claimed OS have its own fonts?) ----------
+  out.fonts = T(() => { const c = mk(10, 10).getContext('2d'); const txt = 'mmmmmmmmmmlli0Oq'; const base = ['monospace', 'sans-serif', 'serif']; const bw = {}; base.forEach(b => { c.font = '72px ' + b; bw[b] = c.measureText(txt).width; });
+    const list = ['Segoe UI', 'Calibri', 'Cambria', 'Consolas', 'Tahoma', 'Arial', 'Times New Roman', 'Courier New', 'Helvetica Neue', 'SF Pro Text', 'Menlo', 'Monaco', 'Apple Color Emoji', 'Segoe UI Emoji', 'Roboto', 'Noto Sans', 'DejaVu Sans', 'Liberation Sans', 'Ubuntu', 'Cantarell', 'Arial Unicode MS', 'Lucida Grande'];
+    return list.filter(f => base.some(b => { c.font = `72px '${f}', ${b}`; return c.measureText(txt).width !== bw[b]; })).join('|'); });
+
+  // ---------- header echo (what the server saw) ----------
+  out.net.echo = await TA(async () => (await fetch('/echo')).json());
+  out.net.echoWorkerFetch = await viaWorker(() => new Worker(URL.createObjectURL(new Blob(['onmessage=async()=>{try{postMessage(await (await fetch("' + location.origin + '/echo?w=1")).json())}catch(e){postMessage("ERR")}}'], { type: 'text/javascript' }))));
+  out.net.echoHigh = await TA(async () => { const h = await navigator.userAgentData.getHighEntropyValues(['platformVersion', 'architecture', 'bitness', 'model', 'fullVersionList', 'uaFullVersion', 'wow64']); return h; });
+  out.net.echoAfter = await TA(async () => (await fetch('/echo?x=2')).json());
+  out.net.sw = await TA(async () => { const reg = await navigator.serviceWorker.getRegistration(); const sw = reg.active; return await new Promise(res => { const to = setTimeout(() => res('timeout'), 4000); navigator.serviceWorker.onmessage = e => { clearTimeout(to); res(e.data); }; sw.postMessage('fetch'); }); });
+
+
+  // ---------- canvas evasion tests: the places where noise is NOT applied ----------
+  const ev = {};
+  function scene(c) { const x = c.getContext('2d'); const g = x.createLinearGradient(0, 0, 200, 0); g.addColorStop(0, '#f60'); g.addColorStop(1, '#09f'); x.fillStyle = g; x.fillRect(0, 0, 200, 120); x.font = '18px Arial'; x.fillStyle = '#222'; x.fillText('Cwm fjordbank glyphs vext quiz', 8, 40); x.beginPath(); x.arc(120, 80, 30, 0, 6.28); x.strokeStyle = '#a0f'; x.stroke(); return x; }
+  const hash = d => Array.from(d).reduce((a, b) => (a * 31 + b) >>> 0, 7);
+  { const c1 = mk(200, 120); const x1 = scene(c1); ev.detachedHash = hash(x1.getImageData(0, 0, 200, 120).data); ev.detachedUrlLen = c1.toDataURL().length;
+    const c2 = mk(200, 120); document.body.appendChild(c2); const x2 = scene(c2); ev.connectedHash = hash(x2.getImageData(0, 0, 200, 120).data); ev.connectedUrlLen = c2.toDataURL().length; ev.connectedEqualsDetached = (ev.connectedHash === ev.detachedHash);
+    // tiny read vs big read of the same pixels
+    const big = x1.getImageData(0, 0, 200, 120).data; let d1 = 0, n1 = 0; for (let y = 0; y < 120; y += 3) for (let xx = 0; xx < 200; xx += 3) { const p = x1.getImageData(xx, y, 1, 1).data, b = (y * 200 + xx) * 4; n1++; if (p[0] !== big[b] || p[1] !== big[b + 1] || p[2] !== big[b + 2]) d1++; } ev.tinyVsBigDiff = d1; ev.tinyVsBigTotal = n1;
+    const c3 = mk(200, 120); const x3 = scene(c3); const tmp = mk(10, 10); tmp.getContext('2d').drawImage(c3, 0, 0, 10, 10); ev.afterDrawImageHash = hash(x3.getImageData(0, 0, 200, 120).data); ev.drawImageTaintEqualsDetached = (ev.afterDrawImageHash === ev.detachedHash);
+    const c4 = mk(200, 120); const x4 = scene(c4); ev.firstReadVsDataUrlStable = (c4.toDataURL() === c4.toDataURL()); }
+  out.evasion = ev;
+  // ---------- the sizes classic canvas tests draw at (240x60 is BrowserLeaks') must carry the noise too: no size is exempt ----------
+  out.canvasSizes = T(() => { const r = {}; for (const [w, h] of [[240, 60], [21, 120], [300, 60]]) { const c = mk(w, h), x = c.getContext('2d'); x.textBaseline = 'alphabetic'; x.font = "14px 'Arial'"; x.fillStyle = '#f60'; x.fillRect(125, 1, 62, 20); x.fillStyle = '#069'; x.fillText('BrowserLeaks,com <canvas> 1.0', 2, 15); x.fillStyle = 'rgba(102, 204, 0, 0.7)'; x.fillText('BrowserLeaks,com <canvas> 1.0', 4, 17); r[w + 'x' + h] = Array.from(c.toDataURL()).reduce((a, ch) => (a * 31 + ch.charCodeAt(0)) >>> 0, 7); } return r; });
+  // ---------- BrowserLeaks draws its canvas in a hidden <iframe sandbox="allow-same-origin">: scripts are forbidden there, so a script the browser injects never runs in it ----------
+  out.scriptlessFrame = T(() => { const f = document.createElement('iframe'); f.setAttribute('sandbox', 'allow-same-origin'); document.body.appendChild(f); const w = f.contentWindow, doc = f.contentDocument; const r = {}; const draw = d => { const c = d.createElement('canvas'); c.width = 220; c.height = 30; const x = c.getContext('2d'); x.textBaseline = 'alphabetic'; x.font = "14px 'Arial'"; x.fillStyle = '#f60'; x.fillRect(125, 1, 62, 20); x.fillStyle = '#069'; x.fillText('BrowserLeaks,com <canvas> 1.0', 2, 15); x.fillStyle = 'rgba(102, 204, 0, 0.7)'; x.fillText('BrowserLeaks,com <canvas> 1.0', 4, 17); return Array.from(c.toDataURL()).reduce((a, ch) => (a * 31 + ch.charCodeAt(0)) >>> 0, 7); }; const gpu = d => { try { const g = d.createElement('canvas').getContext('webgl'), e = g.getExtension('WEBGL_debug_renderer_info'); return g.getParameter(e.UNMASKED_RENDERER_WEBGL); } catch (er) { return 'ERR:' + er.message; } }; r.canvasHash = draw(doc); r.mainCanvasHash = draw(document); r.glRenderer = gpu(doc); r.mainGlRenderer = gpu(document); r.cores = w.navigator.hardwareConcurrency; r.mainCores = navigator.hardwareConcurrency; return r; });
+  // ---------- BrowserScan's canvas rules (isCanvasNative / isOSCCorrect / isCIDCorrect), ported from its bundle: one scene, read through every canvas function ----------
+  out.canvasRules = await TA(async () => {
+    const wait = () => new Promise(r => setTimeout(r, 0)), TXT = 'Cwm fjordbank gly \u{1F603}';
+    const draw = async (x, t) => { x.width = 240; x.height = 60; t.textBaseline = 'alphabetic'; t.fillStyle = '#f60'; t.fillRect(100, 1, 62, 20); t.fillStyle = '#069'; t.font = '11pt "Times New Roman"'; t.fillText(TXT, 2, 15); await wait(); t.fillStyle = 'rgba(102, 204, 0, 0.2)'; t.font = '18pt Arial'; t.fillText(TXT, 4, 45); };
+    const decode = u => new Promise(res => { const n = new Image; n.onload = () => { const c = document.createElement('canvas'); c.width = 240; c.height = 60; const x = c.getContext('2d'); x.drawImage(n, 0, 0); res(x.getImageData(0, 0, 240, 60).data); }; n.src = u; });
+    const url = b => new Promise(r => { const f = new FileReader; f.onload = () => r(f.result); f.readAsDataURL(b); });
+    const diff = (a, b) => { let n = 0; for (let i = 0; i < a.length; i += 4) if (a[i] !== b[i] || a[i + 1] !== b[i + 1] || a[i + 2] !== b[i + 2] || a[i + 3] !== b[i + 3]) n++; return n; };
+    const html = document.createElement('canvas'), hx = html.getContext('2d'); await draw(html, hx);
+    const off = new OffscreenCanvas(240, 60), ox = off.getContext('2d'); await draw(off, ox);
+    const Hg = hx.getImageData(0, 0, 240, 60).data, hu = html.toDataURL(), Hu = await decode(hu), Hb = await decode(await url(await new Promise(r => html.toBlob(r))));
+    const Og = ox.getImageData(0, 0, 240, 60).data, ou = await url(await off.convertToBlob()), Ou = await decode(ou);
+    return { native: /native/i.test(document.createElement('canvas').toDataURL.toString()), osc: hu === ou, htmlGidVsUrl: diff(Hg, Hu), htmlGidVsBlob: diff(Hg, Hb), offGidVsBlob: diff(Og, Ou), htmlVsOffGid: diff(Hg, Og) };
+  });
+  // ---------- scrollbar measured three ways ----------
+  out.scrollbar = T(() => { const d = document.createElement('div'); d.style.cssText = 'width:100px;height:100px;overflow:scroll;position:absolute;left:-999px'; const k = document.createElement('div'); k.style.cssText = 'width:100%;height:300px'; d.appendChild(k); document.body.appendChild(d);
+    const r = { offsetMinusClient: d.offsetWidth - d.clientWidth, viaChildRect: 100 - k.getBoundingClientRect().width, viaChildOffset: 100 - k.offsetWidth, viaScrollbarEntry: 100 - (new DOMRect(0, 0, k.clientWidth, 1)).width }; d.remove(); return r; });
+  out.webdriverNative = T(() => navigator.webdriver);
+
+  // ---------- audio: repeat reads must be stable, copyFromChannel must match getChannelData ----------
+  out.audio = await TA(async () => {
+    const oc = new OfflineAudioContext(1, 44100, 44100), o = oc.createOscillator(); o.type = 'triangle'; o.frequency.value = 10000;
+    const comp = oc.createDynamicsCompressor(); o.connect(comp); comp.connect(oc.destination); o.start(0);
+    const buf = await oc.startRendering(); const sum = a => { let s = 0; for (let i = 4500; i < 5000; i++) s += Math.abs(a[i]); return s; };
+    const a1 = buf.getChannelData(0), s1 = sum(a1), a2 = buf.getChannelData(0), s2 = sum(a2), s3 = sum(buf.getChannelData(0));
+    const dst = new Float32Array(1000); buf.copyFromChannel(dst, 0, 4500); let cd = 0; for (let i = 0; i < 500; i++) if (dst[i] !== a1[4500 + i]) cd++;
+    const buf2 = await (async () => { const c2 = new OfflineAudioContext(1, 44100, 44100), o2 = c2.createOscillator(); o2.type = 'triangle'; o2.frequency.value = 10000; const k = c2.createDynamicsCompressor(); o2.connect(k); k.connect(c2.destination); o2.start(0); return c2.startRendering(); })();
+    const dstFirst = new Float32Array(1000); buf2.copyFromChannel(dstFirst, 0, 4500); const viaGet = buf2.getChannelData(0); let cd2 = 0; for (let i = 0; i < 500; i++) if (dstFirst[i] !== viaGet[4500 + i]) cd2++;
+    // the start of a rendered signal is exactly zero in the browser's own output, and samples the page wrote itself (copyToChannel) read back as written
+    const zeroHead = Array.prototype.filter.call(a1.subarray(0, 100), x => x !== 0).length;
+    const tb = new AudioBuffer({ length: 2000, sampleRate: 44100 }); tb.copyToChannel(new Float32Array(2000).fill(Math.random()), 0); const tf = tb.getChannelData(0)[0]; const trapDiff = Array.prototype.filter.call(tb.getChannelData(0), x => x !== tf).length;
+    return { sum1: s1, sum2: s2, sum3: s3, stableReads: s1 === s2 && s2 === s3, copyVsGetDiff: cd, copyFirstThenGetDiff: cd2, sameAcrossRenders: s1 === sum(viaGet), zeroHead, trapDiff };
+  });
+  // ---------- webgl readPixels vs toDataURL of the same canvas, block vs whole reads, measureText ----------
+  out.coherence = await TA(async () => {
+    const r = {};
+    const c = document.createElement('canvas'); c.width = 128; c.height = 96; const gl = c.getContext('webgl', { preserveDrawingBuffer: true });
+    gl.enable(gl.SCISSOR_TEST); for (let i = 0; i < 12; i++) { gl.scissor(i * 10, i * 7, 40, 30); gl.clearColor(i / 12, 1 - i / 12, (i * 37 % 255) / 255, 1); gl.clear(gl.COLOR_BUFFER_BIT); }
+    const px = new Uint8Array(128 * 96 * 4); gl.readPixels(0, 0, 128, 96, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    const img = new Image(); img.src = c.toDataURL('image/png'); await img.decode(); const c2 = document.createElement('canvas'); c2.width = 128; c2.height = 96; const x2 = c2.getContext('2d'); x2.drawImage(img, 0, 0); const dec = x2.getImageData(0, 0, 128, 96).data;
+    let d = 0; for (let y = 0; y < 96; y++) for (let x = 0; x < 128; x++) { const a = ((95 - y) * 128 + x) * 4, b = (y * 128 + x) * 4; if (px[a] !== dec[b] || px[a + 1] !== dec[b + 1] || px[a + 2] !== dec[b + 2]) d++; }
+    r.glReadVsUrlDiffPixels = d; r.glPixels = 128 * 96;
+    const px2 = new Uint8Array(128 * 96 * 4); gl.readPixels(0, 0, 128, 96, gl.RGBA, gl.UNSIGNED_BYTE, px2); let rep = 0; for (let i = 0; i < px.length; i++) if (px[i] !== px2[i]) rep++; r.glRepeatDiffBytes = rep;
+    const sub = new Uint8Array(20 * 20 * 4); gl.readPixels(30, 20, 20, 20, gl.RGBA, gl.UNSIGNED_BYTE, sub); let sd = 0; for (let y = 0; y < 20; y++) for (let x = 0; x < 20; x++) { const a = ((20 + y) * 128 + 30 + x) * 4, b = (y * 20 + x) * 4; if (px[a] !== sub[b] || px[a + 1] !== sub[b + 1] || px[a + 2] !== sub[b + 2]) sd++; } r.glSubVsWholeDiffPixels = sd;
+    // 2d block vs whole, 8x8 block (the smallest block that is noised)
+    const c3 = document.createElement('canvas'); c3.width = 200; c3.height = 120; const x3 = scene(c3); const big = x3.getImageData(0, 0, 200, 120).data; const blk = x3.getImageData(60, 30, 8, 8).data; let bd = 0; for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) { const a = ((30 + y) * 200 + 60 + x) * 4, b = (y * 8 + x) * 4; if (big[a] !== blk[b] || big[a + 1] !== blk[b + 1] || big[a + 2] !== blk[b + 2]) bd++; } r.block8VsWholeDiff = bd;
+    // text metrics
+    const m = c3.getContext('2d'); m.font = '16px Arial'; r.mtWidth = m.measureText('Cwm fjordbank glyphs vext quiz').width; r.mtOwnWidth = !!Object.getOwnPropertyDescriptor(m.measureText('x'), 'width');
+    r.mtBoxMinusWidth = (() => { const t = m.measureText('Cwm fjordbank glyphs vext quiz'); return +(t.actualBoundingBoxRight + t.actualBoundingBoxLeft - t.width).toFixed(4); })();
+    return r;
+  });
+
+  // How many threads can this browser really run at once?  This is what a website measures with parallel workers and compares with
+  // navigator.hardwareConcurrency: one worker runs a fixed amount of work alone (T1), then k workers run it together (wall time W);
+  // k * T1 / W is the real parallelism.  Nothing here is changed by GhostCore; it is reported next to the claim.
+  out.parallel = await TA(async () => {
+    const claim = navigator.hardwareConcurrency, k = Math.min(Math.max(claim, 2), 32);
+    const src = 'onmessage=e=>{if(e.data==="warm"){postMessage("ready");return}const t0=performance.now();let x=0;for(let i=0;i<3e7;i++){x+=Math.sqrt(i+x%7)}postMessage({t:performance.now()-t0,x:x>0})}';
+    const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+    const make = n => Promise.all(Array.from({ length: n }, () => new Promise(res => { const w = new Worker(url); w.onmessage = () => res(w); w.postMessage('warm'); })));
+    const run = async n => { const ws = await make(n); const t0 = performance.now(); const times = await Promise.all(ws.map(w => new Promise(res => { w.onmessage = e => { res(e.data.t); w.terminate(); }; w.postMessage('go'); }))); return { wall: performance.now() - t0, each: times }; };
+    await run(1);
+    const alone = (await run(1)).each[0];
+    const together = await run(k);
+    return { claim, k, aloneMs: +alone.toFixed(1), wallMs: +together.wall.toFixed(1), parallelism: +((k * alone) / together.wall).toFixed(2) };
+  });
+
+  // ---------- WebRTC and global names ----------
+  // Found by running a scanner in a profile and in an ordinary Chrome (2026-12-06): the profile gathered no ICE candidates at all and its
+  // window held 4 more names.  Both are read here from the profile and from the untouched browser, so the difference (or its absence) is on record.
+  // No STUN server is contacted unless run_probe.py --stun asks for it: host candidates only (Chrome shows them as .local names).
+  out.webrtc = await TA(async () => {
+    // `type` / `webkitType` tell a switched-off WebRTC (mode "Disabled": both undefined) from a working one
+    // `inWin` / `webkitIn`: the NAME exists even when its value is undefined (fix 16's "Disabled" left it there; a browser without WebRTC has no such name)
+    const r = { type: typeof RTCPeerConnection, webkitType: typeof window.webkitRTCPeerConnection, inWin: 'RTCPeerConnection' in window, webkitIn: 'webkitRTCPeerConnection' in window };
+    if (typeof RTCPeerConnection !== 'function') return r;
+    Object.assign(r, { ctorNative: /\[native code\]/.test(Function.prototype.toString.call(RTCPeerConnection)), protoCtor: RTCPeerConnection.prototype.constructor === RTCPeerConnection,
+                generateCertificate: typeof RTCPeerConnection.generateCertificate, webkitSame: window.webkitRTCPeerConnection === RTCPeerConnection });
+    // the KIND of an address, never the address: an ordinary Chrome shows its LAN address as an mDNS name ("xxxx.local")
+    const kindOf = (x) => {
+      const a = x.split(' ')[4] || '', t = (/ typ (\w+)/.exec(x) || [])[1] || '?';
+      const k = /\.local$/.test(a) ? 'mdns' : /^(10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)/.test(a) ? 'ipv4-private' : /^\d+\.\d+\.\d+\.\d+$/.test(a) ? 'ipv4-public' : /^fe80:/i.test(a) ? 'ipv6-linklocal' : a.indexOf(':') >= 0 ? 'ipv6' : 'other';
+      return t + '/' + k;
+    };
+    const gather = async (servers, ms) => {
+      const pc = new RTCPeerConnection({ iceServers: servers });
+      const c = []; pc.onicecandidate = e => { if (e.candidate) c.push(e.candidate.candidate); };
+      pc.createDataChannel('x'); await pc.setLocalDescription(await pc.createOffer());
+      await new Promise(res => setTimeout(res, ms));
+      const kinds = {}; for (const x of c) { const k = kindOf(x); kinds[k] = (kinds[k] || 0) + 1; }
+      const types = c.map(x => (/ typ (\w+)/.exec(x) || [])[1]).join(',');
+      pc.close();
+      return { n: c.length, types, kinds };
+    };
+    try {
+      r.constructs = true;
+      const g = await gather([], 1500);
+      r.candidates = g.n; r.types = g.types; r.kinds = g.kinds;
+    } catch (e) { r.constructs = false; r.error = String(e).slice(0, 120); }
+    // only when the launcher asks for it (run_probe.py --stun): one request to Google's public STUN server, like any WebRTC test page
+    if (r.constructs && location.search.indexOf('stun=1') >= 0) {
+      try { const g = await gather([{ urls: 'stun:stun.l.google.com:19302' }], 3500); r.stunCandidates = g.n; r.stunKinds = g.kinds; }
+      catch (e) { r.stunError = String(e).slice(0, 120); }
+    }
+    return r;
+  });
+  out.windowNames = T(() => Object.getOwnPropertyNames(window).sort());
+  // The battery (fix 21): getBattery() must answer the browser's own BatteryManager (instanceof, no own keys, native getters), and its state
+  // must be one Windows can report and one that fits the claimed machine (a desktop-class GPU has no battery).
+  out.battery = await TA(async () => {
+    if (typeof navigator.getBattery !== 'function' || typeof BatteryManager !== 'function') return { present: false };
+    const b = await navigator.getBattery();
+    const d = Object.getOwnPropertyDescriptor(BatteryManager.prototype, 'level');
+    const num = v => (v === Infinity ? 'Infinity' : v);
+    return { present: true, inst: b instanceof BatteryManager, own: Object.getOwnPropertyNames(b).length, ctor: Object.getPrototypeOf(b).constructor.name,
+             getter: d && d.get ? d.get.toString() : null, vals: [b.level, b.charging, b.chargingTime, b.dischargingTime].map(num) };
+  });
+
+  await fetch('/report', { method: 'POST', body: JSON.stringify(out) });
+  window.__done = true;
+})();

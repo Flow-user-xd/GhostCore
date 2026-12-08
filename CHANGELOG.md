@@ -1,0 +1,774 @@
+# Changelog
+
+## Wave 3A, fix 22 - the order of the request headers: `accept-language` is back in Chrome's own place
+
+- Found 8 Dec 2026 with https://tls.peet.ws/api/all, once from a profile and once from an untouched browser of the same engine (Chromium 158.0.8127.88): the TLS fingerprint (JA4, PeetPrint) and the HTTP/2 fingerprint (the "Akamai" string)
+  were identical, and so were all the request headers except one thing: `accept-language` stood right after `user-agent` in the profile and last in the untouched browser. HTTP header order is part of what bot managers look at (JA4H
+  hashes it) and an ordinary Chrome sends one fixed order, so this was the only network-level difference left between a profile and the browser it is built on.
+- Cause: the DevTools call that sets the identity (`Emulation.setUserAgentOverride`, `Network.setUserAgentOverride` for workers) carried `acceptLanguage`. When it does, Chrome writes that header at the place of the user agent. Measured in the cloud
+  with Chrome for Testing 158 and the real supervisor attached: a page load put it at position 8 of 14, a request the page makes at 6 of 13, a request a worker makes at 4 of 10 (untouched: last, 14 / 13 / 10). Without `acceptLanguage` in the
+  call the header stays last. Other ways tried and rejected: `--accept-lang` keeps the place but Chrome appends more languages (`de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7` for a `de-DE,de` request),
+  `Emulation.setLocaleOverride` does not touch the header, `Network.setExtraHTTPHeaders` puts it at position 8.
+- Change: the profile's language list goes into the browser's OWN language setting before it starts (`intl.accept_languages` in the profile's `Default\Preferences`, what a person sets in chrome://settings/languages), and the DevTools override
+  no longer carries `acceptLanguage`. Chrome then builds the header itself, in its own place, in the exact format of an ordinary Chrome (`de-DE,de;q=0.9`), and `navigator.languages` says the same in pages and workers. Measured in the cloud
+  with the supervisor attached, for `de-DE`, the default `en-US` and `en-IN,en,hi,en-US`: header last in the page load, in a request of the page and in a worker; header text and `navigator.languages` equal to the profile's list.
+  - `stealth_engine.py`: `plain_language_list(accept_language, locale)` (the one place the list is worked out; `build_ua_override_params` gives the same text as before), `apply_accept_languages(prefs, accept_language, locale)` (writes
+    `intl.accept_languages`; False when the list holds something that is not a plain language tag, e.g. the unresolved locale `auto`, or when switched off), `build_cdp_settings(..., languages_in_prefs=False)` (True: the override has no
+    `acceptLanguage`), and `launch_stealth_profile` writes the setting together with the other Preferences on EVERY launch (a profile whose language changed does not keep the old list) and only then drops `acceptLanguage` from the override.
+    `GHOSTCORE_ACCEPT_LANG_PREF=0` switches the whole change off (the override carries the languages again, as in fix 21).
+  - `profile_rules.py`: `accept_language_header(languages)` (Chrome's format: first language bare, then `q=0.9`, `0.8` ... never below `0.1`) and `valid_language_list(languages)`.
+  - Not changed: `config.js`'s `acceptLanguage` and `navigator.languages` in `inject.js`, the worker shim, the language lists of proxy profiles (`server.py`), the `--lang` switch, `Emulation.setLocaleOverride`, anything outside these.
+- Probe (`tests/mismatch_probe/check.py`): 8 new checks - the Accept-Language header is exactly the profile's list in Chrome's own format; the request headers of a page request, a worker request, a second page request and a service-worker request
+  come in the untouched browser's order (compared by name; a header only one side sends is not an order difference, the client-hint set has its own check); and the worker, second page and service-worker requests carry the same Accept-Language
+  as the first. The echo already listed the headers in the order the server received them (a JSON object keeps its key order; `tests` pin this). Expected on the Windows PC: 114 passed, 0 failed (106 before).
+- Tests: `tests/test_header_order.py` (new, 40 tests: the header derivation, the plain list, what goes into the Preferences, which launches leave the override alone - with the real `launch_stealth_profile` and a stubbed browser start - and
+  12 real-browser tests: untouched Chromium vs the old way vs the fix, in a page and in a worker, with and without the DevTools supervisor) and `tests/test_probe_header_order_check.py` (new, 10 tests: the judge with made-up reports, and the
+  probe server keeps the request order). On the code of fix 21 the new tests fail (errors where the functions do not exist; the old-way tests document the position the header used to take). They skip without Playwright / a Chromium; set
+  `GHOSTCORE_TEST_CHROMIUM` to the engine's `chrome.exe` to run them on Windows. Unit suite: 519 tests run, 0 failed, 1 skipped (469 run before).
+- Known limits: the DevTools layer is still the one that sets the user agent and the client hints, so a page request carries `user-agent` and `sec-ch-ua*` in the places the untouched browser puts them (verified equal in the cloud, to be
+  confirmed by the probe on the PC); a profile whose language list holds a non-standard entry, or a launch with `GHOSTCORE_ACCEPT_LANG_PREF=0`, still gets the old position; whether the Windows engine (ungoogled-chromium) honours the
+  Preferences setting exactly like Chrome for Testing is what `run_probe.py` and the real-browser tests show on the PC (a failed check "Accept-Language header is the profile's language list in Chrome's own format" means: set `GHOSTCORE_ACCEPT_LANG_PREF=0` and send the report).
+  Header order is one signal among many: IP reputation, behaviour and the page script are outside this change.
+
+## Wave 3A, fix 21 - the battery: the browser's own BatteryManager, and a state that fits the claimed machine
+
+- Found 8 Dec 2026 on BrowserLeaks (JavaScript page) in a profile that claimed an AMD Radeon RX 5500 XT (a desktop card): the profile reported a discharging battery (level 0.92, `dischargingTime` exactly 14400) and a comparison with an
+  untouched Chrome 158 showed the object itself was wrong. No scanner flagged it (BrowserScan 90 % with only the known time-zone line, Pixelscan consistent), so this is a realism fix, not a scanner fix.
+- What was wrong (`ghostcore_extension/inject.js`, section 10): `navigator.getBattery` was replaced by a function that resolved a plain object.
+  1. It was not a BatteryManager: `b instanceof BatteryManager` false, constructor `Object`, 11 own keys (a real one has none; its four getters live on `BatteryManager.prototype`).
+  2. Every discharging profile said `dischargingTime` 14400 (4 h), whatever the level; a charging one said `chargingTime` 1200. On Windows Chrome has no charging time (Infinity, or 0 when the battery is full) and the time left is the
+     system's estimate (an ordinary Chrome of the user at 19 % printed 49.2 min).
+  3. A profile that claims a desktop GPU still had a battery: 49 of the 73 presets that fit the user's PC are desktop-class, so about 2 of 3 random profiles were desktops with a discharging battery. A desktop reports what Chrome prints
+     without a battery: level 1, charging, chargingTime 0, dischargingTime Infinity (measured: this is also what an untouched Chrome 158 prints on a machine without a battery).
+- Change: `getBattery()` is the browser's own function again and answers the browser's own object. Only the four state getters on `BatteryManager.prototype` (`level`, `charging`, `chargingTime`, `dischargingTime`) are replaced, with
+  native-looking getters (`function get level() { [native code] }`, same names, lengths and flags; `normalizeApi` wraps them with the browser's "Illegal invocation" brand check like the Navigator getters). The state follows the machine class:
+  - desktop-class claim (or a GPU the catalog does not know): level 1, charging, 0, Infinity;
+  - laptop-class claim, one steady state per profile (seeded by the profile id): 35 % on AC and full (the same four values), 20 % on AC and charging (level 12 - 96 %, chargingTime Infinity, dischargingTime Infinity), 45 % on battery
+    (level 12 - 96 %, whole percent; chargingTime Infinity; `dischargingTime` = level x 3.5 - 9.0 h x 0.92 - 1.08, whole seconds, different in every profile). The shares are an assumption, not a measurement.
+  `stealth_engine.py` gets `machine_class(vendor, renderer)` ('laptop' when the catalog kind of the claimed GPU starts with `laptop`, else 'desktop') and writes it into each profile's `config.js` as `machineClass`; a config without it means no battery.
+- Probe (`tests/mismatch_probe/probe.js`, `check.py`): reads the battery in the page and adds 3 checks - "navigator.getBattery() answers the browser's own BatteryManager (same shape as untouched: instanceof, no own keys, native getters)",
+  "the battery state is one Chrome on Windows can print", and "a desktop-class GPU claim reports no battery" (a laptop-class claim: "reports a battery state that fits its level") - plus an INFO line with the profile's and the untouched browser's values.
+  The probe profile claims an RTX 4070 (desktop), so the Windows run goes from 103 to 106 checks.
+- Tests: `tests/test_battery.py` (new, 30 tests: source guards, `machine_class` for every catalog GPU and for unknown or failing lookups, `config.js` carries the class, 15 real-browser tests against an untouched Chromium 158 - instanceof, no own keys,
+  native getter text in the page and in a fresh frame, the browser's "Illegal invocation", event-handler properties, same state in a frame, the desktop state, 160 laptop profiles all in states Windows can print with all three states present,
+  time left fits the level and does not repeat, a profile keeps its state - and 7 probe-judging tests). On the code of fix 20, 11 of the 18 real-browser and source-guard tests fail. Unit suite 469 passed, 1 skipped (439 before).
+- Known limits: the browser still delivers its own battery events (`levelchange`, `chargingchange`, ...) when this PC's real battery changes, which a page that listens for minutes could notice on a desktop-class profile (a real desktop has none);
+  the state does not drift over time (a real laptop's level falls while it runs); the shares of the three laptop states are an assumption. Not changed: any other API, the GPU claims, the dashboard.
+
+## Wave 3A, fix 20 - random profiles: 1920x1200 is rare again, and a random profile is never this PC's own machine
+
+- Why (1): the randomizer drew a 1920x1200 screen in 18.7 % of the profiles on a 12-thread / 16 GB / 1080p PC. That is a 16:10 panel: 2.97 % of Windows primary displays in Valve's Steam Hardware Survey of October 2026
+  (2.2 - 2.7 % in the months before; gamer-skewed, laptops with 16:10 screens are a little more common outside it). Every hardware class lists 1920x1200 and three laptop presets own it, so it came out about six times too often.
+- Change (1): `RARE_PANEL_PICK_WEIGHT` in `profile_rules.py` gets `(1920, 1200): 1` (a normal screen of the class is 20, an ultrawide 1 or 9). The laptop presets that own 1920x1200 still draw it as their own screen.
+  Exact odds on that PC, before -> after: 1920x1200 18.7 % -> 4.2 %; 1920x1080 56.1 % -> 66.5 %; 2560x1440 18.6 % -> 21.7 % (Steam: 21.8 %); 3840x2160 2.9 % -> 3.3 %; 3440x1440 2.0 % -> 2.3 %; 2560x1600 1.4 % -> 1.6 %;
+  2560x1080 0.5 % -> 0.6 %. Note: most of what 1920x1200 gave up went to 1920x1080, which is now above the survey's 50 % (the presets' own screens carry weight 80); not changed here.
+  The editor still offers every screen of the class, and a profile made by hand can have any of them.
+- Why (2): a random profile that claims this PC's own graphics card with this PC's own thread count and memory is the machine of the browser the user opens every day. On the user's PC (Ryzen 5 6600H, Radeon 680M, 12 threads,
+  16 GB) exactly one of the 74 presets that fit is that machine (`ultra-r5-6600h`); it was drawn 1.3 % of the time (529 of 40000 random profiles).
+- Change (2): `profile_rules.py` gets `host_gpu(host)` (the catalog GPU of the real WebGL strings in `host_snapshot.json`, None when unknown) and `is_this_machine(preset, host)` (same GPU, same threads, same memory);
+  `pick_preset` draws among the other presets (the whole list only when nothing else fits). `src/data/profileRules.js` has the same two functions (`hostGpu`, `isThisMachine`) and the same rule in `pickPreset`, so the dashboard's
+  Randomize / Quick random behave like the server. 0 of 40000 random profiles on the user's host snapshot are that machine now. A profile made by hand can still be it. A PC whose snapshot has no GPU is unchanged.
+  `src/data/deviceCatalog.js` is regenerated (`python tools/build_catalog.py`; it carries the new weight).
+- Tests: `tests/test_not_this_machine.py` (new, 12 tests: the real strings of the user's PC map to the catalog's 680M, unknown cards and missing GPU data are unknown, exactly one preset is this machine, a pick never returns it
+  on that PC but can on a PC without GPU data, 3000 random profiles, the category filter, the "only this machine fits" fallback, a profile made by hand, and the dashboard (node) makes the same choices as the server)
+  and `tests/test_panel_odds.py` (2 new tests: exact odds and 30000 drawn profiles for 1920x1200; 2 assertions changed) and `tests/test_hardware_pool.py` (2 assertions: the PC's own machine is now drawn 0 times, was "under 2 %";
+  the 4K bound 5 % -> 7 %, because the exact odds are 5.0 % since fix 20 and Steam's own figure is 5.05 %). On the code of fix 19, 17 of the new and changed checks fail. Unit suite 439 passed, 1 skipped.
+- Not changed: how a profile launches or looks to a website, the GPU claims themselves (random profiles still claim any GPU that fits the PC's threads, memory and screen), the editor, the probe.
+
+## Wave 3A, fix 19 - a profile's service worker starts at once (it started about 8 s late, so CreepJS fell back to a shared worker)
+
+- Found: the official CreepJS, run in an ordinary Chrome and in profile A on the same PC, showed `ServiceWorkerGlobalScope` in 1.0 - 1.4 s in the ordinary Chrome and `SharedWorkerGlobalScope` in 4.1 s in the profile.
+  CreepJS asks a service worker first and gives up after 4 s; a site doing the same sees a Chrome whose service workers do not answer. Everything else in the two runs was identical (time zone, Intl, headless, resistance hashes).
+- Cause (reproduced in the cloud with the real CreepJS and Chrome for Testing 158, same version as the engine): Chromium 158 holds a service worker at start ("waiting for the debugger"), like a dedicated or shared worker,
+  but a held service worker answers NO DevTools command until it is resumed (it has no JavaScript context yet). `cdp_supervisor.py` configured first and resumed afterwards, so its commands hung; the second session
+  Chromium opens on the same service worker (browser-level and page-level auto-attach) waited for them up to its 8 s limit, and only that timeout released the resume. The worker therefore started about 8 s late.
+  The old probe could not see it: it waited for `serviceWorker.ready` without a limit before its own 4 s timer began.
+- Change (`cdp_supervisor.py`, `_on_attached`): a held SERVICE worker is resumed at once and configured right after (shim first, the same burst as before); the second session on it resumes too instead of waiting.
+  Dedicated and shared workers, pages and iframes keep their order (configured while held, resumed last), because they do answer while held. The worker shim still lands in the service worker (claimed GPU, `Win32`):
+  the unit tests and the CreepJS run check it.
+- Measured (cloud, Chrome for Testing 158, three runs each): CreepJS service worker 4043 ms and `SharedWorkerGlobalScope` before; 180 - 300 ms and `ServiceWorkerGlobalScope` after; an untouched Chrome 212 - 245 ms.
+  The real `probe.js`: untouched 15 ms, profile with fix 19 18 ms, profile before fix 19 8031 ms.
+- Probe: `probe.js` times register -> active -> first answer of a service worker (`serviceStart`), `sw.js` also says its scope, and `check.py` fails a first start that takes 3 s or more and a worker that is not a
+  `ServiceWorkerGlobalScope`; the timings are INFO lines with the untouched browser's next to them. Each probe run uses a fresh profile, so every start is a first start.
+- Tests: `tests/test_supervisor_service_worker.py` (new, 10 tests: a held service worker is resumed before anything else is asked of it, the shim is applied and checked afterwards, two sessions on one worker do not wait for
+  each other, an unheld worker is not resumed, shared / dedicated / page keep their order; on the supervisor of fix 18 five of them fail) and `tests/test_probe_service_worker_check.py` (new, 8 tests). Unit suite 425 passed, 1 skipped.
+- Not changed: one harmless line in the supervisor log stays: a worker that shares the page's process cannot take a second locale override ("Another locale override is already in effect"); the process already has the profile's locale
+  (the pre-fix supervisor logs the same for shared workers). Everything else in the profile is untouched.
+
+## Wave 3A, fix 18 - every row of the profile list shows the profile's WebRTC mode (the "#Chrome" tag is gone)
+
+- Why: the list printed the stored tags of a profile (`#Randomized #Chrome`, `#Custom #Chrome`). "Chrome" is on every profile and says nothing, because the System column already names the browser,
+  while the one setting that decides whether a profile leaks an address or can take a web call, WebRTC, could only be seen by opening Edit.
+- Change: each row now ends its chip line with a blue `WebRTC · Engine default`, `WebRTC · Public IP only` or `WebRTC · Disable WebRTC`, the same words as the WebRTC box in Edit profile, read from the saved value the same way
+  the editor reads it (an old "Proxy IP" or no value is "Engine default"). Hovering the chip says what the mode does and, for a profile that uses a proxy, that UDP which would skip the proxy is blocked whatever is chosen.
+  The stored "Chrome" tag is no longer printed in the list (the data is not touched; a search for "chrome" still finds every profile through the browser name).
+- Search: the search box and "select all" now share one rule (`gcProfileMatches` in `app.js`) that also matches the WebRTC words, so "webrtc", "public ip", "disable" or "engine default" narrow the list. Before, the two copies of the rule had to be kept in step by hand.
+- Tests: `tests/test_profile_list_webrtc.py` (new, 6 tests; cuts the list helpers out of `app.js` and runs them in node with the real `profileRules.js`: modes, words equal to the editor's options, tags, hover text, search),
+  and `tests/webrtc_editor_check.py` now also looks at the real list (chips and hover text for six profiles, no `#Chrome`, the search words, the chip after saving a changed choice). Unit suite 407 passed, 1 skipped;
+  `webrtc_editor_check.py`, `dashboard_buttons_check.py` and `profile_editor_check.py` all held against Chrome for Testing 158 (cloud).
+- Unchanged: how profiles launch, the stored data, the editor, the probe.
+
+## Wave 3A, fix 17 - "Disable WebRTC" removes the whole WebRTC API (names included), and the probe checks it in the page, in every frame and in workers
+
+- Why: the Windows run of fix 16 (2026-12-07 16:29) passed `run_probe.py --webrtc Disabled` with 99 / 0, but the check only read `typeof RTCPeerConnection`. Measured here (Chrome 158, the real `inject.js`, page and a fresh iframe):
+  fix 16's mode set `RTCPeerConnection` and `webkitRTCPeerConnection` to `undefined`, but `'RTCPeerConnection' in window` stayed true and `RTCSessionDescription`, `RTCIceCandidate`, `RTCDataChannel`, `RTCRtpSender`
+  (24 names in a page, 5 in a worker) stayed functions. A browser that really has no WebRTC has none of those names, so a page could tell that WebRTC had been switched off afterwards.
+- Change: in mode `Disabled`, `inject.js` section 14 deletes every global whose name starts with `RTC` or `webkitRTC` from the page (found by pattern, so the list follows the browser's own), and the worker shim
+  (`stealth_engine.build_worker_shim(..., rtc_off=True)`, used both with the DevTools supervisor and for the extension's fallback copy) does the same in dedicated, shared and service workers. Measured: 0 names in the page, in an iframe
+  and in a worker; `Engine` and `Public IP only` keep 24 / 24 / 5, exactly an untouched Chrome. The launch policy `disable_non_proxied_udp` for this mode is unchanged (no candidate can leak through a frame the script missed).
+- Probe: the page records how many `RTC*` / `webkitRTC*` names every context holds (page, the five frame kinds, the popup, the four worker kinds) and whether `'RTCPeerConnection' in window`.
+  In `--webrtc Disabled` it wants the names gone (not only the values), none left in any context, and the window to miss exactly the untouched browser's WebRTC family and nothing else.
+  In the other modes one new check wants every context to hold the same WebRTC names as the untouched browser's. Check counts: default 101, `--webrtc Disabled` 100, `--webrtc Chrome --stun` 102.
+- Unchanged: Engine default, Public IP only, proxied launches, the dashboard.
+
+## Wave 3A, fix 16 - the WebRTC mode "Like normal Chrome" becomes "Public IP only": the PC's LAN address is no longer shown (the engine cannot hide it behind an mDNS name)
+
+- Why: the Windows run of fix 15 (2026-12-07 01:05) showed that `--enable-features=WebRtcHideLocalIpsWithMdns` changes nothing on the portable engine (enabled and disabled both gave the raw LAN address in the host candidate),
+  and `run_probe.py --webrtc Chrome` failed its new check ("the local address is hidden behind an mDNS name"). Cause: ungoogled-chromium is built with `enable_mdns=false` (its `flags.gn`), so the mDNS name an ordinary Chrome
+  shows in place of the LAN address does not exist in this engine and no launch switch brings it back.
+- Measured on the Windows engine (`webrtc_flags.py`): `--webrtc-ip-handling-policy=default` gives a host candidate with the raw private address plus the public one; `default_public_interface_only` gives no host candidate
+  and, with STUN, the public (server-reflexive) one only. Web calls connect through the public address.
+- Change: a direct profile in mode `Chrome` (stored value unchanged, so saved profiles keep working; the dashboard label is now "Public IP only", it was "Like normal Chrome") is started with
+  `--webrtc-ip-handling-policy=default_public_interface_only`. Fix 15's `--enable-features` switch is removed again. Engine default, Disable WebRTC and every proxied launch are unchanged.
+  The dashboard hint says what the mode does and that a normal Chrome would show a hidden `.local` name there.
+- Probe: in `--webrtc Chrome` mode `check.py` now wants "no raw local address in a host candidate" (a hidden or absent host candidate passes); `run_probe.py --stun` (new, off by default) asks Google's public STUN server once
+  and then also wants a public (server-reflexive) candidate. Without `--stun` an INFO line says the public address was not looked at. The default mode still has the same 100 checks.
+- `webrtc_flags.py`: fix 15's two mDNS runs are dropped (they showed no effect); the verdict now says what `default` shows of the LAN address and whether "Public IP only" works on the engine.
+- Tests: 387 passed, 1 skipped. The editor check follows the new label.
+
+## Wave 3A, fix 15 - "Like normal Chrome" no longer shows this PC's LAN address: the mDNS name of an ordinary Chrome is switched on
+
+- Why: the Windows run of fix 14 (`webrtc_flags.py`, 2026-12-07) showed that the portable engine, started with `--webrtc-ip-handling-policy=default`, gathers one host candidate and one public candidate, as an
+  ordinary Chrome does, but its host candidate held the raw private (LAN) address of the PC (kind `host/ipv4-private`). An ordinary Chrome puts an mDNS name ("xxxx.local") there, so "Like normal Chrome" differed
+  from a real Chrome and handed a page the PC's LAN address. Chrome 158 in the cloud showed the name for the same switch.
+- Measured in Chrome 158 (cloud): the Chromium feature `WebRtcHideLocalIpsWithMdns` decides it. With `--disable-features=WebRtcHideLocalIpsWithMdns` the page sees the raw address, with
+  `--enable-features=WebRtcHideLocalIpsWithMdns` the name, also next to GhostCore's own `--disable-features=IsolateSandboxedIframes`; a disable wins over an enable. Not measured here: whether the Windows engine honours it
+  (it is the engine that shows the raw address; the cloud Chrome cannot tell). `webrtc_flags.py` measures it on the PC.
+- Change: a direct profile in mode `Chrome` ("Like normal Chrome") is started with `--webrtc-ip-handling-policy=default --enable-features=WebRtcHideLocalIpsWithMdns`
+  (`profile_rules.webrtc_args`, mirrored by `webrtcArgs` in `src/data/profileRules.js`; used by the launch in `stealth_engine.py`, the launcher .bat written by `server.py` and the dashboard's CLI command).
+  Engine default, Disable WebRTC and every proxied launch are unchanged (no feature switch). Chrome keeps only the LAST `--enable-features` of a command line: nothing else in GhostCore may pass one (a test checks that).
+- `tests/mismatch_probe/webrtc_flags.py`: two more runs, the policy `default` with `--enable-features=` and (control) with `--disable-features=WebRtcHideLocalIpsWithMdns`, and a reading of them: mDNS name / no host
+  candidate (also hidden) / still a raw address (then the policy `default_public_interface_only`, public address only, is the way to hide it).
+- Probe: `probe.js` records the KIND of every ICE candidate (never the address); `check.py`, in `--webrtc Chrome` mode, fails when a host candidate holds a raw address ("the local address is hidden behind an mDNS name").
+  The default mode (`Engine`) still has the same 100 checks.
+- Tests: 388 passed, 1 skipped (+16). Real-browser dashboard check extended with the CLI command's feature switch.
+
+## Wave 3A, fix 14 - WebRTC modes: "Engine default", "Like normal Chrome", "Disable WebRTC"; the leak-guard switch is now one Chrome honours
+
+- Why: the fix 13 probe showed the portable engine gathers no WebRTC candidates (profile 0, untouched engine 0), and a scanner that contacts Google's STUN server showed "STUN Supported: No, 0 candidates"
+  where the user's ordinary Chrome found its public address. ungoogled-chromium documents the reason: its default "WebRTC IP handling policy" is "Disable Non-Proxied UDP" (switch `--webrtc-ip-handling-policy`).
+  Consequence: web calls (Meet, Discord, Zoom in the browser) cannot connect in a profile, and the browser looks hardened where an ordinary Chrome does not.
+- Measured here (Chrome 158.0.8127.88, the same build as the portable engine; `tests/mismatch_probe/webrtc_flags.py`): `--webrtc-ip-handling-policy=disable_non_proxied_udp` and `=default_public_interface_only` gather 0 candidates,
+  `=default` gathers the host candidate, and a stored `webrtc.ip_handling_policy` preference does the same; **`--force-webrtc-ip-handling-policy`, the switch GhostCore passed to proxied profiles until now, changes nothing in
+  Chrome 158** (it exists for embedders such as Qt WebEngine and the content browser tests). The switch beats a stored preference. Proxied profiles were protected only by the engine's own default; on any other Chromium
+  (the probe and CI accept one) they were not.
+- The setting (stored as `proxy.webrtc`, it applies to a direct profile as well):
+  * `Engine` ("Engine default", the default for new profiles): no switch for a direct profile, the engine keeps its own behaviour (today's behaviour of "Proxy IP");
+  * `Chrome` ("Like normal Chrome"): a direct profile is started with `--webrtc-ip-handling-policy=default` and behaves like an ordinary Chrome (host candidates, public address through STUN);
+  * `Disabled` ("Disable WebRTC"): `RTCPeerConnection` / `webkitRTCPeerConnection` are removed from the page, and the browser also gets `disable_non_proxied_udp` so a frame the page script missed cannot leak either;
+  * a profile with a proxy always gets `--webrtc-ip-handling-policy=disable_non_proxied_udp`, whatever the mode: a real Chrome would reveal this PC's own public address through STUN around the proxy.
+  Profiles saved before: "Proxy IP" (and a missing or unknown value) means `Engine` (nothing changes for them); it becomes `Engine` in the file on the next save. "Disabled" stays "Disabled".
+- One rule, three places: `profile_rules.webrtc_mode / webrtc_policy / webrtc_flag` (the server's launcher .bat and the real launch in `stealth_engine.py`) and the same three functions in `src/data/profileRules.js`
+  (the dashboard's CLI command); the config file the page reads carries the canonical mode.
+- Removed: the "Proxy IP (Spoofed)" block in `inject.js` section 14 (it never ran, see fix 13); only "Disabled" acts in the page. The dashboard label "WebRTC Leak Guard / Proxy IP (Spoofed)" became "WebRTC" with the three choices and a line that says what each does.
+- The probe follows the mode: `run_probe.py --webrtc Engine|Chrome|Disabled` (default Engine, so the 100 checks are unchanged). "Chrome" wants candidates (and says which switch to look at when there are none), "Disabled" wants both
+  constructors gone and does not ask to construct one. `probe.js` no longer throws when WebRTC is off.
+- New: `tests/mismatch_probe/webrtc_flags.py` starts the UNTOUCHED engine (no GhostCore) as it comes, with each policy value, with the old switch and with the stored preference, and prints how many candidates of which kind a page would
+  see (never an address). Its verdict says whether "Like normal Chrome" works on that engine. Run it once on the PC after installing: `python tests\mismatch_probe\webrtc_flags.py` (one request to Google's public STUN server; `--no-stun` skips it).
+- Tests: `tests/test_webrtc_modes.py` (22: the rules, JavaScript = Python, the real launch arguments for every mode with and without a proxy, the config file, the launcher .bat written by the real server, inject.js in a real Chrome),
+  `tests/test_webrtc_flags_script.py` (10), `tests/test_probe_webrtc_checks.py` (+5, mode-aware), `tests/webrtc_editor_check.py` (real-browser check of the dropdown, saving and the CLI command; run by hand). Full suite 372 passed, 1 skipped.
+- Not changed: WebRTC in the `Engine` mode is exactly as before. Whether the Windows engine follows `--webrtc-ip-handling-policy=default` (it is upstream Chromium code and the documented ungoogled setting, so it should) is what the first
+  `webrtc_flags.py` run on the PC shows; if it does not, the stored preference works in the same Chrome and GhostCore can write it into the profile instead.
+
+## Wave 3A, fix 13 - the probe compares WebRTC and the `window` names with the untouched engine (diagnostic only, no behaviour change)
+
+- Found by running a scanner (a "Browser Fingerprint Checker", the creepjs.org look-alike) in a profile and in the user's ordinary Chrome (2026-12-06, same Chrome 158, same network):
+  identical hashes for 12 collectors (text metrics, math, SVG, CSS, MIME types, service worker, fonts, console errors, HTML element, lies detection ...), the same single "lie"
+  ("WebGL vendor mismatch between masked and unmasked", a quirk of that checker: masked and unmasked vendor differ in every Chrome) and the same odd "Languages: en-US, en-US, en"
+  line (the checker prepends the primary language). Two real differences: (1) the profile gathered no ICE candidates ("STUN Supported: No", 0 candidates, finished in 0.4 s) where the
+  ordinary Chrome found its public address; (2) the profile's `window` had 1240 names against 1236.
+- Neither can be blamed on GhostCore or on the engine from the scanner alone, because the ordinary Chrome is a branded build and the profile runs the portable Chromium. The probe runs the untouched
+  engine and the profile on the same PC, so it can say which it is. New checks (the probe has 100 checks, 97 + 3):
+  * `RTCPeerConnection` can be constructed and still prints [native code];
+  * WebRTC gathers ICE candidates when the untouched engine does (host candidates only, no STUN server is contacted; an engine that gathers none is not blamed on the profile);
+  * `window` holds the same names as the untouched engine (the failure text lists what was added or is missing).
+  One INFO line shows the candidate counts and types of both.
+- Finding, not changed here: the "Proxy IP" WebRTC block in `inject.js` (section 14) has never run. It declares `const WebRTCProxy = function ...` and later assigns `WebRTCProxy = makeNative(...)`;
+  that throws "TypeError: Assignment to constant variable." inside a try / catch that swallows it, so `window.RTCPeerConnection` stays the browser's own. (Reproduced here by loading the real
+  inject.js in Chrome 158 and reading the swallowed error.) Consequences: WebRTC in a profile is the engine's own behaviour; for a proxied launch the leak protection is the launch flag
+  `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`, not that block; for a direct launch nothing is changed. The block only removed private-address candidates, which Chrome already hides
+  behind .local names. Whether to delete it or to make it work is a product decision (the dashboard calls the mode "Proxy IP (Spoofed)"). Only "Disabled" does something (RTCPeerConnection undefined).
+- Not a GhostCore difference: the ordinary Chrome listed 22 speech voices (3 Microsoft + 19 Google remote voices), the profile 3. The portable engine has no Google voices (known limit, unchanged);
+  the probe already shows the voices of both browsers.
+- Tests: `tests/test_probe_webrtc_checks.py` (8 tests, the judging code with made-up reports: identical reports pass; a profile without candidates fails when the engine has them; both without
+  candidates passes; a throwing constructor fails; a non-native constructor fails; an added or missing window name fails; a missing section fails instead of passing).
+
+## Wave 3A, fix 12 - Pixelscan's mandatory "canvas noise" test passes (hard-edged flat colours are no longer noised)
+
+- Found on Pixelscan (2026-12-06): with the engine version fixed (fix 11) the Browser card still turned red and the verdict stayed "inconsistent". Pixelscan's page code
+  (`CoreTestsService.canvasNoiseOn2d`, a mandatory test of its browser-integrity card) draws 14 solid colours as 5x5 blocks on a 70x5 canvas, sends the canvas through `toDataURL`,
+  loads it as an image, draws that on a second canvas and reads every block back: one pixel that is not the drawn colour fails the test.
+- Cause: GhostCore added its canvas noise to every picture with 8 or more different colours (the rule that keeps near-empty canvases exact). That picture has 14 colours and no
+  anti-aliasing, so it was noised in every profile and the test failed. The untouched browser passes it.
+- Fix (`ghostcore_extension/inject.js` `isRichPixels(d, w)`, copied into the worker shim in `stealth_engine.py` as `rich(d, w)`): a picture is noised only when it has 8 colours AND
+  at least 8 pixels that differ from BOTH neighbours on a row or a column (anti-aliased text, curves, gradients - the content whose rendering really differs between machines).
+  Flat fills, QR codes, colour blocks and hard-edged stripes stay exactly as drawn. The 2D read paths (getImageData, toDataURL, toBlob, OffscreenCanvas) and WebGL readPixels use the
+  same rule, in the page and in workers.
+- Still noised: text, gradients, arcs (a text + gradient + arc picture still gives a different hash from the real machine and from other profiles).
+- Probe: new check "hard-edged colour blocks come back exact through toDataURL (Pixelscan's canvas noise test)" - it fails on the old rule (68 wrong pixels) and passes now. The
+  probe has 97 checks.
+- Tests: `tests/test_flat_block_canvas.py` (7 tests): the rule on flat / blocks / checker / stripes (exact) and gradients / discs (noised); the worker copy gives the page's answer on
+  12 pictures; the rule is used in every read path; Pixelscan's test step by step in a browser for the plain browser and four profiles (every block exact, two runs identical,
+  `toDataURL` still prints as native); a text picture still differs from the real machine and between profiles. `tests/test_noise_seeds.py` follows the new function signature.
+
+## Wave 3A, fix 11 - the installed engine's version is read correctly (every profile claimed "Chrome 256")
+
+- Found on Pixelscan (2026-12-06, right after the engine was updated to Chromium 158.0.8127.88): the card said "Chrome 256.0.0.0 on Windows" and "Your Browser Fingerprint is inconsistent".
+- Cause: `stealth_engine._read_pe_product_version` finds the version in `chrome.exe` by searching for the four bytes `BD 04 EF FE` (the signature of a VS_FIXEDFILEINFO block) and took the
+  first place where numbers behind them looked like a version. chrome.exe 158 carries the same four bytes in its own code (the constant 0x00010000FEEF04BD of a version-resource check,
+  about 1 MB before the real resource); the bytes behind it read as 256.47404.40680.0 (256 is between the accepted 60 and 400, the third number is above 0). chrome.exe 152 had no such
+  place, so nothing showed before. Every profile's user agent, brand list, `Sec-CH-UA` headers and the dashboard's engine label follow that value, so all of them said 256.
+- Fix: a block only counts when it is preceded by its key `VS_VERSION_INFO` (UTF-16) and its structure version is 0x00010000, as in every real resource. On your chrome.exe it now reads
+  158.0.8127.88 (the code constant is skipped).
+- Why the probe did not notice: it expects the version it reads with the same function, so a wrong reading was "expected". New probe check: the Chrome version in the profile's user agent
+  equals the one of the untouched browser (read from the running browser, not from the file). The probe now has 96 checks.
+- Tests: `tests/test_version_detect.py` uses a real resource layout and the 72 real bytes around the code constant; two new tests fail on the old reader (a code constant ahead of
+  the real block is skipped; a file with only the code constant gives no version), one documents why the key check exists.
+
+## Wave 3A, fix 10 - CreepJS: a page script can no longer tell which functions GhostCore replaced
+
+- What was tested: CreepJS (open source, github.com/abrahamjuliot/creepjs) run in a real Chrome 158 with and without a profile. The untouched browser has 0 "lies"; a profile had
+  212 and CreepJS's "stealth" rating said 40 %. Three causes, all fixed in `ghostcore_extension/inject.js`:
+  1. **Cross-realm toString (206 of the 212).** CreepJS makes an empty iframe and takes the browser's own `Function.prototype.toString` from it, then prints every function it
+     tests with that one. GhostCore's script runs its own copy in every frame, but a function made in the page is foreign to the copy in the fresh frame, whose `toString` printed the
+     wrapper's real source code instead of `function getImageData() { [native code] }`. Every replaced function failed "failed toString". Now each copy recognises the other copies'
+     functions by their source text (all copies are the same script) and prints them as native. No Proxy is used (CreepJS catches a Proxy on `Function.prototype.toString`
+     through its error-type / stack / recursion tests; that route was tried and rejected).
+  2. **Plugins ("invalid mimetype").** The stand-in plugin objects had enumerable `name` / `filename` / `description` / `length` / methods, so `Object.values(plugin)` held strings
+     instead of MimeType objects. The browser's own plugin list (Chrome's five PDF viewers, two MIME types) is now left alone; the stand-ins are only used by an engine that reports
+     none, and have the shape of real objects (only the numbered MIME entries are enumerable).
+  3. **Audio ("sample noise detected").** (a) `AudioBuffer.copyToChannel` wrote the page's own samples and the next `getChannelData` then added noise to them; samples the page wrote
+     itself now read back exactly. (b) The noise landed on sample 0..99 of a rendered signal, which is exactly zero in the browser's own output; exact zeros now stay zeros.
+- Result in the same CreepJS run: 212 lies -> 4 (stealth rating 40 % -> 20 %). The 4 left (`Screen failed matchMedia`, `Navigator.platform` and `hardwareConcurrency` "does not match
+  worker scope", "Windows platform and Linux user agent do not match") and `hasBadWebGL` only appear in the test setup used here, which has no DevTools-level overrides and no
+  worker shim; in GhostCore those values are set by the CDP supervisor (screen metrics, user agent, cores) and the worker shim, which this setup cannot run.
+- Pixelscan was read the same way (its page code is public, its verdict is computed on its server): all 61 values its bot check collects were collected in an untouched and a patched
+  browser; the only differences are the identity values a profile is meant to change (screen, cores, GPU, canvas, audio).
+- Probe (`tests/mismatch_probe`): four new checks - a fresh frame prints every replaced function like the untouched browser, every plugin holds MimeType objects and the MIME types equal
+  the untouched browser's, the silent start of a rendered audio signal stays zero, samples the page wrote itself read back exactly.
+- Tests: new `tests/test_creepjs_tells.py` (16 tests: source guards, cross-realm printing of 14 replaced functions in two profiles, toString errors, plugins (browser's own list and the
+  stand-ins), audio; 11 of them fail on the old script). 316 unit tests pass in all.
+- Restart the profile windows after installing (the page script changed): close them and open them again from GhostCore. Nothing else has to be restarted.
+
+## Wave 3A, fix 9 - Randomize gives ultrawide screens as rarely as real PCs have them
+
+- What you saw: 3 of 8 quick random profiles in a row had an ultrawide screen (2560x1080, 2560x1080, 3440x1440). On a 12-thread / 16 GB / 1080p PC like yours the
+  randomizer gave 2560x1080 in 8.0 % and 3440x1440 in 3.6 % of the draws (11.6 % together); 3 or more ultrawides in 8 profiles happened about once in 18 batches.
+- Real figures: Valve's Steam Hardware Survey of August 2026 lists 2560x1080 at 0.67 % and 3440x1440 at 3.12 % of Windows primary displays, and that is an audience of gamers, who
+  own more ultrawides than other people. 2560x1080 was about twelve times too common; 3440x1440 was about right for a gamer but too common for an ordinary PC.
+- Now: the randomizer draws the screen with weights (`PANEL_PICK_WEIGHT` 20 for a normal screen, `OWN_PANEL_PICK_WEIGHT` 80 for the preset's own screen as before, four times as likely,
+  `RARE_PANEL_PICK_WEIGHT` 1 for 2560x1080 and 9 for 3440x1440). On your PC (200 000 draws): 1920x1080 55.9 %, 1920x1200 18.8 %, 2560x1440 18.6 %, 3840x2160 2.9 %,
+  3440x1440 2.0 %, 2560x1600 1.4 %, 2560x1080 0.5 %. Ultrawides are 2.4 % together (was 11.6 %); 3 or more in 8 profiles about once in 1 100 batches (was once in 18).
+- Unchanged: the editor still offers every screen of the class (a profile made by hand can have any of them) and the hardware rules (a profile never has more threads or memory
+  than this PC, every screen is a real panel at this PC's Windows scale).
+- The weights live in `profile_rules.py` and reach the dashboard through the generated `src/data/deviceCatalog.js` (`panelPick`); `src/data/profileRules.js` has the same `panelPool`.
+- Tests: new `tests/test_panel_odds.py` (8 tests: exact odds on your kind of PC, relative weights, every screen still drawable, hand-made ultrawide still valid, the catalog carries the
+  weights, the dashboard's list equals the server's in node; the odds tests fail on the old code). 300 unit tests pass in all.
+- Restart GhostCore after installing (Python changed) and press Ctrl+F5 in the GhostCore page (the dashboard files changed). Profiles you already have are not changed.
+
+## Wave 3A, fix 8 - the canvas noise reads the same through every canvas function (BrowserScan "Canvas Tampering")
+
+- What you saw: BrowserScan listed "Canvas Tampering -5 %" for GhostCore profiles. At 14:07 it did not; it appeared after fix 5 had removed the old size exemptions.
+- What that line is: three canvas checks of BrowserScan merged into one (read from its own code, 2026-12-05). It draws one 240x60 text picture on a canvas element and on an
+  OffscreenCanvas and compares what getImageData, toDataURL, toBlob and convertToBlob give back for it. Pictures that read differently through different functions look
+  "artificially modified". An untouched browser passes; GhostCore's noise did not, for two reasons:
+  1. The noise changed the colours of semi-transparent pixels (the soft edges of text). A canvas stores pixels premultiplied by their alpha, so such a change is rounded when
+     the picture is written back: getImageData returned one value and the picture decoded from toDataURL another (about 300 pixels of that scene).
+  2. In the page script `OffscreenCanvas.convertToBlob` got no noise at all (the context type it looked at is only recorded for canvas elements, never for OffscreenCanvas),
+     while the same canvas's getImageData had it.
+  Before fix 5 the 240x60 size was exempt from noise, which hid both faults (and gave every profile the machine's own canvas hash for that size).
+- Now: the noise changes only fully opaque pixels (exact through premultiplied alpha), in the page script and in the worker shim, and every OffscreenCanvas gets it in
+  convertToBlob, once (the browser's own getImageData is used inside, the patched one would have added it twice). Checked here with a port of BrowserScan's rules: NATIVE, OSC, CNT and
+  CID all pass with the noise on, and getImageData / toDataURL / toBlob / convertToBlob give identical pixels, in the page and in a worker. The pictures are still different in
+  every profile and from the machine's own (BrowserScan's 240x60 text, BrowserLeaks' 220x30, the 122x110 geometry scene). Only solid pixels carry the noise now: a drawing made
+  entirely of semi-transparent pixels is no longer altered.
+- Not changed: "Different time zones -10 %". That line is BrowserScan comparing the name `Asia/Kolkata` (its IP database) with `Asia/Calcutta` (the name Chrome itself reports for
+  India); an untouched browser on this PC gets the same line.
+- Tests: new `tests/test_canvas_read_paths.py` (9 tests, they fail on the old code); the mismatch probe has 4 new checks (91 in all, the first run with them is on your PC).
+  283 earlier unit tests still pass.
+- Restart GhostCore after installing (the worker part is Python) and launch your profiles again; the page script reaches a profile at launch.
+
+## Wave 3A, fix 7 — a much wider pool of real hardware for Randomize (so a random profile is rarely a copy of your own PC)
+
+- Why it was narrow: a website can measure how many threads the PC really has (parallel workers) and gets the real RAM size from a request header, so a profile can
+  never claim more threads or more memory than the PC. On a 12-thread / 16 GB PC that left only 21 presets and 15 graphics chips, and every draw claimed exactly
+  12 threads and 16 GB. Measured over 200,000 draws on this PC (a Ryzen 6000 laptop with a Radeon 680M): the PC's own graphics chip was drawn 4.7 % of the time,
+  and a profile identical to the PC in threads, memory, graphics and screen 2.3 %.
+- Now: 30 more graphics chips and 53 more machines, all of them things that were sold or are commonly built and that this PC can claim.
+  GeForce GTX 1050 Ti / 1060 / 1650 / 1650 SUPER / 1660 / 1660 Ti, RTX 2060 / 2060 SUPER / 2070 / 2070 SUPER, laptop RTX 3050 Ti / 3060; Radeon RX 570 / 580 / 5500 XT /
+  5700 XT / 6500 XT / 6600 / 6600 XT / 6650 XT / 6700 XT / 7600; Arc A380 / A580; the integrated graphics of 2018-2021 laptops (UHD 620, UHD 630, Iris Xe of the 11th
+  generation, Radeon Vega of Ryzen 4000 and 5000) and the 11th-generation desktop UHD 730. Presets pair them with the CPUs they were really sold with
+  (Core i3-8100 ... i5-12400F, Ryzen 3 3100 ... Ryzen 5 7600, Core i5-11400H, Ryzen 5 5600H ...). 4 and 6 threads are now possible (older and budget PCs still run
+  Windows 11), next to 8 and 12.
+- Every PCI id was checked against the public PCI-ID listing (pci-ids.ucw.cz, version 2026.12.04); the 39 ids that were already there were checked the same way
+  and all match. Names that Chrome prints for several chips (for example "AMD Radeon(TM) Graphics": Ryzen 4000, 5000 and 6000 each have another id) are now
+  separate rows with their own id; the old id-less shape of the name still means the first row, so existing profiles are not changed. WebGPU vendor / architecture
+  are derived from the id as before (all 30 are in Dawn's table). A few names whose exact spelling follows a pattern and was not seen on a real machine are listed in
+  `gpu_strings.UNVERIFIED` (RX 570 / 580 "Series", laptop RTX 3050 Ti / 3060, Arc A380 / A580, UHD 620) - worth one capture on a real PC.
+- Believability: cards of a budget class are never paired with a screen bigger than 2560x1440 (the 2060 / 2070 / 5700 XT / 6700 XT class up to 3440x1440); a preset's own
+  screen is four times as likely as any other screen of its class (1920x1200 and ultrawide monitors were drawn far too often); three more real panels (1920x1200 and 2560x1080 monitors,
+  1920x1200 gaming laptops). Threads and RAM of every preset are values its graphics class comes with; the CPU thread counts are checked against a table of the real ones.
+- Result on this PC (same 200,000-draw measurement): fitting presets 21 -> 74, graphics chips drawn 15 -> 44, distinct (threads, RAM, graphics, screen) claims 52 -> 208
+  (5.4 -> 7.2 bits), thread counts {12} -> {4: 2.7 %, 6: 6.7 %, 8: 12 %, 12: 78 %}, the PC's own chip 4.7 % -> 1.3 %, an exact copy of the PC 2.3 % -> 1.05 %
+  (it would be 0.7 % with uniform screens; the realistic screen weighting keeps it a little higher). RAM stays 16 GB: the request header carries the real size.
+- Editor on this PC: 64 graphics cards usable (was 34), 74 presets (was 21), 119 of 123 presets with the "beyond this PC" switch on.
+- Tests: new `tests/test_hardware_pool.py` (11 tests: ids equal the listing, CPU thread counts, class consistency, screen limits, odds on a 12-thread / 16 GB laptop, draws always
+  believable on three hosts); `tests/test_gpu_strings.py` accepts the shared-name ids; the Python / JavaScript parity test (scripted random draws) holds. 283 unit tests pass.
+- Restart GhostCore after installing (Python rules), press Ctrl+F5 in the page. Existing profiles are not touched.
+
+## Wave 3A, fix 6 — BrowserLeaks' canvas now differs per profile; "Quick random profile" is a button on the page
+
+- Real cause of "BrowserLeaks gives the same canvas signature in every profile" (fix 5 below only removed a smaller gap and did not change that page): BrowserLeaks
+  draws its canvas (220x30) inside a hidden `<iframe sandbox="allow-same-origin">`, through `iframe.contentDocument.createElement('canvas')`. Scripts are forbidden in a
+  frame like that, so the script the browser injects into every frame never ran there: the page drew with the browser's own canvas, which has the same signature in every
+  profile and in an untouched Chromium. The same hole showed the machine's real GPU (WebGL renderer) and real core count to any page that asked from such a frame.
+- Fix (`ghostcore_extension/inject.js`): when a page reaches a same-origin frame that forbids scripts (`contentWindow`, `contentDocument`, `window.frames[i]`, a frame that
+  navigated, a frame nested in another frame) the whole script now runs once inside that frame's window, with the profile's settings. Frames that are not sandboxed that way
+  got the script from the browser already and are left alone, so nothing is applied twice. The two getters look native (`[native code]`, same name, length and errors).
+- Reproduced before changing anything, in a real browser that behaves like the extension (script injected everywhere except into script-less sandboxed frames): the frame's
+  canvas was identical for two profiles and for no GhostCore, and the frame reported the real GPU and core count. After: every route into such a frame gives the page's own
+  picture, different per profile and different from an untouched browser, with the claimed GPU and core count.
+- New unit tests `tests/test_scriptless_frames.py` (fail on the old script, pass now). The mismatch probe judges it too (`scriptlessFrame`: 3 more checks), so it can be
+  checked on the real Windows build.
+- Limits: a page that provokes an error inside such a frame sees `eval` in the stack of that frame's functions; a frame that is cross-origin or runs scripts is untouched
+  by this (the first never exposes the page's realm, the second gets the browser's own injection).
+- "Quick random profile" moved out of the "more actions" menu: it is its own button on the Profiles page, left of "New profile" (order now: Quick random profile, New
+  profile, Create many, more actions). Backup and Restore stay in the menu. Same element id, so behaviour is unchanged; `tests/dashboard_buttons_check.py` now checks that it
+  is visible, on the same row, left of New profile, and adds exactly one profile; `tests/profile_editor_check.py` clicks it directly.
+- Correction to fix 5: the 240x60 / 21x120 size exemption it removed was real but is not what BrowserLeaks hit; fix 5 stays (it is harmless and closes a genuine gap).
+- Restart GhostCore after installing, then launch the profiles again: the script reaches a page at launch, so profiles already open keep the old behaviour.
+
+## Wave 3A, fix 5 — canvas noise on every canvas size (BrowserLeaks gave the same signature in every profile)
+
+- Cause: the canvas code skipped canvases of exactly 240x60 and 21x120 pixels (an "integrity canvas" exemption inherited from the first version, with no stated
+  reason). 240x60 is the size of BrowserLeaks' canvas test, so that page - and any page drawing at that size - got the plain, un-noised hash: the same in every
+  profile and the same as an untouched browser. Every other size already carried the per-profile noise.
+- Now no size is exempt (page script `ghostcore_extension/inject.js` and the worker shim in `stealth_engine.py`). Reproduced in a real browser: the classic
+  BrowserLeaks-style canvas at 240x60 and 21x120 was identical for two profiles and for no GhostCore at all; after the change all five sizes tried differ
+  per profile and from an untouched browser. Flat content (< 8 colours), canvases that drew an image, captcha-named canvases and reads under 64 px are still left as drawn.
+- New unit tests `tests/test_canvas_sizes.py` (source guard + real-browser check when Playwright and a Chromium are available; fail on the old code, pass now).
+- The mismatch probe judges it too (`a 240x60 / 21x120 / 300x60 canvas carries the noise`), so a size gap can no longer pass unnoticed: 84 checks.
+- Restart GhostCore after installing (stealth_engine.py is Python), then launch the profiles again: the script reaches a page at launch.
+
+## Wave 3A, fix 4 — deleted profiles stay deleted; Chromium setup pop-up
+
+**Profiles came back after "delete all" and a restart**
+- Cause: an empty `profiles.json` (the saved result of deleting every profile) was treated like a fresh install, so on every load the server put the
+  two starter profiles (Ryzen 5 6600H, Core i5-12400) back.
+- Now the starter profiles are created only when `profiles.json` does not exist yet (a fresh install) or cannot be read at all and has no backup.
+  A saved empty list stays empty, also after restarting with start.bat. New test: `tests/test_server_profiles.py::test_b_deleting_every_profile_keeps_the_list_empty`.
+
+**Chromium Browser Core Setup pop-up**
+- "Install Selected Version" looked clickable with nothing picked (when an engine is already installed) and then did nothing. It is now greyed out and says
+  "Select a Version First" until a release is picked.
+- A series or version search with no result showed three old built-in releases as if they were the result. It now says "No versions found".
+- While an install runs, the "Show all versions for a series" / "Enter a specific version string" options and their Fetch buttons are locked too.
+- If fetching a series or version fails, the Fetch button comes back instead of staying on "Fetching...".
+- New real-browser check: `tests/chromium_modal_check.py` (installed engine and first install; every option, button, progress, finished and failed state; nothing is downloaded).
+
+## Wave 3A, UI update — professional light look, simpler screens, logo and branding kept
+
+Same functions, new look. The dashboard moves from the dark neon theme to a light professional one (navy sidebar, white panels, one blue accent).
+
+**Branding stays visible**
+- The real emblem (`assets/logo_emblem.png`) sits at the top of the navy sidebar in a dark tile, with the GhostCore wordmark (light cyan-to-blue
+  gradient, readable on navy) and "Anti-Detect Studio" under it. The same emblem is in the Edit Profile header.
+- The matrix dot background is kept (blue and slate dots at higher opacity so they show on the light page). The white rabbit is kept: it now has
+  a dark outline and shadow so it is visible on white, and its Speed badge is light.
+- Nothing in `assets/` is touched by this update.
+
+**Profiles page**
+- One toolbar: search and count. A selection bar (Run, Stop, Clone, New fingerprint, Delete, Clear selection) appears only while rows are ticked.
+- Row: name, copyable profile ID chip and tags | system (OS, browser, screen, threads, RAM) | proxy chooser | status | Launch or Stop, Edit and a
+  "more actions" menu (Cookies, Command line, Virtual sandbox view, Clone, Delete profile). Backup, Restore and Quick random moved into the "more actions" menu
+  next to New profile and Create many.
+- New: **Clone** in the row menu (same code as the bulk Clone). The **Virtual sandbox view** was only reachable from code before; it is in the row menu now.
+- Menus close on Escape, on a click elsewhere, on scroll and on resize; the row menu is drawn above the table so it is never cut off.
+- On narrow windows the table scrolls sideways and the action buttons stay in view.
+
+**Proxies page**
+- Test all proxies, Import .txt, an **Export** menu (all, working only) and a **Clean up** menu (remove proxies that do not work, delete all).
+- One "Add proxies" box: paste lines in any supported format; each line is shown as read (type, address, with login or not, or "Cannot read") and the
+  button says how many it will add. The one-by-one form is kept under "Add one proxy by hand"; "Fill the form below from the first line" still works.
+- Filters are segmented buttons (status, type). New proxies now show "Not tested yet" instead of a made-up "50 ms working"; Test all fills in the real result.
+
+**Edit Profile dialog**: four tabs (1 Basics, 2 Hardware, 3 Network and location, 4 Extensions). The amber "choices this PC cannot really have" switch is the first
+control of tab 1. Hidden tabs stay in the page, so nothing typed is lost when you switch and Save stores every tab.
+Cookies, CLI, Create many, the browser installer and the sandbox pop-up keep their content with the new colours; the sandbox pop-up has a labelled Close button.
+
+**Checks**: `tests/dashboard_buttons_check.py` now also covers the menus, clone and delete from the row menu, the selection bar, the four tabs, the
+Proxies page, and that the logo, wordmark, matrix canvas and rabbit are on the page (24 button sequences + the shell checks pass). `tests/profile_editor_check.py`
+shows all tabs together while it drives every field and opens "Quick random" from the menu. Unit tests: 261 passed. Every element id and button class that the old
+page had is still there.
+
+## Wave 3A, fix 3 — buttons that stopped reacting, and the switch comes first in the editor
+
+- **Bug (already in the version before wave 3A): after clicking "CLI" on a profile row, no other button reacted until the page was reloaded.**
+  The CLI popup used a variable `targetUrl` that was never defined, so drawing it threw. Its state flag stayed set, so every later redraw (Launch,
+  Cookies, Edit, Delete ...) threw too, and the page looked frozen. Fixed: the command now ends with the profile's own start page (http(s) or
+  about:blank, the same rule as the downloadable launcher). Beyond that, a popup whose drawing code throws is now drawn as nothing, its flag is
+  cleared and the reason goes to the browser console, so one bad popup can no longer freeze the dashboard.
+- New check `tests/dashboard_buttons_check.py` (real browser, not part of the unit-test run): clicks Launch, Cookies, CLI and Edit, closes each
+  popup in every way the page offers, then clicks every button again; nothing may cover a button, every click must do something, the page must
+  not throw. 24 sequences pass; the version before this fix fails it (nine "targetUrl is not defined" errors).
+- The amber "Allow choices this PC cannot really have" panel is now the first block of the Edit Profile dialog, above the machine preset: it decides
+  which presets, cards, thread counts, RAM sizes and screens the lists below offer. The editor check asserts the order.
+- The thread list label "12 threads (same as this PC)" was cut off in the narrow dropdown; it now reads "12 threads (this PC)".
+- No change to the rules, the engine or the data.
+
+## Wave 3A, fix 2 — more choices in the editor, and an opt-in switch for claims this PC cannot really have
+
+Why: on a 12-thread / 16 GB PC the editor greyed out most cards and presets (screenshot: RTX 4090 / 4080 / 3090, most 12-thread machines).
+Part of that was right (a profile must not claim more threads than the PC has) and part was my thresholds being stricter than reality.
+
+**What is greyed now, and why (three tiers)**
+1. *Normal*: the machine is believable and this PC can really be it. No warning.
+2. *Unusual, still selectable*: the card is real and this PC can claim it, but the pairing is rare (an RTX 4090 desktop with 12 threads or
+   16 GB, an RX 7900 XTX with 16 GB). It is marked "uncommon with this card" and the coherence line shows a warning (`soft:threads-rare`,
+   `soft:ram-rare`). Defaults, presets and Randomize still prefer the usual pairing.
+3. *Beyond this PC*: needs more threads than the PC has, another memory bucket, or a screen smaller than the real one. Greyed out unless the
+   profile has the new switch (below).
+- Thresholds relaxed: RTX 4090 / 4080 Super / 4080 / 3090 / 3080 Ti and RX 7900 XT / XTX accept 12 threads; Iris Xe accepts 12 (it never had
+  16+, that was a catalogue error). Still impossible at 12 threads: Arc (Meteor Lake H, 18), Radeon 780M (16), the laptop RTX 4070 / 4080 / 4090.
+- **7 new presets** (three 12-thread Iris Xe ultrabooks, two 12th-gen i5 gaming laptops with an RTX 3050 / 4050, two desktops with an RTX 3060 / 3070):
+  **70 presets, 21 fit a 12-thread / 16 GB PC** (was 14 of 63); 34 of the 39 cards are selectable there (was 26).
+
+**New: "Allow choices this PC cannot really have" (per profile, off by default)**
+- A checkbox in the Edit Profile dialog (`hardware.beyondPc`). Only a stored `true` counts (`"true"`, `1` and so on are repaired to off).
+  With it on, the card, thread, RAM and screen lists come from the machine class alone: 39 of 39 cards and 66 of 70 presets are selectable on a
+  12-thread PC (the other four need a laptop panel that does not exist at this PC's 100 % Windows scale; the scale stays real).
+- The system stays this PC's own Windows (fonts, scrollbars and emoji are the real ones), and the screen scale stays real.
+- The dialog lists, for the open profile, what a website could catch (`host_differences`): *threads* (parallel workers measure the real count),
+  *memory* (`navigator.deviceMemory` against the `Sec-CH-Device-Memory` request header, which comes from the real RAM), *screen* (a maximised
+  window would be bigger than a smaller claimed screen). The same list is logged when such a profile starts.
+- Engine: `claimed_hardware(..., beyond_pc=True)` and `prepare_profile_extension(..., beyond_pc=True)` write the profile's own threads and memory
+  into `config.js` and the DevTools settings; every other profile on the same PC is still held to the PC. `GHOSTCORE_HOST_LIMITS=0` still turns
+  the limits off for all profiles.
+- Not changed by the switch: the GPU strings a site sees come from the claimed card while WebGL / WebGPU limits come from the real GPU (the
+  existing documented limit), and nothing the switch does can affect the PC itself.
+
+**Measured (Linux, real Chromium 153)**
+- Probe with the switch on (claim 24 threads / 32 GB on a 2-thread / 8 GB container): all contexts (main page, iframes, dedicated / shared / service
+  worker) agree on 24 / 32; the header says 8 against JavaScript 32; parallel workers run 1.96 at a time against a claim of 24. 79 checks pass,
+  those two measurements are reported as INFO. Without the switch: 80 pass, the claim is capped at the PC's threads.
+- 262 unit tests OK (one skipped, Windows-only), the editor check on three simulated PCs (12 / 16, 20 / 32 at 125 %, 8 / 8 Windows 10) with the switch ticked,
+  every card and preset applied, saved, reopened, unticked (values snap back inside the PC).
+- New: `tests/mismatch_probe/run_probe.py --beyond`, a parallel-worker measurement in `probe.js`, `BeyondPcTests` (engine), `WideChoiceTests`
+  (rules), switch cases in the JS parity test and in `tests/profile_editor_check.py`.
+
+**Not verified (needs the real Windows PC):** the dashboard editor on the real PC; a Windows scale other than 100 %; how the real AMD GPU
+differs from the claimed NVIDIA card in WebGL / WebGPU limits; a parallel-worker measurement on a real 12-thread CPU under load.
+
+## Wave 3A, fix 1 — a profile is always one believable machine that this PC can claim
+
+Why: the Edit Profile dialog let you pick a vendor, a renderer and a preset independently (for example an NVIDIA vendor with an AMD
+renderer), the randomizers could draw combinations no real PC has (an Adreno GPU in a Windows profile, 2 GB of RAM with a 24-thread CPU),
+and a profile could claim more threads / memory / screen than the PC it runs on, which a website can measure. The Windows probe run also
+showed two more seams: the profile reported a made-up `platformVersion` and a fake list of audio / video devices.
+
+**Profile generation (one rules module, used everywhere)**
+- New `profile_rules.py` (Python, authoritative) and `src/data/profileRules.js` (the same rules for the dashboard; a test runs both on the
+  same random draws and compares). Every way of making a profile goes through it: the editor, presets, Randomize, quick random, bulk
+  generation, clone, defaults, and the server when it loads or saves a profile.
+- **One graphics-card choice.** The separate vendor / renderer fields are gone. You pick the GPU once (39 real Windows GPUs, each with its
+  real Direct3D renderer string and PCI id); the vendor, the renderer, the WebGPU vendor / architecture are derived from it and cannot disagree.
+  Free-text renderers are no longer possible.
+- **Only possible options are offered.** Each GPU belongs to a class (laptop iGPU, laptop dGPU, desktop dGPU, desktop iGPU) that fixes
+  which thread counts, RAM sizes, screens (with Windows scale factors) and Windows versions it is sold with; the CPU, RAM, resolution and
+  OS lists are rebuilt from it. Options that cannot fit are greyed out with the reason ("not possible on this PC: ...").
+- **63 machine presets** in three groups (laptops and ultrabooks, gaming and creator laptops, desktops and workstations), each checked
+  against the rules by a test. A preset that cannot run on this PC is greyed out.
+- **Honest-host limits.** The first start reads this PC through one untouched browser run (`host_info.py`, cached in `host_snapshot.json`
+  per Chromium and Windows build): threads, `deviceMemory`, screen, scale, Windows build. A profile never claims more threads than the PC has
+  (parallel workers can measure that), its RAM is this PC's own `deviceMemory` bucket (the `Sec-CH-Device-Memory` request header comes from
+  the real RAM and cannot be changed), and its screen is never smaller than the real one. Windows scale is the real one: the claimed
+  physical panel divided by this PC's scale gives the CSS screen. `GHOSTCORE_HOST_LIMITS=0` turns the limits off, `GHOSTCORE_HOST_SNAPSHOT=0`
+  skips the browser run (values come from the OS instead), `GHOSTCORE_HOST_SNAPSHOT_FILE` moves the cache. `GET /api/host` and
+  `POST /api/host/refresh` expose it to the dashboard.
+- **Existing profiles are repaired, never silently swapped.** A valid GPU is always kept; the rest (threads, RAM, screen, OS) is snapped to
+  what that GPU class and this PC allow. Opening a profile that needed repair shows a notice listing each change; the server repairs the
+  stored profile at start-up and at launch and logs it once.
+- **Randomizers fixed.** No more Adreno / mobile GPUs, no RTX 3080 default, no random CPU or RAM independent of the GPU; threads and memory
+  follow the GPU class. `normalize_profile` is idempotent (a test normalizes every result twice).
+
+**Engine and extension**
+- `navigator.hardwareConcurrency` is the claimed value (no old 16/8/4/2 clamp); `navigator.deviceMemory` is a Chrome 152+ desktop value
+  (2, 4, 8, 16, 32; Chrome rounds to the nearest power of two, ties go down) and equals the real header.
+- **`platformVersion` comes from the real browser** (host snapshot) when the profile claims this PC's own OS version (Windows 11 reports
+  "19.0.0" here); otherwise Windows 10 is "10.0.0" and an unknown Windows 11 build "15.0.0".
+- **Screen: one number for both writers.** The extension's `screen.*` getters used the physical panel size while the DevTools emulation used the
+  CSS size, so at a Windows scale above 100 % a page saw two different screens. Both now get the CSS screen (claimed panel divided by this PC's
+  real scale; tested with a browser forced to 125 %). `screen.availWidth / availHeight` use this PC's real taskbar when the profile claims its own
+  Windows (48 px on Windows 11 here; the fixed 40 px of the old code only matched Windows 10) and the usual taskbar of the claimed system otherwise.
+- **No fake media-device list.** `enumerateDevices` is not patched any more; it lists what the real browser lists.
+
+**Probe, tests, tools**
+- `tests/mismatch_probe`: expected threads / memory now derive from the real browser, and new checks compare `platformVersion` with the
+  untouched browser (shape only on a non-Windows host), `screen.avail*` (Windows hosts), the media-device list, `Sec-CH-Device-Memory` against `navigator.deviceMemory`, and the host
+  snapshot against what the untouched browser reports. 80 checks, all PASS on Linux (Chromium 153).
+- New tests: `test_engine_config.py` (CSS screen and taskbar in config.js), `test_profile_rules.py`, `test_profile_rules_js_parity.py`, `test_host_info.py`, `test_server_profiles.py`;
+  `tests/profile_editor_check.py` drives the real dashboard in Chromium (every GPU card, every preset, Randomize x150, quick random,
+  bulk, a broken profile, clone) on three simulated PCs and checks that the controls and the stored profiles stay believable.
+- `tools/build_catalog.py` generates `src/data/deviceCatalog.js` from `profile_rules.py` (`--check` fails when it is stale);
+  `tools/upgrade_catalog.py` is removed (retired by the installer); `tools/capture_to_preset.py` writes presets in the new format.
+- Measured on Linux: 242 unit tests OK (1 skipped, Windows-only), 10 291 subtests; editor check on 3 PCs; probe 80/80 at 100 % and at a forced 125 % scale.
+
+**Not verified (needs the real Windows PC):** the first host-snapshot run on Windows and the Windows 11 `platformVersion` it reads; the
+screen / scale arithmetic on a PC with a scale other than 100 %; `--window-size` being read in DIPs there; whether a real AMD GPU shows a
+difference the Linux software renderer cannot.
+**Known limits:** profiles are limited to this PC (a 12-thread / 16 GB PC fits 14 of the 63 presets; the rest are greyed out, not hidden);
+the profile keeps the "Google Chrome" brand, but the portable Chromium has no Widevine DRM module (an untouched Chromium build
+has none either), so a site that tests Widevine through `requestMediaKeySystemAccess` can tell this build from real Chrome (not faked on purpose: a
+half-faked DRM answer would be a new seam); all profiles on one PC share its fonts and scrollbars.
+
+## Wave 3A — one writer per signal, Windows only, noise keyed to the pixel
+
+Why: a mismatch audit (a probe page run in an untouched browser and in a profile, comparing every context) found places where the
+profile contradicted itself or the real browser. The fixes follow one rule: **every signal has one writer** — the browser's own switch or the
+real value first, DevTools `Emulation.*` second, an injected patch only where nothing native exists — and a value is never faked in one
+context and real in another.
+
+- **Windows only.** macOS, Linux and mobile are gone from the catalog (50 → 40 presets, 9 Apple GPUs removed), the dashboard (OS lists, OS
+  handler, randomizer, mobile GPU map), `gpu_strings.py`, the engine and the extension. A profile saved with one of them is converted to
+  Windows 11 when it loads (new `os_support.py`: user agent, GPU, group, tags, scale factor; logged once per profile, stored on the next save).
+  The reason: fonts, emoji, scrollbars, GPU limits and voices of the real Windows machine show through any other claim.
+- **Brand list from Chromium's real algorithm** (`client_hints.py`): the "Not A Brand" entry, its version and the order are derived from the
+  major version, as Chromium does. Verified against the real lists of Chrome 120, 124, 126 and an untouched Chromium 153 (the tests also pin 125 and 131 from values I remember
+  from real traffic; those two were not captured on this machine).
+  Headers (DevTools emulation) and `navigator.userAgentData` (extension, workers) read the same function.
+- **The extension no longer rewrites request headers.** Its declarativeNetRequest rules produced a second brand list that disagreed with the
+  JavaScript one, and added client-hint headers to worker requests where real Chrome sends none. Rules saved in a profile by older versions are
+  removed on the next launch.
+- **Canvas noise is keyed to the pixel's position**, not its index in the buffer that was read. The same pixel is changed the same way by
+  `getImageData` of any region, `toDataURL`, `toBlob`, `OffscreenCanvas`, WebGL `readPixels` (mapped to top-left coordinates) and inside
+  workers (the shim carries an identical function; a test runs both and compares). Attached canvases are covered now (they returned the real,
+  machine-wide hash before). Reads of 64+ pixels are covered (it was 16x16); flat content is left exactly as drawn; a canvas that drew an
+  image is left as drawn. Reads below 64 pixels stay untouched on purpose (colour pickers and hit-testing canvases read exact values).
+- **Audio noise is applied once per buffer.** The old code added it again on every `getChannelData` call and once more in `startRendering`, so the
+  same buffer gave different samples on each read. `copyFromChannel` now agrees with `getChannelData` from any offset.
+- **WebGL: only the unmasked vendor / renderer strings change.** `MAX_TEXTURE_SIZE`, `MAX_RENDERBUFFER_SIZE`, `MAX_VIEWPORT_DIMS`, the
+  extension filter and the shader-precision fake are gone: they were not applied in workers, so a page could compare contexts.
+- **WebGPU:** vendor and architecture come from Dawn's own table (`gpu_info.json`) using the PCI id inside the claimed renderer, so WebGL and
+  WebGPU name the same GPU (all 27 catalog GPUs map; for example RTX 4070 → `nvidia` / `lovelace`, Arc A770 → `intel` / `gen-12-hp`). `device` and
+  `description` are left alone: Chrome returns empty strings for them, the old code filled in the renderer text. In workers the patch is applied
+  on the first read of `navigator.gpu` (measured: the worker's WebGPU classes do not exist yet when DevTools runs the shim).
+- **Removed because they created seams:** the font-measurement shield (±2 px noise on off-screen elements, the cause of a scrollbar reading of
+  17 instead of 15), the `measureText` width offset (an own accessor on `TextMetrics`, not applied in workers), the invented speech-voice
+  list, and the `navigator.webdriver` patch (it is already `false`, measured with and without the DevTools port).
+- **New: `tests/mismatch_probe`** (see README) and 20 more unit tests: brand list against real Chrome values, OS conversion, WebGPU table, page /
+  worker noise parity, block-versus-whole noise, `readPixels` versus 2D canvas, no header rewriting.
+- Measured on Linux (Chromium 153, software GL): 185 unit tests OK (1 skipped, Windows-only); fingerprint audit 68/68 on both profiles; leak audit 47/47; probe 73/73.
+- **Not verified (needs a Windows PC with a real GPU):** the probe's GPU, WebGPU, font and scrollbar rows against real hardware; the Dawn
+  architecture strings against what Chrome prints on Windows (the table is Dawn's, copied from its source, not captured); `platformVersion`
+  (the profile claims Windows 10.0.0, Windows 11 reports 13+); codecs, Widevine and `outer` versus `avail` window geometry.
+- **Known limits:** all profiles on one PC share its fonts; reads below 64 pixels are not noised (a page comparing tiny reads with a whole
+  read can see the difference); the claimed GPU is only as convincing as its distance from the real one.
+
+## Wave 2, fix 2 — DPAPI check no longer permanent after one failure
+
+Seen on a real PC after wave 2: the start-up line said *"Encryption at rest is unavailable"* although `python secure_store.py` printed
+`backend: dpapi / round trip: OK` and a sealed proxy password was read fine at launch.
+
+- The DPAPI self-test result used to be remembered for the whole run, so one failed attempt at start-up switched encryption off until the
+  next restart. A success is still kept; a failure is now repeated after 2 seconds, and the server tries once more (after a 2 s pause) before it
+  warns.
+- The warning now names the reason (for example `OSError: DPAPI call failed (error 5)`); no secret is ever part of it.
+- Tests: 4 more in `tests/test_secure_store.py`; 165 unit tests.
+
+## Wave 2, fix 1 — the browser logs in to the bridge over DevTools as well
+
+Found on the first Windows run of wave 2: the ready gate worked (the extension checked in 0.67 s after the bridge started) but a profile
+launched from the dashboard still showed *"The proxy http://127.0.0.1:… requires a username and password"*, although the proxy login and the
+exit-IP lookup through the same proxy had worked.
+
+- **What was wrong.** A login challenge that the extension does not answer opens that box. The extension API is not allowed to see some
+  of the browser's own requests (a Linux run showed `clients2.google.com`, `update.googleapis.com` among the requests that were refused and
+  never answered), and it cannot answer a request that is already running when it loads. My Linux tests only checked that pages load,
+  so a box for such a request could not show up there.
+- **Fix.** The supervisor, which already holds a DevTools connection to every tab, now also answers the bridge's login itself
+  (`Fetch.authRequired`, only for the bridge's own address, never for another proxy or a website login). Only page loads (documents and
+  iframes) are routed through it, a handful per page; images, scripts and the rest are not touched. The extension stays the first way
+  in, DevTools the second. A refused login is answered twice at most, then cancelled (no loop, no box).
+- **Ready gate.** Held requests still wait for the extension (it can answer requests that started before DevTools attached); if only
+  DevTools is up, they wait `GHOSTCORE_BRIDGE_DEVTOOLS_GRACE` more seconds (default 3), then get their challenge.
+- **Diagnostics.** `/api/profiles/diagnostics` now says which of the two is ready (`readyVia`, `extensionReady`, `loginHandlerReady`) and
+  lists host *names* the bridge refused and never let through (`hostsNeverAnswered`; names only). The console warns separately when
+  only the extension is missing (pages load, but its page-level protections may not be active).
+- **Saved passwords that cannot be decrypted.** If a sealed (DPAPI) proxy password cannot be decrypted in the running server, the launch
+  now logs a warning and uses an empty password instead of sending the sealed text to the proxy as a password.
+- **Tests.** `tests/test_cdp_auth.py` (10), new bridge tests (4 more, 42 in the two files), and the leak audit now also runs each upstream
+  type with the extension made unable to log in (8 more checks): 47 checks in all. 161 unit tests.
+
+## Wave 2 — fingerprint quality
+
+### The sign-in box on the first page (found and fixed)
+- **Cause (reproduced in a real browser).** The browser's very first request after launch could arrive before the per-profile extension
+  had installed the listener that answers the local bridge's login. That request was refused and Chromium showed *"The proxy
+  http://127.0.0.1:… requires a username and password"*. Navigating a few seconds later worked, which is why it looked random.
+- **Fix.** The extension now reports in to the bridge the moment its listener is installed (`GET /ghostcore-ready` with the per-launch
+  secret, on 127.0.0.1 which is never proxied). Until then the bridge **holds** a request that has no credentials (up to 10 s,
+  `GHOSTCORE_BRIDGE_READY_WAIT`) instead of refusing it. Requests that already carry the secret are never delayed.
+- **Diagnostics.** If the extension never reports in, the log says so with the likely causes. `GET /api/profiles/diagnostics` shows, per
+  running profile, whether the extension is alive and how many challenges were answered. No secret is included.
+
+### Bridge bugs found by the new leak audit
+- Plain `http://` pages through a **SOCKS5** proxy never worked (the SOCKS login was skipped); fixed. HTTPS was not affected.
+- **IPv6** literals (`http://[2001:db8::1]/`) were mangled; they are now sent as real IPv6 addresses (SOCKS5) or bracketed (HTTP proxy).
+- A host name made only of digits was sent as an IPv4 address; names are now always sent as names (the proxy resolves them, never this PC).
+- One client connection can carry only one plain-HTTP request now (`Connection: close`). Before, a second request on the same connection
+  could reach the first request's server (SOCKS) or lose the upstream login (HTTP proxy).
+- An HTTP upstream's reply is judged by its status code, not by the text "200" appearing somewhere in the status line.
+- A failed SOCKS5 handshake no longer leaves its socket open.
+
+### Time zone and language follow the proxy's EXIT address
+- GhostCore used to look up the proxy's **entry** address from your PC. For gateway / residential / rotating proxies the exit is somewhere
+  else, so the time zone and language disagreed with the IP websites see. At **launch** the lookup is now asked **through the proxy** (a
+  short-lived bridge to the same upstream), so it describes the exit address, and the launch no longer sends the proxy's own address to a
+  lookup service when that works. It falls back to the old lookup if it fails (logged), is cached for 10 minutes, and runs in the
+  background launch so the dashboard does not wait. `GHOSTCORE_GEO_LOOKUP=0` still disables every lookup; `GHOSTCORE_GEO_URL` points it at
+  another service (used by tests).
+- **Not changed:** saving a profile and the dashboard's proxy preview / proxy test still look up the proxy's *entry* address directly (as
+  before) to fill the saved card; with `GHOSTCORE_GEO_LOOKUP=0` none of that happens. The browser uses the exit's values at launch.
+
+### Canvas / audio noise is now unique per profile
+- Canvas noise used only a per-channel delta and a stride, so there were just **208** different patterns (two of any 20 profiles shared
+  one 62% of the time). A per-profile 32-bit salt now decides, pixel by pixel, whether the ±1 goes up or down, and the starting offset
+  varies too: 10,000 of 10,000 sample profiles produced a different canvas result, still at most one level per channel and identical in
+  every tab, iframe and worker. Audio noise has about 9 million values instead of 900.
+
+### WebGL strings in the shape a real Chrome reports
+- Windows: `ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 (0x00002786) Direct3D11 vs_5_0 ps_5_0, D3D11)` — the PCI device id and the `, D3D11`
+  suffix are part of every current Chrome's string and were missing. Laptops that named a desktop card now report `… Laptop GPU`.
+  macOS uses the Metal form (`ANGLE (Apple, ANGLE Metal Renderer: Apple M3 Max, Unspecified Version)`), Linux the OpenGL form (a Linux
+  user agent with a Direct3D renderer was an instant tell).
+- `gpu_strings.py` upgrades older saved profiles automatically at save and launch; `tools/upgrade_catalog.py` rewrote the 50 presets and
+  the dropdown. **The PCI ids come from public ID listings, not from captures on your hardware** — `gpu_strings.UNVERIFIED` lists the
+  ones I am least sure of. `tools/capture.html` (open it in a real Chrome on a real PC, no network) and `tools/capture_to_preset.py`
+  turn a real machine into a preset and confirm or correct an id.
+
+### One engine, not two
+- The old one-shot CDP injector (`apply_cdp_stealth`, ~1,300 lines) is gone; `stealth_engine.py` went from 2,299 to about 960 lines.
+  If the supervisor cannot run, the log says exactly why and that native time zone / locale / user-agent overrides are not applied.
+- `tools/retire_dead_files.py` moves six dead helper scripts (patch scripts, `ultimate_weapon.py`, `cdp_injector.py`, `emoji_log.txt`) into
+  `_retired/<date>/` — it never deletes anything.
+
+### Leak audit and tests
+- `tests/leak_audit/run.py` launches a real Chromium through the real bridge against a fake HTTP and a fake SOCKS5 upstream and checks, from
+  the proxy's side: names reach the proxy as names (no local DNS, including from workers and WebSockets), IPv6, a LAN-address navigation
+  goes through the proxy, WebRTC exposes no address, the browser tree opens no direct sockets (Linux), the bridge's own login never reaches
+  the upstream, and the first page after launch loads. A negative control with no proxy proves the probes can see a direct connection.
+  It also checks that a profile saved with Chrome/130 launches as the installed version (user agent, brands, full version).
+- 147 unit tests (was 84): noise seeds, exit geo, GPU strings, bridge ready-gate and protocol edge cases, version detection, tools.
+  `tests/fp_audit`: 68 / 68 for both profiles.
+
+### Still true
+- Real GPU limits, installed fonts and TLS / HTTP2 fingerprints are those of the machine and the Chromium core.
+- The bridge lives inside the GhostCore process; closing GhostCore cuts proxied profiles until they are relaunched.
+
+## Wave 1 — reliability and access control
+
+### Profiles stop cleanly and survive restarts
+- **Graceful stop.** *Stop* now asks the browser to close itself (`Browser.close`), so cookies and local storage are flushed to disk
+  (a hard kill loses up to ~30 seconds of writes). It waits up to 10 s, then falls back to ending the process tree. The result is
+  reported as `graceful`, `forced` or `not-running`.
+- **Restart-proof discovery.** After GhostCore itself is restarted or crashes, running profiles are found again. Chromium only writes
+  `DevToolsActivePort` when the debugging port is `0`, so GhostCore also keeps `ghostcore_run.json` in each profile folder; a profile
+  counts as running only when that port answers *and* the process behind it is the recorded one. Works on Windows (no `SingletonLock`).
+- **Idempotent launch.** Pressing *Launch* on a running profile returns `alreadyRunning` instead of starting a second browser on the
+  same folder; double clicks return `alreadyLaunching`.
+- **No false "stopped".** A browser that was just started is no longer dropped from the running list before it has opened its
+  debugging port (45 s grace, and process liveness is checked first).
+- **Profile folder rule.** An existing `<id>_*` folder always wins, so renaming a profile no longer opens a new, empty profile.
+
+### Cookies work through the browser
+- Import, export and clear now go through DevTools (`Storage.setCookies / getCookies / clearCookies`) instead of editing the cookie
+  database by hand (which Chromium discards when it does not match its own encryption and meta table). They work on a running
+  profile, and on a stopped one through a short, invisible helper browser on the same folder.
+- Accepts JSON (extension export, Playwright, `{"cookies": [...]}`) and Netscape `cookies.txt` (including `#HttpOnly_` lines).
+  Reports how many cookies were accepted, which failed and why, and how many session cookies were kept for a year.
+- Export returns real values (including `httpOnly`, `sameSite`, expiry); a failed export shows an error instead of saving an empty file.
+
+### Data safety
+- `profiles.json` and `proxies.json` are written atomically (temp file, flush, fsync, replace), serialised by a lock, with three rolling
+  backups (`.bak`, `.bak.1`, `.bak.2`). A damaged file is set aside as `*.corrupt-<time>` and the newest good backup is used.
+- Reading no longer writes; a failed save returns an error instead of silently losing the change.
+
+### Access control
+- **Dashboard token.** The API and every file now require a random token (`ghostcore.token`, or `GHOSTCORE_API_TOKEN`). GhostCore opens
+  the dashboard with a private link that sets an `HttpOnly`, `SameSite=Strict` cookie; scripts send `X-GhostCore-Token`. Other programs
+  running as you, and other users of the PC, can no longer drive your profiles by calling `localhost:3000`. The token is never written to
+  the log.
+- **Proxy bridge login.** The local bridge now answers `407` unless the caller presents a per-launch secret. The per-profile extension
+  answers Chromium's proxy challenge itself (it reads the secret from `proxy_auth.js` inside the extension's service worker, not from a
+  page-visible script). Other local programs can no longer use your proxies through the bridge port. The secret never leaves the machine
+  and is stripped before anything is forwarded. `GHOSTCORE_BRIDGE_AUTH=0` turns this off.
+
+### Dashboard
+- Everything that comes from a profile, a proxy, an imported backup or the server is now HTML-escaped. Before, a profile named
+  `<b>x</b>` injected live markup into the table, and a name containing a quote was cut short in the edit dialog (and would be saved back damaged).
+- A refused request (401) shows a clear "reopen from start.bat" message.
+
+### Tests
+- 84 unit / integration tests (was 25): token, store, cookie conversion, bridge authentication (HTTP and SOCKS5 upstreams),
+  header hygiene. `tests/fp_audit` is unchanged at 68 / 68 for both profiles.
+
+### Developer aids
+- `GHOSTCORE_CHROMIUM_PATH` overrides the browser executable. The Chromium version lookup is cached (it used to start PowerShell on
+  every dashboard refresh).
+
+### Known limits (unchanged)
+- Spoofing is done with DevTools and an extension on top of a stock Chromium core: it cannot change TLS / HTTP2 fingerprints, real
+  GPU limits or installed fonts.
+- The proxy bridge lives inside the GhostCore process: if GhostCore is closed, profiles that use a proxy lose their connection until they
+  are relaunched (GhostCore logs a warning when it finds such a profile after a restart).
+- The extension is loaded with `--load-extension`, which branded Google Chrome 137+ no longer honours; use the portable Chromium.
+
+## Round 2 — security, anonymisation quality, open-source readiness
+
+### Security
+- Dashboard server: loopback bind, Host/Origin allow-list, Fetch-Metadata (`Sec-Fetch-Site`) check, no CORS, static-file allow-list, POST size cap
+  (413), profile-id validation, hardened cookie-database path resolution, strict CSP + security headers.
+- Dashboard no longer loads Google Fonts: fonts are bundled (`assets/fonts`, SIL OFL) and the inline script moved to `boot.js`.
+- Proxy passwords are sealed with Windows DPAPI (`secure_store.py`), migrated automatically at start, verified by round-trip, never lost on failure.
+- DevTools port restricted with `--remote-allow-origins` (default: dashboard origins; `GHOSTCORE_CDP_ORIGINS`).
+- Supply chain: Chromium zip SHA-256 + URL allow-list + archive checks; Authenticode check of the Python installer.
+- Privacy: HTTPS-only IP-geolocation (opt out with `GHOSTCORE_GEO_LOOKUP=0`), geo text sanitised, extra browser privacy flags,
+  no `shell=True`, batch-file injection neutralised.
+- `GHOSTCORE_PORT` to change the dashboard port.
+
+### Anonymisation quality (measured with `tests/fp_audit`)
+- New `cdp_supervisor.py`: a persistent DevTools session applies user agent / Client Hints, platform, languages, time zone, locale, CPU cores
+  and screen **natively** to every tab, iframe and dedicated / shared / service worker before its first script (the old one-shot step
+  lost its overrides as soon as it disconnected, and could never reach workers). Re-asserts process-wide overrides when a tab closes; handles
+  second service-worker instances. Worker overrides are sent as one burst (service workers are not paused by Chromium, so
+  latency matters); the audit checks that dedicated / shared / service workers already carry the profile on their first statement.
+- Extension hooks now match an untouched Chromium: function names / lengths, descriptor flags, `toString`, brand checks, error stacks;
+  the `_isGhostHook` marker property and the no-op stack patch are gone; hooks are skipped where the browser is already correct
+  (time zone, locale, UA data, navigator values); parent-to-iframe hooking removed (it left foreign-realm functions inside iframes).
+- Canvas: noise skips flat / trivial content; `toBlob` callbacks are no longer wrapped; same noise pattern is applied inside `OffscreenCanvas`
+  in workers; WebGL extension list and strings agree between page and workers; `WEBGL_debug_renderer_info` returns the genuine object.
+- Fallback (no `websockets`): fixed `getTimezoneOffset` (it silently failed on modern Chrome because of the narrow no-break space in
+  `toLocaleString`), no more wrong `Intl...resolvedOptions().locale` for explicitly requested locales, worker shim for blob workers.
+- `devicePixelRatio` is no longer forced to 1 on Windows/Linux profiles (it contradicted CSS media queries on scaled displays).
+- Linux presets now get Linux (Mesa / NVIDIA OpenGL) WebGL strings instead of Direct3D11 ones.
+- `tests/fp_audit`: about 68 automated checks in a real Chromium (see README).
+
+### Open-source readiness
+- README rewritten with measured results and explicit limits (no unverified score badges), LICENSE (MIT), SECURITY.md, CONTRIBUTING.md,
+  CI workflow, `tools/secret_scan.py` + pre-commit hook installer, `tools/make_clean_repo.py` (publish a fresh, secret-free history).
+- 25 unit / integration tests (`python -m unittest discover -s tests -v`).
+
+### Action needed from you
+- **Rotate the proxy logins** that were ever stored in `profiles.json` / `proxies.json` / `*.bak` and committed to git.
+- Publish with `python tools/make_clean_repo.py` (fresh history), not by pushing the old history.
+- Verify on Windows what could only be tested on Linux: DPAPI (`python secure_store.py`), `start.bat`, a real profile launch.

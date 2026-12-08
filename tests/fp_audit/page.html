@@ -1,0 +1,56 @@
+<!doctype html><html><head><meta charset="utf-8"><title>gc-audit</title></head><body>
+<script src="/audit.js"></script>
+<script>
+window.__results = {}; window.__done = false;
+const R = window.__results;
+const wait = (p, ms) => Promise.race([p, new Promise(r => setTimeout(() => r({ error: 'timeout' }), ms || 10000))]);
+const viaMessage = (key, mount) => wait(new Promise(res => {
+  const h = (e) => { if (e.data && e.data.__r === key) { removeEventListener('message', h); res(e.data.r); } };
+  addEventListener('message', h); mount();
+}));
+const SRC = (async () => (await fetch('/audit.js')).text())();
+
+// Values read the instant an iframe exists - before any async injection could have happened.
+function raceProbe(w) {
+  const o = { ua: w.navigator.userAgent, platform: w.navigator.platform, hc: w.navigator.hardwareConcurrency, dm: w.navigator.deviceMemory,
+              lang: w.navigator.language, langs: Array.from(w.navigator.languages).join(','), tzOffsetJul: new w.Date(2025, 6, 15, 12).getTimezoneOffset(),
+              intlTz: new w.Intl.DateTimeFormat().resolvedOptions().timeZone, screenW: w.screen.width, webdriver: w.navigator.webdriver };
+  try { const c = w.document.createElement('canvas'); const gl = c.getContext('webgl'); const e = gl.getExtension('WEBGL_debug_renderer_info'); o.renderer = gl.getParameter(e.UNMASKED_RENDERER_WEBGL); } catch (x) { o.renderer = 'ERR ' + x.message; }
+  return o;
+}
+
+(async () => {
+  R.main = await __gcAudit('main');
+  R.mainHeaders = await (await fetch('/echo')).json();
+
+  // same-origin iframe loading the probe by <script src>
+  R.iframeSrc = await viaMessage('iframeSrc', () => { const f = document.createElement('iframe'); f.src = '/frame.html'; document.body.appendChild(f); });
+
+  // about:blank iframe (race probe first, then the full probe through eval)
+  { const f = document.createElement('iframe'); document.body.appendChild(f); const w = f.contentWindow;
+    R.raceBlankSync = raceProbe(w);
+    await new Promise(r => setTimeout(r, 300));
+    R.raceBlankLater = raceProbe(w);
+    w.eval(await SRC); R.iframeBlank = await w.__gcAudit('iframeBlank'); }
+
+  // srcdoc iframe
+  R.iframeSrcdoc = await viaMessage('iframeSrcdoc', () => { const f = document.createElement('iframe');
+    f.srcdoc = '<script src="/audit.js"><\/script><script>__gcAudit("iframeSrcdoc").then(r=>parent.postMessage({__r:"iframeSrcdoc",r},"*"))<\/script>'; document.body.appendChild(f); });
+
+  // sandboxed (opaque origin) iframe
+  R.iframeSandbox = await viaMessage('iframeSandbox', () => { const f = document.createElement('iframe'); f.setAttribute('sandbox', 'allow-scripts');
+    f.srcdoc = '<script src="' + location.origin + '/audit.js"><\/script><script>__gcAudit("iframeSandbox").then(r=>parent.postMessage({__r:"iframeSandbox",r},"*"))<\/script>'; document.body.appendChild(f); });
+
+  // popup-less window.open race (about:blank)
+  try { const w = window.open('about:blank'); if (w) { R.raceOpenSync = raceProbe(w); w.close(); } } catch (e) { R.raceOpenSync = { error: String(e) }; }
+
+  // dedicated worker (URL), blob worker, shared worker, service worker
+  R.worker = await wait(new Promise(res => { const w = new Worker('/worker.js'); w.onmessage = e => res(e.data); w.onerror = e => res({ error: String(e.message) }); }));
+  R.blobWorker = await wait(new Promise(async res => { const b = new Blob([await SRC + ';__gcAudit("blobWorker").then(r=>postMessage(r))'], { type: 'text/javascript' });
+    const w = new Worker(URL.createObjectURL(b)); w.onmessage = e => res(e.data); w.onerror = e => res({ error: String(e.message) }); }));
+  R.shared = await wait(new Promise(res => { try { const w = new SharedWorker('/shared.js'); w.port.onmessage = e => res(e.data); w.onerror = e => res({ error: String(e.message) }); w.port.start(); w.port.postMessage('go'); } catch (e) { res({ error: String(e) }); } }));
+  R.service = await wait((async () => { const reg = await navigator.serviceWorker.register('/sw.js'); await navigator.serviceWorker.ready;
+    return new Promise(res => { navigator.serviceWorker.onmessage = e => res(e.data); (reg.active || reg.waiting || reg.installing).postMessage('go'); }); })(), 15000);
+  window.__done = true;
+})().catch(e => { R.fatal = String(e && e.stack || e); window.__done = true; });
+</script></body></html>

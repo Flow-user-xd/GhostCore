@@ -1,0 +1,56 @@
+# Large binaries and portable browser core
+browser_core/
+extract_tmp/
+
+# Python cache & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+env/
+.venv/
+
+# Scratch & test artifacts
+scratch/
+temp_*
+ghostcore.log
+*.log
+*.bak
+
+# Profiles data (sessions, cookies, cache)
+profiles/
+profiles_data/
+
+# Local state that can contain proxy logins - never commit these
+profiles.json
+profiles.json.*
+proxies.json
+proxies.json.*
+*.tmp
+*.corrupt-*
+*.bak.*
+
+# The dashboard access token (anyone holding it can drive your profiles)
+ghostcore.token
+
+# Safety copies made before automated fixes
+_pre_fix_backup/
+
+# Dependencies & Build artifacts
+node_modules/
+dist/
+build/
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Created by the tools
+*.migrating
+.claude/
+
+# Files moved aside by tools/retire_dead_files.py
+_retired/
+host_snapshot.json
+host_snapshot.json.tmp

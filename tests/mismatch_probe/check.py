@@ -1,0 +1,378 @@
+"""Judges a probe run: the same page loaded in an untouched browser ("native") and in a GhostCore profile ("ghost").
+
+Every check is written as something that must be TRUE for a convincing profile, not as "it differs":
+  * every context (iframes, popup, workers, shared worker, service worker) tells the same story as the main page,
+  * the story is the profile that was configured (Windows, the claimed time zone / language / GPU / brand list),
+  * headers and JavaScript agree,
+  * canvas / audio / WebGL readbacks are internally consistent while still differing from the real machine,
+  * things that are not supposed to change (GPU limits, text metrics, scrollbars, WebGPU device strings) equal the real browser's.
+INFO lines are measurements that are expected, by design, to look different (they are listed so nothing is hidden).
+"""
+import re
+import os
+import sys
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+sys.path.insert(0, ROOT)
+import client_hints  # noqa: E402
+import profile_rules  # noqa: E402
+
+CTX_KEYS = ('ua', 'platform', 'cores', 'mem', 'tz', 'locale', 'off', 'lang', 'langs', 'webdriver', 'uadBrands', 'uadPlatform')
+CONTEXTS = ('iframe_sync', 'iframe_srcdoc_sandbox', 'iframe_sandbox_opaque', 'iframe_blank_written', 'iframe_blob', 'popup_blank',
+            'worker', 'worker_dataurl_module', 'shared', 'service')
+
+
+SERVICE_START_LIMIT_MS = 3000          # an untouched browser answers in 200 - 1400 ms; the late start of fix 19's bug was about 8000 ms
+
+
+RTC_NAME = re.compile(r'^(webkitRTC|RTC)')
+
+
+def _rtc_counts(rep):
+    """{context: number of RTC* / webkitRTC* global names} for the page and every context that reported them
+    (a Chrome page holds 24, a worker 5, a browser without WebRTC none)."""
+    out = {}
+    m = rep.get('main')
+    if isinstance(m, dict) and isinstance(m.get('rtcNames'), int):
+        out['main'] = m['rtcNames']
+    for name, c in (rep.get('ctx') or {}).items():
+        if isinstance(c, dict) and isinstance(c.get('rtcNames'), int):
+            out[name] = c['rtcNames']
+    return out
+
+
+def _battery_state_ok(vals):
+    """True when [level, charging, chargingTime, dischargingTime] ('Infinity' for Infinity) is a state Chrome on Windows can print: a whole
+    percent; charging means no time left and a charging time of 0 only when full (Windows has no charging time, Chrome prints Infinity);
+    discharging means no charging time and a time left in whole seconds."""
+    try:
+        level, charging, ct, dt = vals
+        if not (isinstance(level, (int, float)) and not isinstance(level, bool) and 0 <= level <= 1 and abs(level * 100 - round(level * 100)) < 1e-9):
+            return False
+        if charging is True:
+            return dt == 'Infinity' and ct == (0 if level == 1 else 'Infinity')
+        return charging is False and ct == 'Infinity' and isinstance(dt, int) and not isinstance(dt, bool) and dt > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _claims_a_desktop(exp):
+    """True when the profile's claimed GPU is one that comes in desktops (or one the catalog does not know)."""
+    try:
+        g = profile_rules.gpu_spec(exp['vendor'], exp['renderer'])
+    except Exception:
+        g = None
+    return not (g is not None and str(g.get('kind', '')).startswith('laptop'))
+
+
+def evaluate(native, ghost, exp):
+    """[(status, name, detail)]  status: PASS / FAIL / INFO.  `exp` describes the configured profile."""
+    out = []
+
+    def ck(name, cond, detail=''):
+        out.append(('PASS' if cond else 'FAIL', name, '' if cond else str(detail)[:300]))
+
+    def info(name, detail):
+        out.append(('INFO', name, str(detail)[:300]))
+
+    gm, nm = ghost.get('main', {}), native.get('main', {})
+    ctx = ghost.get('ctx', {})
+    major = str(exp['chrome_major'])
+
+    # ---- identity of the main page equals the configured profile
+    ck('user agent is Chrome %s on Windows' % major, 'Chrome/%s.0.0.0' % major in str(gm.get('ua')) and 'Windows NT 10.0' in str(gm.get('ua')), gm.get('ua'))
+    # The profile's Chrome version must be the one of the browser that is really running (the untouched run): a wrong reading of the engine
+    # version would otherwise pass every line above, because the expected value is read the same way.
+    real_major = re.search(r'Chrome/(\d+)\.', str(nm.get('ua') or ''))
+    ck('the Chrome version in the user agent is the real browser\'s (%s)' % (real_major.group(1) if real_major else '?'),
+       bool(real_major) and 'Chrome/%s.0.0.0' % real_major.group(1) in str(gm.get('ua')), (gm.get('ua'), nm.get('ua')))
+    ck('platform is Win32', gm.get('platform') == 'Win32', gm.get('platform'))
+    ck('time zone is the profile\'s', gm.get('tz') == exp['tz'], gm.get('tz'))
+    ck('language list is the profile\'s', gm.get('langs') == exp['langs'], gm.get('langs'))
+    ck('cores / memory are the profile\'s', (gm.get('cores'), gm.get('mem')) == (exp['cores'], exp['mem']), (gm.get('cores'), gm.get('mem')))
+    ck('userAgentData says Windows, not mobile', gm.get('uadPlatform') == 'Windows' and gm.get('uadMobile') is False, (gm.get('uadPlatform'), gm.get('uadMobile')))
+    ck('navigator has no own properties added (same as untouched)', gm.get('ownNavKeys') == nm.get('ownNavKeys'), (gm.get('ownNavKeys'), nm.get('ownNavKeys')))
+    ck('navigator.webdriver is false', gm.get('webdriver') is False, gm.get('webdriver'))
+
+    # ---- brand list: Chromium's algorithm, identical in JavaScript and in the Sec-CH-UA header
+    brands, _full = client_hints.brand_lists(major, google_chrome=True)
+    want_js = ', '.join('%s/%s' % (b['brand'], b['version']) for b in brands)
+    ck('JavaScript brand list is the one real Chrome %s builds' % major, gm.get('uadBrands') == want_js, (gm.get('uadBrands'), want_js))
+    echo = (ghost.get('net') or {}).get('echo') or {}
+    ck('Sec-CH-UA header equals the JavaScript brand list', echo.get('sec-ch-ua') == client_hints.sec_ch_ua(brands), (echo.get('sec-ch-ua'), client_hints.sec_ch_ua(brands)))
+    ck('Sec-CH-UA-Platform header is "Windows"', echo.get('sec-ch-ua-platform') == '"Windows"', echo.get('sec-ch-ua-platform'))
+    ck('User-Agent header equals navigator.userAgent', echo.get('user-agent') == gm.get('ua'), (echo.get('user-agent'), gm.get('ua')))
+    ck('Accept-Language header starts with the profile language', str(echo.get('accept-language', '')).startswith(exp['langs'][0]), echo.get('accept-language'))
+    # Fix 22: Chrome builds this header itself from its own language setting (the profile's list is written there), so it is exactly the profile's
+    # list in Chrome's own format ("de-DE,de;q=0.9").  Sent through the DevTools override it was the same text, but in the wrong place of the request.
+    want_al = profile_rules.accept_language_header(exp['langs'])
+    ck('Accept-Language header is the profile\'s language list in Chrome\'s own format', echo.get('accept-language') == want_al, (echo.get('accept-language'), want_al))
+    high = (ghost.get('net') or {}).get('echoHigh') or {}
+    if isinstance(high, dict):
+        ck('high-entropy values: Windows, x86, 64-bit', (high.get('architecture'), high.get('bitness')) == ('x86', '64'), (high.get('architecture'), high.get('bitness')))
+        # platformVersion comes from the PC itself (host_info reads it from the real browser): on a Windows host the profile must report
+        # exactly what the untouched browser reports; on any other host only its shape can be checked.
+        pv = high.get('platformVersion')
+        pv_native = (((native.get('net') or {}).get('echoHigh')) or {}).get('platformVersion') if isinstance((native.get('net') or {}).get('echoHigh'), dict) else None
+        if nm.get('uadPlatform') == 'Windows' and pv_native:
+            ck('platformVersion is the real Windows build\'s (%s)' % pv_native, pv == pv_native, (pv, pv_native))
+        else:
+            ck('platformVersion has the Windows shape (host is not Windows, real value not comparable)', bool(re.match(r'^\d+\.\d+\.\d+$', str(pv))), pv)
+        info('platformVersion reported', '%s (untouched browser: %s)' % (pv, pv_native))
+
+    # ---- what host_info read from the real browser equals what the untouched browser reports now
+    host = exp.get('host')
+    if isinstance(host, dict) and host.get('source') == 'browser':
+        ng = native.get('geom') or {}
+        ck('host snapshot: threads and memory are the untouched browser\'s', (host.get('threads'), host.get('deviceMemory')) == (nm.get('cores'), nm.get('mem')), (host.get('threads'), host.get('deviceMemory'), nm.get('cores'), nm.get('mem')))
+        ck('host snapshot: screen size and scale are the untouched browser\'s', str(ng.get('screen', '')).startswith('%dx%d' % tuple(host.get('screen') or (0, 0))) and float(ng.get('dpr') or 0) == float(host.get('dpr') or -1), (host.get('screen'), host.get('dpr'), ng.get('screen'), ng.get('dpr')))
+        ck('profile screen is the claimed panel divided by this PC\'s scale', str(ghost.get('geom', {}).get('screen', '')).startswith('%dx%d' % tuple(exp.get('css_screen') or (0, 0))), (ghost.get('geom', {}).get('screen'), exp.get('css_screen')))
+
+    # ---- media devices are not faked: the profile lists what the untouched browser lists
+    gmd, nmd = (ghost.get('media') or {}).get('mediaDevices'), (native.get('media') or {}).get('mediaDevices')
+    ck('media device list is the untouched browser\'s', gmd == nmd, (gmd, nmd))
+
+    # ---- deviceMemory: JavaScript and the Sec-CH-Device-Memory request header agree (the header comes from the real RAM)
+    for label, rep in (('profile', ghost), ('untouched browser', native)):
+        hdr = ((rep.get('net') or {}).get('echo') or {}).get('sec-ch-device-memory')
+        mem = (rep.get('main') or {}).get('mem')
+        if hdr is None or mem is None:
+            info('Sec-CH-Device-Memory header (%s)' % label, 'not sent / not read: %s / %s' % (hdr, mem))
+            continue
+        try:
+            same = float(hdr) == float(mem)
+        except ValueError:
+            same = False
+        if not same and label == 'profile' and exp.get('beyond'):
+            info('Sec-CH-Device-Memory header differs from navigator.deviceMemory (profile): the switch "allow claims this PC cannot really have" is on',
+                 'header %s (the real RAM), JavaScript %s (the claim): one header check shows it' % (hdr, mem))
+        else:
+            ck('Sec-CH-Device-Memory header equals navigator.deviceMemory (%s)' % label, same, (hdr, mem))
+
+    # ---- threads: what parallel workers measure, next to what the browser claims (INFO: it depends on how busy the PC is)
+    for label, rep in (('profile', ghost), ('untouched browser', native)):
+        par = rep.get('parallel')
+        if isinstance(par, dict):
+            claim, real = par.get('claim'), par.get('parallelism')
+            short = claim is not None and real is not None and real < 0.6 * claim
+            info('parallel workers (%s)' % label, 'claims %s threads, %s workers ran %s at a time%s' % (claim, par.get('k'), real,
+                 ': a website sees the claim is more than this PC can run' if short else ''))
+        else:
+            info('parallel workers (%s)' % label, par)
+
+    # ---- every other context tells the same story as the main page
+    for name in CONTEXTS:
+        c = ctx.get(name)
+        if not isinstance(c, dict):
+            if name in ('worker', 'shared', 'service', 'iframe_sync'):
+                ck('context "%s" answered' % name, False, c)
+            else:
+                info('context "%s" did not answer' % name, c)
+            continue
+        bad = [k for k in CTX_KEYS if c.get(k) is not None and gm.get(k) is not None and c.get(k) != gm.get(k)]
+        ck('context "%s" agrees with the main page' % name, not bad, {k: (c.get(k), gm.get(k)) for k in bad})
+    # ---- a new service worker starts and answers in about the time an untouched browser needs (fix 19, 2026-12-07)
+    # Chromium 158 holds a service worker at start like a dedicated / shared worker, but a held service worker answers no command until it is
+    # resumed; the supervisor used to configure first, so the worker started about 8 s late and a page that asks it something (the official CreepJS
+    # gives up after 4 s and falls back to a shared worker) saw a Chrome whose service worker does not answer.  An untouched browser answers in 0.2 - 1.4 s.
+    ss, sn = ghost.get('serviceStart'), native.get('serviceStart')
+    if isinstance(ss, dict) and isinstance(ss.get('replyMs'), (int, float)):
+        nat = ('untouched browser: %s ms%s' % (sn.get('replyMs'), '' if sn.get('cold') else ' (not a first start)')) if isinstance(sn, dict) and sn.get('replyMs') is not None else 'untouched browser: not measured'
+        if ss.get('cold'):
+            ck('a new service worker answers within 3 s of registering (CreepJS gives up after 4 s)', ss['replyMs'] < SERVICE_START_LIMIT_MS, 'took %s ms (%s)' % (ss['replyMs'], nat))
+        else:
+            info('service worker timing (the worker existed already, so this is not a first start)', '%s ms, %s' % (ss['replyMs'], nat))
+        ck('the service worker that answers is a ServiceWorkerGlobalScope (not a shared-worker fallback)', 'ServiceWorkerGlobalScope' in str(ss.get('scope')), ss.get('scope'))
+        info('service worker: register / active / first answer', '%s / %s / %s ms, %s' % (ss.get('registerMs'), ss.get('readyMs'), ss.get('replyMs'), nat))
+    else:
+        info('service worker timing was not measured', ss)
+    # Fix 22: the ORDER of the request headers is part of what a bot manager measures (an ordinary Chrome always sends them in the same order, and
+    # HTTP/2 keeps it).  The DevTools user-agent override with acceptLanguage moved Accept-Language to the place right after User-Agent; it must
+    # sit where the untouched browser puts it.  Compared by name, for every request the page can make or have made for it.
+    for key, label in (('echo', 'a request from the page'), ('echoWorkerFetch', 'a request from a worker'), ('echoAfter', 'a second request from the page'), ('sw', 'a request from the service worker')):
+        if not ghost.get('net'):
+            break                                           # the page gathered no request echoes at all: nothing to compare
+        g_e, n_e = (ghost.get('net') or {}).get(key), (native.get('net') or {}).get(key)
+        if isinstance(g_e, dict) and isinstance(n_e, dict):
+            common = [k for k in n_e if k in g_e]
+            g_order, n_order = [k for k in g_e if k in n_e], list(common)
+            ck('the request headers of %s come in the untouched browser\'s order' % label, g_order == n_order, (list(g_e), list(n_e)))
+        else:
+            info('header order of %s was not compared' % label, 'no echo from %s' % ('the profile' if not isinstance(g_e, dict) else 'the untouched browser'))
+    for key in ('echoWorkerFetch', 'echoAfter', 'sw'):
+        e2 = (ghost.get('net') or {}).get(key)
+        if isinstance(e2, dict):
+            ck('request headers from "%s" carry the same user agent' % key, e2.get('user-agent') == gm.get('ua'), e2.get('user-agent'))
+            ck('request headers from "%s" carry the same Accept-Language' % key, e2.get('accept-language') == echo.get('accept-language'), (e2.get('accept-language'), echo.get('accept-language')))
+            n2 = (native.get('net') or {}).get(key)
+            if isinstance(n2, dict):
+                gs = sorted(k for k in e2 if k.startswith('sec-ch-'))
+                ns = sorted(k for k in n2 if k.startswith('sec-ch-'))
+                ck('"%s" sends the same client-hint headers as an untouched browser' % key, gs == ns, (gs, ns))
+
+    # ---- WebRTC and global names (a scanner showed both differ from an ordinary Chrome, 2026-12-06)
+    rg, rn = ghost.get('webrtc') or {}, native.get('webrtc') or {}
+    rtc_mode = exp.get('webrtc') or 'Engine'        # the profile's WebRTC mode: Engine (as the engine comes), Chrome (like an ordinary Chrome), Disabled
+    cg, cn = _rtc_counts(ghost), _rtc_counts(native)
+    if rtc_mode == 'Disabled':
+        # fix 17: the NAMES are gone, not only the values (fix 16 left 'RTCPeerConnection' in window with the value undefined and kept the other
+        # constructors, so a page could tell that WebRTC had been switched off)
+        ck('WebRTC is switched off: neither RTCPeerConnection nor webkitRTCPeerConnection exists (not even as a name)',
+           rg.get('type') == 'undefined' and rg.get('webkitType') == 'undefined' and rg.get('inWin') is False and rg.get('webkitIn') is False, rg)
+        left = {k: v for k, v in cg.items() if v}
+        ck('WebRTC is switched off everywhere: no RTC* name is left in the page, in frames or in workers', 'main' in cg and not left,
+           left or 'this probe report carries no WebRTC name counts')
+    else:
+        ck('RTCPeerConnection can be constructed and still prints [native code]', rg.get('constructs') is True and rg.get('ctorNative') is True, rg)
+        if rtc_mode == 'Chrome':
+            # label "Public IP only" (fix 16): WebRTC works through the public address and no local address is shown.  An ordinary Chrome hides the LAN
+            # address behind an mDNS name; this engine is built without mDNS, so a raw address in a host candidate would be this PC's LAN address.
+            kinds = rg.get('kinds')
+            if isinstance(kinds, dict):
+                raw_host = sorted(k for k in kinds if k.startswith('host/') and k != 'host/mdns')
+                ck('no raw local address is shown in a host candidate (WebRTC mode "public IP only")', not raw_host,
+                   (kinds, 'the page saw this PC\'s local address: the engine did not follow --webrtc-ip-handling-policy=default_public_interface_only; tests\\mismatch_probe\\webrtc_flags.py shows which policy it honours'))
+            else:
+                ck('no raw local address is shown in a host candidate (WebRTC mode "public IP only")', False, (rg, 'this probe report carries no candidate kinds'))
+            if 'stunKinds' in rg:
+                ck('WebRTC finds the public address through STUN (a server-reflexive candidate arrives)',
+                   any(k.startswith('srflx/') for k in (rg.get('stunKinds') or {})), (rg.get('stunKinds'), 'UDP to the Internet blocked, or the policy is not applied'))
+                info('candidates with a STUN server (profile / untouched browser)', '%s / %s' % (rg.get('stunCandidates'), rn.get('stunCandidates')))
+            else:
+                info('STUN was not asked: run with --stun to check that the public address arrives', 'one request to Google\'s public STUN server')
+        else:
+            ck('WebRTC gathers ICE candidates when the untouched browser does (host candidates, no STUN server contacted)',
+               isinstance(rg.get('candidates'), int) and isinstance(rn.get('candidates'), int) and (rg['candidates'] > 0) == (rn['candidates'] > 0), (rg, rn))
+    if rtc_mode != 'Disabled':
+        diff = {k: (cg.get(k), cn.get(k)) for k in cg if k in cn and cg[k] != cn[k]}
+        ck('the page, its frames and its workers hold the same WebRTC names as the untouched browser', 'main' in cg and 'main' in cn and not diff,
+           diff or 'this probe report carries no WebRTC name counts')
+    info('ICE candidates gathered (profile, mode %s / untouched browser)' % rtc_mode, '%s (%s) / %s (%s)' % (rg.get('candidates'), rg.get('types'), rn.get('candidates'), rn.get('types')))
+    if isinstance(rg.get('kinds'), dict) and rg.get('candidates'):
+        info('kinds of the profile\'s candidates (no address is recorded)', ', '.join('%s:%d' % (k, v) for k, v in sorted(rg['kinds'].items())))
+    wg, wn = ghost.get('windowNames'), native.get('windowNames')
+    if isinstance(wg, list) and isinstance(wn, list):
+        added, missing = sorted(set(wg) - set(wn)), sorted(set(wn) - set(wg))
+        if rtc_mode == 'Disabled':
+            # exactly the untouched browser's WebRTC names are gone, nothing else
+            family = sorted(n for n in wn if RTC_NAME.match(n))
+            ck('window holds the same names as the untouched browser, minus its WebRTC family (mode Disabled)', not added and missing == family,
+               'added: %s; missing besides the family: %s; family not removed: %s' % (added[:12], [n for n in missing if n not in family][:12], [n for n in family if n not in missing][:12]))
+        else:
+            ck('window holds the same names as the untouched browser (none added, none missing)', not added and not missing, 'added: %s; missing: %s' % (added[:12], missing[:12]))
+    else:
+        ck('window holds the same names as the untouched browser (none added, none missing)', False, (wg, wn))
+    # ---- seams
+    sg, sn = ghost.get('seams', {}), native.get('seams', {})
+    ck('navigator.userAgent getter prints [native code]', 'native code' in str(sg.get('nativeToStringNav')), sg.get('nativeToStringNav'))
+    ck('webdriver descriptor equals the untouched browser\'s', sg.get('webdriverDesc') == sn.get('webdriverDesc'), (sg.get('webdriverDesc'), sn.get('webdriverDesc')))
+    ck('error stacks show no extension frames', sg.get('stackHasExt') is False, sg.get('stackHasExt'))
+    ck('a fresh frame (CreepJS\'s pristine toString) prints every replaced function as the untouched browser does', sg.get('freshFrame') == sn.get('freshFrame'), (sg.get('freshFrame'), sn.get('freshFrame')))
+    ck('every plugin holds MimeType objects only, and the MIME types are the untouched browser\'s', sg.get('pluginValuesOk') is True and sg.get('mimeTypes') == sn.get('mimeTypes'), (sg.get('pluginValuesOk'), sg.get('mimeTypes'), sn.get('mimeTypes')))
+    ck('performance timeline shows no extension files', sg.get('resEntriesExt') == 0, sg.get('resEntriesExt'))
+
+    # ---- canvas: consistent inside, different from the real machine
+    cg, cn = ghost.get('canvas', {}), native.get('canvas', {})
+    ev, co = ghost.get('evasion', {}), ghost.get('coherence', {})
+    ck('a solid fill reads back exactly', cg.get('solidBadPixels') == 0, cg.get('solidBadPixels'))
+    ck('hard-edged colour blocks come back exact through toDataURL (Pixelscan\'s canvas noise test)', cg.get('colourBlocksBad') == 0 and cg.get('colourBlocksSame') is True, (cg.get('colourBlocksBad'), cg.get('colourBlocksSame')))
+    ck('the canvas hash differs from the real machine (noise is active)', cg.get('mainHash') != cn.get('mainHash'), cg.get('mainHash'))
+    ck('reading a region equals reading the whole canvas', cg.get('roiDiffPixels') == 0, cg.get('roiDiffPixels'))
+    ck('reading twice gives the same bytes', cg.get('repeatDiffBytes') == 0, cg.get('repeatDiffBytes'))
+    ck('toDataURL matches getImageData', cg.get('dataUrlVsGetImageDataBytes') == 0, cg.get('dataUrlVsGetImageDataBytes'))
+    ck('toBlob equals toDataURL', cg.get('blobEqualsDataUrl') is True, cg.get('blobEqualsDataUrl'))
+    ck('an OffscreenCanvas draws the same noisy picture', cg.get('offscreenVsMainBytes') == 0, cg.get('offscreenVsMainBytes'))
+    ck('an attached canvas gets the same noise as a detached one', ev.get('connectedEqualsDetached') is True and ev.get('connectedHash') != native.get('evasion', {}).get('connectedHash'), (ev.get('connectedEqualsDetached'), ev.get('connectedHash')))
+    ck('a canvas that drew an image is left as drawn', ev.get('drawImageTaintEqualsDetached') is True, ev.get('drawImageTaintEqualsDetached'))
+    sg, sn = ghost.get('canvasSizes') or {}, native.get('canvasSizes') or {}
+    for size in ('240x60', '21x120', '300x60'):
+        ck(f'a {size} canvas (classic tests such as BrowserLeaks draw at these sizes) carries the noise', sg.get(size) is not None and sg.get(size) != sn.get(size), (sg.get(size), sn.get(size)))
+    sf, sfn = ghost.get('scriptlessFrame') or {}, native.get('scriptlessFrame') or {}
+    ck('a canvas drawn in a <iframe sandbox="allow-same-origin"> (BrowserLeaks) carries the noise', sf.get('canvasHash') is not None and sf.get('canvasHash') != sfn.get('canvasHash'), (sf.get('canvasHash'), sfn.get('canvasHash')))
+    ck('...and is the same picture the page itself gets for that drawing', sf.get('canvasHash') is not None and sf.get('canvasHash') == sf.get('mainCanvasHash'), (sf.get('canvasHash'), sf.get('mainCanvasHash')))
+    ck('that frame reports the same GPU and core count as the page', sf.get('glRenderer') == sf.get('mainGlRenderer') and sf.get('cores') == sf.get('mainCores'), (sf.get('glRenderer'), sf.get('mainGlRenderer'), sf.get('cores'), sf.get('mainCores')))
+    cr, crn = ghost.get('canvasRules') or {}, native.get('canvasRules') or {}
+    ck('canvas.toDataURL still prints [native code] (BrowserScan isCanvasNative)', cr.get('native') is True, cr.get('native'))
+    ck('getImageData equals the picture decoded from toDataURL and from toBlob, semi-transparent text edges included (BrowserScan isCIDCorrect)', cr.get('htmlGidVsUrl') == 0 and cr.get('htmlGidVsBlob') == 0, (cr.get('htmlGidVsUrl'), cr.get('htmlGidVsBlob')))
+    ck('OffscreenCanvas: getImageData equals the picture convertToBlob encodes', cr.get('offGidVsBlob') == 0, cr.get('offGidVsBlob'))
+    ck('toDataURL equals OffscreenCanvas.convertToBlob wherever the untouched browser has them equal (BrowserScan isOSCCorrect)', cr.get('osc') is True or crn.get('osc') is False, (cr.get('osc'), crn.get('osc')))
+    info('canvas element vs OffscreenCanvas, same scene: pixels that differ (profile / untouched browser; the untouched browser may differ by GPU path)', '%s / %s' % (cr.get('htmlVsOffGid'), crn.get('htmlVsOffGid')))
+    ck('an 8x8 block equals the same pixels of a whole read', co.get('block8VsWholeDiff') == 0, co.get('block8VsWholeDiff'))
+    ck('WebGL readPixels equals toDataURL of the same canvas', co.get('glReadVsUrlDiffPixels') == 0, co.get('glReadVsUrlDiffPixels'))
+    ck('WebGL readPixels twice gives the same bytes', co.get('glRepeatDiffBytes') == 0, co.get('glRepeatDiffBytes'))
+    ck('a flat WebGL clear colour reads back exactly', cg.get('glSolidDistinct') == 1 and cg.get('glSolidSample') == cn.get('glSolidSample'), (cg.get('glSolidDistinct'), cg.get('glSolidSample')))
+    wk = ctx.get('worker') if isinstance(ctx.get('worker'), dict) else {}
+    ck('a worker draws the same noisy picture as the page', wk.get('canvasHash') == cg.get('mainHash'), (wk.get('canvasHash'), cg.get('mainHash')))
+    info('1x1..7x7 reads are left untouched on purpose (pixel pickers / hit-testing); pixels that differ from a whole read', '%s of %s' % (ev.get('tinyVsBigDiff'), ev.get('tinyVsBigTotal')))
+    info('small flat areas of a WebGL scene (a 20x20 read inside flat colour) differ from a whole read', co.get('glSubVsWholeDiffPixels'))
+
+    # ---- audio
+    au = ghost.get('audio')
+    if isinstance(au, dict):
+        ck('audio: reading the same buffer repeatedly is stable', au.get('stableReads') is True, au)
+        ck('audio: copyFromChannel equals getChannelData', au.get('copyVsGetDiff') == 0 and au.get('copyFirstThenGetDiff') == 0, au)
+        nau = native.get('audio') or {}
+        ck('audio: the sum differs from the real machine (noise is active)', au.get('sum1') != nau.get('sum1'), au.get('sum1'))
+        ck('audio: the silent start of a rendered signal stays exactly zero, as in the untouched browser', au.get('zeroHead') == nau.get('zeroHead'), (au.get('zeroHead'), nau.get('zeroHead')))
+        ck('audio: samples the page wrote itself read back exactly', au.get('trapDiff') == 0, au.get('trapDiff'))
+    else:
+        ck('audio probe ran', False, au)
+
+    # ---- WebGL / WebGPU: claimed names, everything else real
+    ck('WebGL unmasked vendor / renderer are the claimed GPU', (cg.get('glVendor'), cg.get('glRenderer')) == (exp['vendor'], exp['renderer']), (cg.get('glVendor'), cg.get('glRenderer')))
+    for name in ('worker', 'worker_dataurl_module', 'shared'):
+        c = ctx.get(name) if isinstance(ctx.get(name), dict) else {}
+        ck('WebGL strings in "%s" equal the page\'s' % name, (c.get('glVendor'), c.get('glRenderer')) == (cg.get('glVendor'), cg.get('glRenderer')), (c.get('glVendor'), c.get('glRenderer')))
+    for k in ('glMaxTex', 'glExt', 'glPrecision', 'glMaxVP', 'glLineW', 'glVersion'):
+        ck('WebGL %s is the real GPU\'s (not faked)' % k, cg.get(k) == cn.get(k), (cg.get(k), cn.get(k)))
+    gg, gn = ghost.get('gpu'), native.get('gpu')
+    if isinstance(gn, dict) and isinstance(gg, dict):
+        ck('WebGPU vendor / architecture are the claimed GPU\'s (Dawn table)', (gg.get('vendor'), gg.get('arch')) == (exp['webgpu_vendor'], exp['webgpu_arch']), (gg.get('vendor'), gg.get('arch')))
+        ck('WebGPU device / description / limits are the real ones (empty in Chrome)', all(gg.get(k) == gn.get(k) for k in ('device', 'desc', 'maxTex2D', 'maxBuf', 'feats')), (gg, gn))
+        if isinstance(wk, dict) and wk.get('gpuVendor') is not None:
+            ck('WebGPU in a worker equals the page\'s', (wk.get('gpuVendor'), wk.get('gpuArch')) == (gg.get('vendor'), gg.get('arch')), (wk.get('gpuVendor'), wk.get('gpuArch')))
+    else:
+        info('WebGPU not available in this browser', (gn, gg))
+    ck('WebGL and WebGPU name the same vendor', not isinstance(gg, dict) or exp['vendor'].lower().find(str(gg.get('vendor'))) >= 0, (exp['vendor'], gg))
+
+    # ---- text, geometry, fonts: real, and the same everywhere
+    ck('text metrics: no own accessor on TextMetrics', co.get('mtOwnWidth') is False, co.get('mtOwnWidth'))
+    ck('text metrics: measureText width equals the untouched browser\'s', co.get('mtWidth') == (native.get('coherence') or {}).get('mtWidth'), (co.get('mtWidth'), (native.get('coherence') or {}).get('mtWidth')))
+    ck('text metrics: width agrees with the bounding box exactly as in the untouched browser', co.get('mtBoxMinusWidth') == (native.get('coherence') or {}).get('mtBoxMinusWidth'), co.get('mtBoxMinusWidth'))
+    ck('text metrics: a worker measures the same width as the page', wk.get('mtWidth') == co.get('mtWidth'), (wk.get('mtWidth'), co.get('mtWidth')))
+    sb, sbn = ghost.get('scrollbar') or {}, native.get('scrollbar') or {}
+    # at a fractional Windows scale (125 %) the untouched browser itself reads 15.2 through getBoundingClientRect: compare with it, and whole pixels among themselves
+    ck('scrollbar width equals the real one, measured four ways', sb == sbn and len({round(v) for v in sb.values()}) == 1, (sb, sbn))
+    geo = ghost.get('geom', {})
+    # when the profile claims the real screen size the taskbar must be the real one too (screen.avail* come from the PC itself)
+    gs, ns = str(geo.get('screen', '')).split('x'), str((native.get('geom') or {}).get('screen', '')).split('x')
+    if len(gs) >= 4 and len(ns) >= 4 and gs[:2] == ns[:2]:
+        if nm.get('uadPlatform') == 'Windows':
+            ck('screen.availWidth / availHeight equal the untouched browser\'s', gs[2:4] == ns[2:4], (gs[:4], ns[:4]))
+        else:
+            info('screen.avail* (host is not Windows, the real taskbar is not comparable)', '%s vs untouched %s' % (gs[2:4], ns[2:4]))
+    ck('media queries agree with the reported screen', all(geo.get(k) is True for k in ('mqDeviceW', 'mqDeviceH', 'mqRes')), {k: geo.get(k) for k in ('mqDeviceW', 'mqDeviceH', 'mqRes')})
+    ck('devicePixelRatio equals the one media queries imply', abs(float(geo.get('dprFromMq') or 0) - float(geo.get('dpr') or 0)) < 0.01, (geo.get('dprFromMq'), geo.get('dpr')))
+    ck('the browser is not claiming a touch device', geo.get('mqHoverNone') is False and geo.get('mqPointerCoarse') is False and geo.get('touchEvt') is False, {k: geo.get(k) for k in ('mqHoverNone', 'mqPointerCoarse', 'touchEvt')})
+    ck('fonts are the real machine\'s (identical to the untouched browser)', ghost.get('fonts') == native.get('fonts'), (ghost.get('fonts'), native.get('fonts')))
+    info('codecs / DRM / voices are the real browser\'s (not faked): h264, widevine, voices', '%s | %s | %s' % ((ghost.get('media') or {}).get('h264'), (ghost.get('media') or {}).get('widevine'), (ghost.get('media') or {}).get('voices')))
+    # ---- battery (fix 21): the browser's own BatteryManager, in a state that fits the claimed machine
+    gb, nb = ghost.get('battery'), native.get('battery')
+    if isinstance(gb, dict) and gb.get('present') and isinstance(nb, dict) and nb.get('present'):
+        ck('navigator.getBattery() answers the browser\'s own BatteryManager (same shape as untouched: instanceof, no own keys, native getters)',
+           (gb.get('inst'), gb.get('own'), gb.get('ctor'), gb.get('getter')) == (nb.get('inst'), nb.get('own'), nb.get('ctor'), nb.get('getter')), (gb, nb))
+        ck('the battery state is one Chrome on Windows can print', _battery_state_ok(gb.get('vals')), gb.get('vals'))
+        if _claims_a_desktop(exp):
+            ck('a desktop-class GPU claim reports no battery (level 1, charging, 0, Infinity)', gb.get('vals') == [1, True, 0, 'Infinity'], gb.get('vals'))
+        else:
+            ck('a laptop-class GPU claim reports a battery state that fits its level', _battery_state_ok(gb.get('vals')), gb.get('vals'))
+        info('battery: profile / untouched browser', '%s / %s' % (gb.get('vals'), nb.get('vals')))
+    else:
+        info('battery', 'not measured (getBattery is missing in one of the browsers): ghost %s, native %s' % (gb, nb))
+
+    return out
+
+
+def summarize(results):
+    fails = [r for r in results if r[0] == 'FAIL']
+    return len([r for r in results if r[0] == 'PASS']), len(fails)
