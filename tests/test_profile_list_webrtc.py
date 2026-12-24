@@ -53,7 +53,7 @@ class ListHelpers(unittest.TestCase):
     def setUpClass(cls):
         queries = ['', 'webrtc', 'public ip', 'engine', 'disable', 'chrome', 'custom', '1.2.3.4', 'nomatch']
         res = subprocess.run([NODE, '-e', JS % _helpers(), os.path.join(ROOT, 'src', 'data', 'profileRules.js'), json.dumps(PROFILES), json.dumps(queries)],
-                             capture_output=True, text=True, timeout=60)
+                             capture_output=True, text=True, encoding='utf-8', timeout=60)
         if res.returncode:
             raise AssertionError(res.stderr)
         cls.out = json.loads(res.stdout)

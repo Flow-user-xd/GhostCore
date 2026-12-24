@@ -29,6 +29,8 @@ Separate browser profiles with their own fingerprint, proxy, cookies and storage
   authenticated proxies run through a local bridge so the browser never needs the credentials.
 - **Cookie manager** — import / export (JSON or text cookie files) straight into a profile's cookie database.
 - **Backup / restore** of profile definitions, **CLI export** of launch commands (CMD, PowerShell, Bash).
+- **Location and language** — with a proxy, both follow the proxy's exit address at every launch ("Match to the proxy automatically"). Switch that off to type your own coordinates and languages; the time zone keeps following the proxy.
+  A profile with a proxy and no known position answers "location unavailable", never this PC's real position. Websites still have to ask for permission.
 - **Self-audit** — `tests/fp_audit` loads a profile in a real Chromium and checks what a website can observe (below).
 
 ## How the protection is layered
@@ -198,6 +200,7 @@ The Windows version and scale stay the PC's own. `python tests/mismatch_probe/ru
 python -m unittest discover -s tests -v     # secret store, token, storage, cookies, bridge, geo, GPU strings, noise, HTTP security (no browser needed)
 python secure_store.py                      # on Windows: real DPAPI round-trip self-test
 python tests/fp_audit/run.py                # fingerprint audit in a real Chromium
+python tests/location_editor_check.py --chromium PATH   # the location and language part of Edit profile, in the real dashboard
 python tests/leak_audit/run.py --chromium PATH   # leak audit: DNS, IPv6, WebRTC, direct connections, version sync (real Chromium)
 ```
 

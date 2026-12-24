@@ -447,9 +447,65 @@ def resolve_exit_geo(proxy):
         return None
 
 
+def auto_match_on(proxy):
+    """The editor's "Match location and language to the proxy" box.  On unless it was switched off (profiles from before the box existed have no value)."""
+    return not (isinstance(proxy, dict) and proxy.get('autoGeo') is False)
+
+
+def clean_accept_language(value):
+    """A language list typed by hand, as 'de-DE,de;q=0.9' or 'de-DE, de': plain tags in Chrome's own header format, '' when nothing usable is left."""
+    tags = []
+    for part in str(value or '').split(','):
+        tag = part.split(';')[0].strip()
+        if tag and profile_rules.valid_language_list([tag]) and tag.lower() not in [t.lower() for t in tags]:
+            tags.append(tag)
+    return profile_rules.accept_language_header(tags[:10]) if tags else ''
+
+
+def locale_for_languages(accept_language):
+    """The locale that belongs to a typed language list: its first entry.  Without it Intl and Date would keep speaking the PC's language."""
+    return str(accept_language or '').split(',')[0].split(';')[0].strip()
+
+
+def typed_coordinates(proxy):
+    """(lat, lng) typed into the editor, or None when one is missing or impossible.  0 is a real value (the equator)."""
+    try:
+        lat, lng = float(proxy.get('lat')), float(proxy.get('lng'))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return (lat, lng) if -90 <= lat <= 90 and -180 <= lng <= 180 else None
+
+
+def geolocation_for_launch(proxy, exit_known=True):
+    """What navigator.geolocation may answer in this profile (stealth_engine.geolocation_override turns it into the browser's own setting).
+    Box off:  the typed coordinates.  Box on with a proxy: where the proxy's exit address is.  A profile that uses a proxy and has no usable
+    position gets "unavailable", because the browser would otherwise hand out this PC's real position.  None = direct profile, nothing set.
+    `exit_known=False`: the exit lookup of this launch just failed, do not wait for it a second time."""
+    proxy = proxy if isinstance(proxy, dict) else {}
+    proxied = bool(proxy.get('enabled') and proxy.get('ip') and proxy.get('port'))
+    if not auto_match_on(proxy):
+        typed = typed_coordinates(proxy)
+        if typed:
+            return {'lat': typed[0], 'lng': typed[1], 'source': 'manual'}
+        return {'unavailable': True} if proxied else None
+    if not proxied:
+        return None
+    for source, look in (('exit', lambda: resolve_exit_geo(proxy) if exit_known else None), ('entry', lambda: resolve_ip_geolocation(str(proxy.get('ip', '')).strip()))):
+        geo = look()
+        if geo and (geo.get('lat') or geo.get('lng')):
+            return {'lat': geo['lat'], 'lng': geo['lng'], 'source': source}
+    return {'unavailable': True}
+
+
 def geo_for_launch(proxy, stored_locale='', stored_accept=''):
     """(timezone, locale, accept_language, source) to launch a proxied profile with.  'exit' = measured through the
-    proxy; 'entry' = looked up from the proxy's own address (the old behaviour, used when the exit lookup fails)."""
+    proxy; 'entry' = looked up from the proxy's own address (the old behaviour, used when the exit lookup fails).
+    With the editor's match box off, the typed languages win; the time zone still follows the proxy (a time zone that does not fit the address
+    is the first thing a website compares)."""
+    if not auto_match_on(proxy):
+        typed = clean_accept_language(stored_accept)
+        tz, loc, accept, source = geo_for_launch(dict(proxy, autoGeo=True), stored_locale, '')
+        return (tz, locale_for_languages(typed), typed, source) if typed else (tz, loc, accept, source)
     exit_geo = resolve_exit_geo(proxy)
     if exit_geo:
         return (exit_geo.get('timezone') or 'UTC', exit_geo.get('locale') or stored_locale or 'en-US',
@@ -548,14 +604,18 @@ def save_profiles(profiles_data):
             geo = resolve_ip_geolocation(ip)
             if geo:
                 proxy['timezone'] = geo.get('timezone') or proxy.get('timezone') or 'UTC'
-                proxy['locale'] = geo.get('locale') or proxy.get('locale') or 'en-US'
-                proxy['acceptLanguage'] = geo.get('acceptLanguage') or proxy.get('acceptLanguage') or 'en-US,en;q=0.9'
+                typed = '' if auto_match_on(proxy) else clean_accept_language(proxy.get('acceptLanguage'))
+                proxy['locale'] = locale_for_languages(typed) or geo.get('locale') or proxy.get('locale') or 'en-US'
+                proxy['acceptLanguage'] = typed or geo.get('acceptLanguage') or proxy.get('acceptLanguage') or 'en-US,en;q=0.9'
                 proxy['countryCode'] = geo.get('countryCode', 'US')
                 proxy['country'] = geo.get('country', '')
                 proxy['city'] = geo.get('city', '')
                 proxy['location'] = geo.get('location') or f"🌐 {ip}:{proxy.get('port', '')}"
-                if geo.get('lat'): proxy['lat'] = geo['lat']
-                if geo.get('lng'): proxy['lng'] = geo['lng']
+                if auto_match_on(proxy):        # typed coordinates are never overwritten; looked-up ones never outlive their proxy
+                    for key in ('lat', 'lng'):
+                        proxy.pop(key, None)
+                    if geo.get('lat') or geo.get('lng'):
+                        proxy['lat'], proxy['lng'] = geo['lat'], geo['lng']
 
     with _profiles_lock:
         _profiles_store.write(secure_store.protect_all(profiles_data))
@@ -1188,7 +1248,7 @@ class GhostCoreRequestHandler(SimpleHTTPRequestHandler):
                 w_val = _bat_safe(w_val, '1920')
                 h_val = _bat_safe(h_val, '1080')
 
-                from stealth_engine import resolve_and_unpack_extension
+                from stealth_engine import resolve_and_unpack_extension, ENGINE_FEATURES_ARG as stealth_engine_features
                 custom_exts = prof.get("customExtensions") or []
                 valid_custom_exts = []
                 for e in custom_exts:
@@ -1204,7 +1264,7 @@ class GhostCoreRequestHandler(SimpleHTTPRequestHandler):
 
                 cdp_origins = _bat_safe(os.environ.get('GHOSTCORE_CDP_ORIGINS')) or 'http://127.0.0.1:9222,http://localhost:9222'
                 safe_title = _bat_safe(prof.get("name"), 'profile')
-                bat_content = f'@echo off\r\ntitle GhostCore - {safe_title}\r\necho Starting GhostCore Profile: {safe_title}...\r\n{tz_env_line}start "" "{CHROME_EXEC}" --user-data-dir="{user_data_dir}" --remote-debugging-port=9222 --remote-allow-origins={cdp_origins} --load-extension="{ext_list_str}" --extension-mime-request-handling=always-prompt-for-install --enable-extensions --silent-debugger-extension-api --window-size={w_val},{h_val} --user-agent="{ua_val}" {lang_flag}{px_flag} --no-first-run --no-default-browser-check "{target_start_url}"\r\n'
+                bat_content = f'@echo off\r\ntitle GhostCore - {safe_title}\r\necho Starting GhostCore Profile: {safe_title}...\r\n{tz_env_line}start "" "{CHROME_EXEC}" --user-data-dir="{user_data_dir}" --remote-debugging-port=9222 --remote-allow-origins={cdp_origins} --load-extension="{ext_list_str}" --extension-mime-request-handling=always-prompt-for-install {stealth_engine_features} --enable-extensions --silent-debugger-extension-api --window-size={w_val},{h_val} --user-agent="{ua_val}" {lang_flag}{px_flag} --no-first-run --no-default-browser-check "{target_start_url}"\r\n'
                 try:
                     with open(bat_path, 'w', encoding='utf-8') as bf:
                         bf.write(bat_content)
@@ -1704,6 +1764,10 @@ class GhostCoreRequestHandler(SimpleHTTPRequestHandler):
             else:
                 # Direct network: do NOT override timezone — preserve native system timezone
                 proxy_tz = ""
+                # A typed language list without a locale left Intl and Date in the PC's own language while the page said another one.
+                typed_locale = locale_for_languages(clean_accept_language(proxy_accept_lang))
+                if not proxy_locale and typed_locale and typed_locale.lower() != 'en-us':
+                    proxy_locale = typed_locale
 
             from stealth_engine import launch_stealth_profile
 
@@ -1715,6 +1779,7 @@ class GhostCoreRequestHandler(SimpleHTTPRequestHandler):
                             launch_tz, launch_locale, launch_accept, geo_source = geo_for_launch(proxy, proxy_locale, proxy_accept_lang)
                             logger.info(f"Profile '{profile.get('name')}': time zone / language from the proxy's "
                                         f"{'exit address' if geo_source == 'exit' else 'entry address (exit lookup unavailable)'} -> {launch_tz}, {launch_locale}")
+                        launch_geo = geolocation_for_launch(proxy, exit_known=not geo_pending or geo_source == 'exit')
                         launch_url = profile.get('startUrl') or "about:blank"
                         real_pid, port_used, active_bridge = launch_stealth_profile(
                             profile_id, profile['name'], width, height, useragent,
@@ -1727,7 +1792,8 @@ class GhostCoreRequestHandler(SimpleHTTPRequestHandler):
                             accept_language=launch_accept,
                             webrtc=webrtc_mode,
                             os_name=profile.get('os'),
-                            beyond_pc=beyond_pc
+                            beyond_pc=beyond_pc,
+                            geolocation=launch_geo
                         )
                         running_processes[profile_id] = {
                             "pid": real_pid,

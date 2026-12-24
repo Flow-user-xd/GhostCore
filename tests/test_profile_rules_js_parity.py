@@ -68,7 +68,7 @@ class ParityTests(unittest.TestCase):
                     corpus.append([hname, p])
         cls.hosts, cls.seqs, cls.corpus = hosts, seqs, corpus
         res = subprocess.run([NODE, '-e', JS, os.path.join(ROOT, 'src', 'data', 'profileRules.js')],
-                             input=json.dumps({'hosts': hosts, 'seqs': seqs, 'corpus': corpus}), capture_output=True, text=True, timeout=120)
+                             input=json.dumps({'hosts': hosts, 'seqs': seqs, 'corpus': corpus}), capture_output=True, text=True, encoding='utf-8', timeout=120)
         if res.returncode != 0:
             raise RuntimeError(res.stderr)
         cls.js = json.loads(res.stdout)

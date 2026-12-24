@@ -1,5 +1,25 @@
 # Changelog
 
+## Wave 3A, fix 23 - native permissions, a location set in the browser itself, and editor controls that do what they say
+
+- **Editor controls that did nothing (found 24 Dec 2026 by reading the code).** Edit profile stored latitude / longitude, "Auto-Match from Proxy IP", "Session Mode" and (with a proxy) the languages, but no launch ever read them. Now:
+  - *Match to the proxy automatically* **on** (default): location and languages come from the proxy's exit address at every launch, as the languages and the time zone already did. The fields are shown but closed.
+  - **Off**: the typed coordinates and languages are used exactly. The time zone still follows the proxy. Bad input is refused with a message (one coordinate without the other, out of range, not a language code). `0` is a real coordinate.
+  - *Session Mode* is gone: GhostCore cannot make a proxy rotate, the provider decides that through the username or port. A line in the editor says so.
+  - The label "Realtek Audio & HD Webcam: Active (Spoofed)" was not true (the real device list is left alone on purpose) and now says so. "Auto-Match Proxy by Device OS/Location" only ever picked the first working proxy and is now called "Use first working proxy".
+- **Location.** `Emulation.setGeolocationOverride` through the supervisor (`stealth_engine.geolocation_override`, `cdp_supervisor._page_overrides`): the permission prompt, the `GeolocationPosition` object and frames of other sites stay the browser's own.
+  A profile with a proxy and no known position answers "position unavailable", so it can no longer hand out this PC's real position. A direct profile that sets nothing is left alone. The old page script (it answered without asking for permission) never ran and is removed.
+- **Notification permission** (bot.incolumitas.com, 8 Dec): the stand-ins for `Permissions.query('notifications')`, `Notification.permission` and `requestPermission` in `inject.js` are removed. A page could tell them apart: the answer came before every
+  other permission, the object had six own keys, its native getter threw, and plain http pages got `default` where Chrome says `denied` (measured in Chrome 158).
+- **`navigator.globalPrivacyControl`** was missing: an ordinary Chrome 158 has it (false, no `Sec-GPC` header), the portable engine has it compiled in but switched off. New launch switch `--enable-features=GlobalPrivacyControlApi`, also in the .bat launcher and the CLI command.
+- A direct profile with typed languages (for example `de-DE,de`) now also gets that locale; before, `Intl` and `Date` kept the PC's language.
+- Choosing another proxy in the profile list reset the WebRTC mode and called an unknown proxy "Mumbai, India"; cloning from the editor reset WebRTC, and both ways of cloning dropped the extensions. All fixed.
+- No file names a Windows account any more (`app.js`, `tests/chromium_modal_check.py`).
+- **GitHub test run.** Both Windows jobs failed: `test_no_backend_leaves_plain_text` assumed there is no DPAPI, which is never true on Windows, and Node's UTF-8 output was read in the Windows code page ("·" became "Â·"), which failed `test_random_machines_match`. The informational fingerprint audit failed because CI machines have fewer cores than its test profiles claim; it now
+  switches the per-PC limits off for itself and lists the known service-worker start race as a note.
+- Tests: `tests/test_native_permissions_and_location.py`, `tests/test_probe_permission_check.py`, `tests/location_editor_check.py` (real dashboard). Probe: 4 new checks, expected 118 passed, 0 failed. Suite: 535 run, 0 failed, 1 skipped.
+- To confirm on Windows: `python tests\mismatch_probe\run_probe.py` (that the engine really switches `globalPrivacyControl` on).
+
 ## Wave 3A, fix 22 - the order of the request headers: `accept-language` is back in Chrome's own place
 
 - Found 8 Dec 2026 with https://tls.peet.ws/api/all, once from a profile and once from an untouched browser of the same engine (Chromium 158.0.8127.88): the TLS fingerprint (JA4, PeetPrint) and the HTTP/2 fingerprint (the "Akamai" string)

@@ -93,7 +93,7 @@ class JavaScriptAgrees(unittest.TestCase):
               "for (const v of inp) for (const p of [false, true]) out.push([R.webrtcMode(v), R.webrtcPolicy(v, p), R.webrtcFlag(v, p), R.webrtcArgs(v, p)]);"
               "process.stdout.write(JSON.stringify(out));")
         got = json.loads(subprocess.run([NODE, '-e', js, os.path.join(ROOT, 'src', 'data', 'profileRules.js'), json.dumps(INPUTS)],
-                                        capture_output=True, text=True, check=True, timeout=60).stdout)
+                                        capture_output=True, text=True, encoding='utf-8', check=True, timeout=60).stdout)
         want = [[pr.webrtc_mode(v), pr.webrtc_policy(v, p), pr.webrtc_flag(v, p), pr.webrtc_args(v, p)] for v in INPUTS for p in (False, True)]
         self.assertEqual(got, want)
 
@@ -142,7 +142,9 @@ class LaunchArguments(unittest.TestCase):
     def test_no_launch_passes_an_enable_features_switch_for_webrtc(self):
         for (mode, proxy) in EXPECTED_FLAG:
             args = self._launch(mode, 'socks5://1.2.3.4:1080' if proxy else '')
-            self.assertEqual([a for a in args if a.startswith('--enable-features=')], [], (mode, proxy))
+            # one switch, and not for WebRTC (it turns on navigator.globalPrivacyControl, which an ordinary Chrome has; fix 23)
+            self.assertEqual([a for a in args if a.startswith('--enable-features=')], [eng.ENGINE_FEATURES_ARG], (mode, proxy))
+            self.assertNotIn('WebRtc', eng.ENGINE_FEATURES_ARG)
 
     def test_a_profile_saved_before_fix_14_behaves_as_before_for_a_direct_launch(self):
         self.assertEqual(self._policy_args(self._launch('Proxy IP')), [])
@@ -230,7 +232,7 @@ class LauncherFileThroughTheRealServer(unittest.TestCase):
                 found = [w for w in bat.split() if 'webrtc-ip-handling-policy' in w]
                 self.assertEqual(found, [want] if want else [], (stored, proxy, bat))
                 self.assertNotIn(OLD_SWITCH, bat)
-                self.assertFalse([w for w in bat.split() if w.startswith('--enable-features=')], (stored, proxy, bat))
+                self.assertEqual([w for w in bat.split() if w.startswith('--enable-features=')], ['--enable-features=GlobalPrivacyControlApi'], (stored, proxy, bat))
 
 
 class InjectOnlyActsForDisabled(unittest.TestCase):

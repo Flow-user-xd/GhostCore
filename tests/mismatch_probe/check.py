@@ -264,6 +264,17 @@ def evaluate(native, ghost, exp):
         ck('window holds the same names as the untouched browser (none added, none missing)', False, (wg, wn))
     # ---- seams
     sg, sn = ghost.get('seams', {}), native.get('seams', {})
+    # ---- notification permission and navigator's property list (bot.incolumitas.com, 2026-12-08; fix 23)
+    if sg.get('notif') is not None and sn.get('notif') is not None:
+        ck('the notifications permission answers exactly like the untouched browser\'s (real object, native getter, in turn)', sg['notif'] == sn['notif'], (sg['notif'], sn['notif']))
+    if isinstance(sg.get('navNames'), list) and isinstance(sn.get('navNames'), list):
+        extra = 'globalPrivacyControl'
+        ck('navigator has the untouched browser\'s properties in the same order (plus %s, which the portable engine leaves out)' % extra,
+           [n for n in sg['navNames'] if n != extra] == [n for n in sn['navNames'] if n != extra],
+           sorted(set(sg['navNames']) ^ set(sn['navNames'])))
+        if int(major) >= 158:
+            ck('navigator.globalPrivacyControl is there and false, as in an ordinary Chrome', sg.get('gpc') is False, sg.get('gpc'))
+            ck('no Sec-GPC header is sent', 'sec-gpc' not in echo, sorted(echo))
     ck('navigator.userAgent getter prints [native code]', 'native code' in str(sg.get('nativeToStringNav')), sg.get('nativeToStringNav'))
     ck('webdriver descriptor equals the untouched browser\'s', sg.get('webdriverDesc') == sn.get('webdriverDesc'), (sg.get('webdriverDesc'), sn.get('webdriverDesc')))
     ck('error stacks show no extension frames', sg.get('stackHasExt') is False, sg.get('stackHasExt'))

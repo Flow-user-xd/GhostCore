@@ -142,7 +142,7 @@ class JsMatchesPythonTests(unittest.TestCase):
                     cases.append({'gpu': g.key, 'host': host, 'own': list(own), 'h': hname})
         res = subprocess.run([NODE, '-e', JS, os.path.join(ROOT, 'src', 'data', 'profileRules.js')],
                              input=json.dumps([{k: v for k, v in c.items() if k != 'h'} for c in cases]),
-                             capture_output=True, text=True, timeout=120)
+                             capture_output=True, text=True, encoding='utf-8', timeout=120)
         self.assertEqual(res.returncode, 0, res.stderr)
         got = json.loads(res.stdout)
         self.assertEqual(len(got), len(cases))

@@ -115,7 +115,7 @@ class JsMatchesPythonTests(unittest.TestCase):
         hosts = {'pc': PC, 'no-gpu': NO_GPU, 'none': None}
         seqs = [[i] for i in range(90)] + [[3, 7, 11], [0, 0, 1]]
         res = subprocess.run([NODE, '-e', JS, os.path.join(ROOT, 'src', 'data', 'profileRules.js')],
-                             input=json.dumps({'hosts': hosts, 'seqs': seqs}), capture_output=True, text=True, timeout=120)
+                             input=json.dumps({'hosts': hosts, 'seqs': seqs}), capture_output=True, text=True, encoding='utf-8', timeout=120)
         self.assertEqual(res.returncode, 0, res.stderr)
         got = json.loads(res.stdout)
         for name, host in hosts.items():

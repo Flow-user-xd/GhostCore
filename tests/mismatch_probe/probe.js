@@ -94,6 +94,19 @@
     resEntriesExt: T(() => performance.getEntriesByType('resource').filter(e => e.name.startsWith('chrome-extension')).length),
   };
 
+  // ---------- permissions and the property list of navigator (fix 23) ----------
+  // What a page can compare: is the answer a real PermissionStatus (no own keys, the native getter works), does it come in turn, do
+  // Notification.permission and the query agree.  /*notif:start*/
+  out.seams.notif = await TA(async () => {
+    const order = []; let st = null;
+    await Promise.all(['geolocation', 'midi', 'notifications', 'persistent-storage'].map(name => navigator.permissions.query({ name }).then(s => { order.push(name); if (name === 'notifications') st = s; })));
+    const g = Object.getOwnPropertyDescriptor(PermissionStatus.prototype, 'state').get;
+    return { permission: Notification.permission, state: st.state, own: Object.getOwnPropertyNames(st).join(','), real: st instanceof PermissionStatus, getter: T(() => g.call(st)), order: order.join(',') };
+  });
+  /*notif:end*/
+  out.seams.navNames = T(() => Object.getOwnPropertyNames(Navigator.prototype));
+  out.seams.gpc = T(() => ('globalPrivacyControl' in navigator ? navigator.globalPrivacyControl : 'absent'));
+
   // ---------- canvas coherence ----------
   const cv = {};
   function mk(w, h) { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; }

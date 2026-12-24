@@ -135,7 +135,7 @@ def run(args):
                 found = [w for w in cmd.split() if 'webrtc-ip-handling-policy' in w]
                 pe.check(found == ([want] if want else []), f'{pid}: CLI command has {found}, expected {[want] if want else []}')
                 pe.check('--force-webrtc' not in cmd, f'{pid}: the old switch is in the CLI command')
-                pe.check(not [w for w in cmd.split() if w.startswith('--enable-features=')], f'{pid}: the CLI command passes an --enable-features switch')
+                pe.check([w for w in cmd.split() if w.startswith('--enable-features=')] == ['--enable-features=GlobalPrivacyControlApi'], f'{pid}: unexpected --enable-features switches in the CLI command')
                 page.click('#close-cli-modal')
                 page.wait_for_timeout(200)
             browser.close()

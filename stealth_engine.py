@@ -676,10 +676,35 @@ def _canvas_seed_dict(seed_str):
     return _canvas_dict(compute_profile_fingerprint_seeds(seed_str))
 
 
+# Features an ordinary Chrome has switched on and the portable engine has compiled in but switched off.  GlobalPrivacyControlApi: without it
+# navigator.globalPrivacyControl (value false, no Sec-GPC header) is missing, and the list of navigator's properties is one scanners compare.
+ENGINE_FEATURES_ARG = '--enable-features=GlobalPrivacyControlApi'
+
+
+def geolocation_override(geo, seed_str=""):
+    """What Emulation.setGeolocationOverride gets for a launch, or None to leave the browser alone.
+      None                               -> None: the browser's own location service (direct profiles that set nothing)
+      {'unavailable': True} or bad data  -> {}: pages get "position unavailable", never this PC's real position
+      {'lat', 'lng', 'source'}           -> those coordinates.  The accuracy is a steady value per profile: street level for coordinates
+                                            typed in by hand, a few kilometres for a position that was only derived from an IP address."""
+    if geo is None:
+        return None
+    try:
+        lat, lng = float(geo['lat']), float(geo['lng'])
+        if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+            return {}
+    except (KeyError, TypeError, ValueError):
+        return {}
+    n = int(hashlib.sha256(('geo|' + str(seed_str)).encode('utf-8')).hexdigest()[:8], 16)
+    accuracy = 18 + n % 48 if geo.get('source') == 'manual' else 1200 + n % 3600
+    return {"latitude": lat, "longitude": lng, "accuracy": accuracy}
+
+
 def build_cdp_settings(ua_str, width, height, webgl_vendor, webgl_renderer, cpu_cores, memory_gb, timezone_id="", locale="",
                        accept_language="", fingerprint_seed=None, profile_id="prof-1", start_url=None, screen=True, os_name=None, beyond_pc=False,
-                       webrtc_off=False, languages_in_prefs=False):
-    """`languages_in_prefs`: the profile's language list is already in the browser's own setting (apply_accept_languages wrote it), so the
+                       webrtc_off=False, languages_in_prefs=False, geolocation=None):
+    """`geolocation`: see geolocation_override.
+    `languages_in_prefs`: the profile's language list is already in the browser's own setting (apply_accept_languages wrote it), so the
     DevTools override does not carry acceptLanguage and Chrome keeps sending the header itself, in its own position (fix 22)."""
     tz = (timezone_id or '').strip()
     if tz == 'Asia/Calcutta':
@@ -697,6 +722,9 @@ def build_cdp_settings(ua_str, width, height, webgl_vendor, webgl_renderer, cpu_
                                          canvas=_canvas_seed_dict(fingerprint_seed or profile_id), rtc_off=bool(webrtc_off)),
         "start_url": start_url,
     }
+    geo = geolocation_override(geolocation, fingerprint_seed or profile_id)
+    if geo is not None:
+        settings["geolocation"] = geo
     if screen:
         css_w, css_h = claimed_screen(width, height)
         settings["screen"] = {"width": int(css_w), "height": int(css_h)}
@@ -823,7 +851,7 @@ def resolve_proxy_geo(proxy_str, proxy_user="", proxy_pass=""):
         print(f"[Geo-Sync] Failed to resolve IP geo: {e}")
         return None, None, None
 
-def launch_stealth_profile(profile_id, name, width, height, useragent, proxy_str, port=9222, url="about:blank", webgl_vendor="Google Inc. (NVIDIA)", webgl_renderer="ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 (0x00002206) Direct3D11 vs_5_0 ps_5_0, D3D11)", cpu_cores=8, memory_gb=16, proxy_user="", proxy_pass="", timezone_id="America/New_York", custom_extensions=None, fingerprint_seed=None, locale="", accept_language="", webrtc="Engine", os_name=None, beyond_pc=False):
+def launch_stealth_profile(profile_id, name, width, height, useragent, proxy_str, port=9222, url="about:blank", webgl_vendor="Google Inc. (NVIDIA)", webgl_renderer="ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 (0x00002206) Direct3D11 vs_5_0 ps_5_0, D3D11)", cpu_cores=8, memory_gb=16, proxy_user="", proxy_pass="", timezone_id="America/New_York", custom_extensions=None, fingerprint_seed=None, locale="", accept_language="", webrtc="Engine", os_name=None, beyond_pc=False, geolocation=None):
     useragent = sanitize_user_agent(useragent, name)
     # Older profiles / presets carry GPU strings without the PCI id and ", D3D11" that current Chrome always reports.
     try:
@@ -979,6 +1007,7 @@ def launch_stealth_profile(profile_id, name, width, height, useragent, proxy_str
         '--no-pings',
         # sandboxed iframes stay in the page's renderer process so the native time zone / locale reaches them too
         '--disable-features=IsolateSandboxedIframes',
+        ENGINE_FEATURES_ARG,
     ]
 
     if useragent:
@@ -1054,7 +1083,8 @@ def launch_stealth_profile(profile_id, name, width, height, useragent, proxy_str
             cdp_settings = build_cdp_settings(useragent, width, height, webgl_vendor, webgl_renderer, cpu_cores, memory_gb,
                                               timezone_id, locale, accept_language, fingerprint_seed, profile_id,
                                               start_url=supervisor_start_url, os_name=os_name, beyond_pc=beyond_pc,
-                                              webrtc_off=(webrtc_mode == 'Disabled'), languages_in_prefs=languages_in_prefs)
+                                              webrtc_off=(webrtc_mode == 'Disabled'), languages_in_prefs=languages_in_prefs,
+                                              geolocation=geolocation)
             if active_bridge is not None and bridge_secret:
                 # second way to answer the bridge's login (the first is the extension): see CdpSupervisor
                 cdp_settings["bridge_auth"] = {"host": "127.0.0.1", "port": int(local_px_port), "username": "ghostcore", "password": bridge_secret}
@@ -1073,7 +1103,7 @@ def launch_stealth_profile(profile_id, name, width, height, useragent, proxy_str
         why = ("the 'websockets' Python package is not installed (pip install -r requirements.txt)" if not websockets
                else "it was switched off with GHOSTCORE_CDP_SUPERVISOR=0" if not use_supervisor else "it could not start (see above)")
         print(f"[Stealth Engine] WARNING: the CDP supervisor is not running because {why}. "
-              f"Native time zone / locale / user-agent overrides are NOT applied to this profile.", flush=True)
+              f"Native time zone / locale / location / user-agent overrides are NOT applied to this profile.", flush=True)
 
     return proc.pid, port, active_bridge
 

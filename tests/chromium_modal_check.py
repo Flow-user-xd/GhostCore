@@ -41,7 +41,7 @@ def scenario(pw, base, installed, name):
     seen = {'install': [], 'versions': [], 'status': 0}
     status_script = {'steps': []}
     install_reply = {'status': 200, 'json': {'success': True}}
-    path = r'C:\Users\MASTER\Downloads\GhostCore\browser_core\chrome.exe'
+    path = r'C:\GhostCore\browser_core\chrome.exe'
 
     def versions_route(route):
         url = route.request.url

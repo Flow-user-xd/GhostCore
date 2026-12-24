@@ -66,7 +66,7 @@ def noise_module_js():
 
 
 def run_node(js, stdin='', timeout=120):
-    out = subprocess.run(['node', '-e', js], input=stdin, capture_output=True, text=True, timeout=timeout)
+    out = subprocess.run(['node', '-e', js], input=stdin, capture_output=True, text=True, encoding='utf-8', timeout=timeout)
     if out.returncode != 0:
         raise AssertionError(out.stderr[:800])
     return json.loads(out.stdout)
@@ -164,7 +164,7 @@ console.log(JSON.stringify({diff, n}));
         with tempfile.NamedTemporaryFile('w', suffix='.js', delete=False, encoding='utf-8') as f:
             f.write(shim)
         try:
-            res = subprocess.run(['node', '--check', f.name], capture_output=True, text=True)
+            res = subprocess.run(['node', '--check', f.name], capture_output=True, text=True, encoding='utf-8')
             self.assertEqual(res.returncode, 0, res.stderr[:400])
         finally:
             os.unlink(f.name)

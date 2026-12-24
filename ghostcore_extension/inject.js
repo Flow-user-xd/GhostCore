@@ -491,46 +491,14 @@
   } catch (e) {}
 
   // ==========================================
-  // 4. GEOLOCATION MOCKING
+  // 4. (removed) geolocation and media devices
   // ==========================================
   // Media devices are NOT patched: enumerateDevices() answers with the real list (a browser without a granted permission lists the
   // kinds and counts of the real devices with empty labels).  A made-up list was one more seam: its 5 entries, with labels, differ
   // from what this browser says on its own, and a page can see the difference in the prototype chain and in the permission state.
-  try {
-    const proxyLat = (cfg.proxy && cfg.proxy.lat) || cfg.lat || null;
-    const proxyLng = (cfg.proxy && cfg.proxy.lng) || cfg.lng || null;
-    if (proxyLat !== null && proxyLng !== null && window.Geolocation && window.Geolocation.prototype) {
-      const fakePos = {
-        coords: {
-          latitude: Number(proxyLat),
-          longitude: Number(proxyLng),
-          accuracy: 25.0,
-          altitude: null,
-          altitudeAccuracy: null,
-          heading: null,
-          speed: null
-        },
-        timestamp: Date.now()
-      };
-      let patchedGetPos = function(success) {
-        if (typeof success === 'function') setTimeout(() => success(fakePos), 10);
-      };
-      patchedGetPos = makeNative(patchedGetPos, 'getCurrentPosition');
-      window.Geolocation.prototype.getCurrentPosition = patchedGetPos;
-
-      let patchedWatchPos = function(success) {
-        if (typeof success === 'function') setTimeout(() => success(fakePos), 10);
-        return 1;
-      };
-      patchedWatchPos = makeNative(patchedWatchPos, 'watchPosition');
-      window.Geolocation.prototype.watchPosition = patchedWatchPos;
-
-      if (navigator.geolocation) {
-        if (navigator.geolocation.hasOwnProperty('getCurrentPosition')) delete navigator.geolocation.getCurrentPosition;
-        if (navigator.geolocation.hasOwnProperty('watchPosition')) delete navigator.geolocation.watchPosition;
-      }
-    }
-  } catch (e) {}
+  // The position itself is NOT patched here either: the DevTools supervisor sets it in the browser (Emulation.setGeolocationOverride, see
+  // stealth_engine.geolocation_override), so the permission prompt, the GeolocationPosition object and its timing stay the browser's own.
+  // The script that used to stand here answered without asking for permission, and never ran: no profile config carried coordinates.
 
   // Document Focus & Visibility Alignment (prototype-only to prevent detection)
   try {
@@ -1074,62 +1042,9 @@
       delete navigator.mimeTypes;
     }
 
-    // Permissions API alignment on Permissions.prototype
-    if (window.Permissions && window.Permissions.prototype && window.Permissions.prototype.query) {
-      try {
-        const origPermQuery = window.Permissions.prototype.query;
-        let patchedPermQuery = function(parameters) {
-          if (parameters && parameters.name === 'notifications') {
-            const notifPerm = (window.Notification && window.Notification.permission) || 'default';
-            const notifState = (notifPerm === 'granted') ? 'granted' : ((notifPerm === 'denied') ? 'denied' : 'prompt');
-            const mockStatus = {
-              state: notifState,
-              name: 'notifications',
-              onchange: null,
-              addEventListener: makeNative(function() {}, 'addEventListener'),
-              removeEventListener: makeNative(function() {}, 'removeEventListener'),
-              dispatchEvent: makeNative(function() { return true; }, 'dispatchEvent'),
-              [Symbol.toStringTag]: 'PermissionStatus'
-            };
-            if (window.PermissionStatus && window.PermissionStatus.prototype) {
-              Object.setPrototypeOf(mockStatus, window.PermissionStatus.prototype);
-            }
-            return Promise.resolve(mockStatus);
-          }
-          return origPermQuery.apply(this, arguments);
-        };
-        patchedPermQuery = makeNative(patchedPermQuery, 'query');
-        window.Permissions.prototype.query = patchedPermQuery;
-        if (navigator.permissions && navigator.permissions.hasOwnProperty('query')) {
-          delete navigator.permissions.query;
-        }
-      } catch (e) {}
-    }
-
-    // Notification.permission & requestPermission alignment (non-enumerable matching native V8)
-    if (typeof window !== 'undefined' && window.Notification) {
-      try {
-        let getNotifPerm = function() { return 'default'; };
-        getNotifPerm = makeNative(getNotifPerm, 'get permission');
-        Object.defineProperty(window.Notification, 'permission', {
-          get: getNotifPerm,
-          configurable: true,
-          enumerable: false
-        });
-
-        if (window.Notification.requestPermission) {
-          let patchedReqPerm = function(callback) {
-            const res = Promise.resolve('default');
-            if (typeof callback === 'function') {
-              try { callback('default'); } catch(e) {}
-            }
-            return res;
-          };
-          patchedReqPerm = makeNative(patchedReqPerm, 'requestPermission');
-          window.Notification.requestPermission = patchedReqPerm;
-        }
-      } catch (e) {}
-    }
+    // Permissions.query('notifications'), Notification.permission and requestPermission are the browser's own (fix 23).  The stand-ins that used
+    // to be here covered a quirk of headless Chrome, and a page could tell them apart: the answer came before every other permission, the
+    // object had six own keys, its native getter threw "Illegal invocation", and plain http pages got 'default' where Chrome says 'denied'.
   } catch (e) {}
 
   // ==========================================

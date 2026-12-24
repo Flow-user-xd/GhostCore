@@ -394,6 +394,7 @@
           resolution: { ...prof.resolution },
           hardware: { ...prof.hardware },
           proxy: JSON.parse(JSON.stringify(prof.proxy || {})),
+          customExtensions: [...(prof.customExtensions || [])],
           storage: { cookiesCount: 0 }
         };
         state.profiles.push(clonedProf);
@@ -1083,6 +1084,62 @@
     return prof;
   }
 
+  // ---- Location and language of a profile ----------------------------------------------------------------------------
+  // Box on: with a proxy the server fills these in from the proxy's exit address at every launch.  Box off: exactly what is typed here.
+  function gcCoord(p, key) {
+    const v = p.proxy && p.proxy[key] !== undefined && p.proxy[key] !== null ? p.proxy[key] : p[key];
+    return v === undefined || v === null ? '' : v;
+  }
+  function gcReadGeoControls() {
+    const el = id => document.getElementById(id);
+    const autoGeo = el('modal-auto-match-geo') ? el('modal-auto-match-geo').checked : true;
+    const values = { acceptLanguage: (el('modal-languages') ? el('modal-languages').value.trim() : '') || 'en-US,en;q=0.9', autoGeo };
+    if (autoGeo) return { values };
+    const latText = el('modal-lat').value.trim(), lngText = el('modal-lng').value.trim();
+    const typo = (el('modal-lat').validity && el('modal-lat').validity.badInput) || (el('modal-lng').validity && el('modal-lng').validity.badInput);
+    if (typo || (latText === '') !== (lngText === '')) return { error: 'Enter both latitude and longitude, or leave both empty.' };
+    if (latText !== '') {
+      const lat = Number(latText), lng = Number(lngText);
+      if (!(lat >= -90 && lat <= 90)) return { error: 'Latitude must be between -90 and 90.' };
+      if (!(lng >= -180 && lng <= 180)) return { error: 'Longitude must be between -180 and 180.' };
+      values.lat = lat; values.lng = lng;
+    }
+    const badTag = values.acceptLanguage.split(',').map(x => x.split(';')[0].trim()).find(x => !/^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/.test(x));
+    if (badTag !== undefined) return { error: `"${badTag}" is not a language code. Example: de-DE,de;q=0.9,en;q=0.8` };
+    return { values };
+  }
+  function gcShowGeoError(message) {
+    state.editStep = 'network';
+    document.querySelectorAll('.gc-step-tab').forEach(t => { const on = t.dataset.step === 'network'; t.classList.toggle('active', on); t.setAttribute('aria-selected', on ? 'true' : 'false'); });
+    document.querySelectorAll('.gc-step').forEach(s => { s.hidden = s.dataset.step !== 'network'; });
+    const box = document.getElementById('modal-geo-error');
+    if (box) { box.textContent = message; box.style.display = 'block'; box.scrollIntoView({ block: 'center' }); }
+  }
+  function gcPaintGeoControls() {
+    const el = id => document.getElementById(id);
+    const box = el('modal-auto-match-geo'), hint = el('modal-geo-hint');
+    if (!box || !hint) return;
+    const proxied = !!(el('modal-proxy-ip') && el('modal-proxy-ip').value.trim());
+    ['modal-lat', 'modal-lng'].forEach(id => { el(id).disabled = box.checked; el(id).style.opacity = box.checked ? '0.55' : '1'; });
+    el('modal-languages').disabled = box.checked && proxied;
+    el('modal-languages').style.opacity = box.checked && proxied ? '0.55' : '1';
+    hint.textContent = box.checked
+      ? (proxied ? 'On: location and languages are looked up through the proxy each time this profile starts. Turn this off to type your own.'
+                 : 'On, but this profile has no proxy: websites get this PC\'s own location if you allow it. The languages you type are used.')
+      : (proxied ? 'Off: websites get exactly what you type here. The time zone still follows the proxy. Empty coordinates mean "location unavailable".'
+                 : 'Off: websites get exactly what you type here. Empty coordinates leave this PC\'s own location in place.');
+    const err = el('modal-geo-error');
+    if (err) err.style.display = 'none';
+  }
+  // what stays with a profile when only its proxy is changed in the list
+  function gcProxyChoicesToKeep(proxy) {
+    const keep = {};
+    if (!proxy) return keep;
+    if (proxy.webrtc) keep.webrtc = proxy.webrtc;
+    if (proxy.autoGeo === false) ['autoGeo', 'lat', 'lng', 'acceptLanguage'].forEach(k => { if (proxy[k] !== undefined) keep[k] = proxy[k]; });
+    return keep;
+  }
+
   function gcDefaultHardware() {
     const R = gcR();
     const fits = R.fittingPresets(gcHost());
@@ -1242,7 +1299,7 @@
               <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
                 <h4 style="font-size: 0.88rem; font-weight: 700; color: var(--primary); margin: 0;">🌐 Network Proxy & Authentication</h4>
                 <div style="display: flex; gap: 8px;">
-                  <button type="button" id="btn-auto-match-proxy" class="btn-secondary" style="padding: 5px 12px; font-size: 0.78rem; background: rgba(109,40,217,0.15); border-color: #6d28d9; color: #1d4ed8; font-weight: 700;">⚡ Auto-Match Proxy by Device OS/Location</button>
+                  <button type="button" id="btn-auto-match-proxy" title="Picks the first saved proxy that answered its last test" class="btn-secondary" style="padding: 5px 12px; font-size: 0.78rem; background: rgba(109,40,217,0.15); border-color: #6d28d9; color: #1d4ed8; font-weight: 700;">⚡ Use first working proxy</button>
                   <button type="button" id="btn-test-modal-proxy" class="btn-secondary" style="padding: 5px 12px; font-size: 0.78rem; background: rgba(29,78,216,0.1); border-color: var(--primary); color: var(--primary);">⚡ Test Proxy Connection</button>
                 </div>
               </div>
@@ -1283,7 +1340,7 @@
                 </div>
               </div>
 
-              <div style="display: grid; grid-template-columns: 1fr 1fr 1fr 1fr; gap: 12px; background: rgba(15,27,51,0.03); padding: 12px; border-radius: 6px; border: 1px dashed rgba(15,27,51,0.16);">
+              <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; background: rgba(15,27,51,0.03); padding: 12px; border-radius: 6px; border: 1px dashed rgba(15,27,51,0.16);">
                 <div>
                   <label style="font-size: 0.78rem; color: var(--text-muted); display: block; margin-bottom: 4px;">Username (Auth)</label>
                   <input type="text" id="modal-proxy-user" class="input-field" placeholder="User" value="${esc(p.proxy && p.proxy.username ? p.proxy.username : '')}">
@@ -1291,13 +1348,6 @@
                 <div>
                   <label style="font-size: 0.78rem; color: var(--text-muted); display: block; margin-bottom: 4px;">Password (Auth)</label>
                   <input type="password" id="modal-proxy-pass" class="input-field" placeholder="Password" value="${esc(p.proxy && p.proxy.password ? p.proxy.password : '')}">
-                </div>
-                <div>
-                  <label style="font-size: 0.78rem; color: var(--text-muted); display: block; margin-bottom: 4px;">Session Mode</label>
-                  <select id="modal-proxy-session" class="select-field">
-                    <option value="sticky" ${(!p.proxy || p.proxy.sessionMode !== 'rotating') ? 'selected' : ''}>Sticky IP (Account Session)</option>
-                    <option value="rotating" ${p.proxy && p.proxy.sessionMode === 'rotating' ? 'selected' : ''}>Rotating IP (Per Request)</option>
-                  </select>
                 </div>
                 <div>
                   <label style="font-size: 0.78rem; color: var(--text-muted); display: block; margin-bottom: 4px;">WebRTC</label>
@@ -1309,32 +1359,35 @@
                   </select>
                 </div>
                 <div style="grid-column: 1 / -1; font-size: 0.72rem; color: var(--text-dim); line-height: 1.4;"><strong style="color: var(--text-muted);">WebRTC:</strong> <em>Engine default</em> is what the browser does on its own (the portable engine gathers no ICE candidates, so web calls such as Meet or Discord may not connect). <em>Public IP only</em> lets a direct profile use WebRTC through its public address (web calls can connect) and does not show this PC's local address; a normal Chrome would show a hidden .local name there, which this engine cannot do. With a proxy, UDP that would skip the proxy is always blocked, whatever is chosen.</div>
+                <div id="modal-session-note" style="grid-column: 1 / -1; font-size: 0.72rem; color: var(--text-dim); line-height: 1.4;"><strong style="color: var(--text-muted);">Sticky or rotating address:</strong> your proxy provider decides this, usually through the username or the port it gives you.</div>
               </div>
             </div>
 
             <!-- Advanced Geolocation & Language Alignment (Feature 5) -->
             <div style="background: rgba(15,27,51,0.04); border: 1px solid var(--border-color); padding: 16px; border-radius: 8px; display: flex; flex-direction: column; gap: 12px;">
               <div style="display: flex; justify-content: space-between; align-items: center;">
-                <h4 style="font-size: 0.88rem; font-weight: 700; color: var(--primary); margin: 0;">📍 Geolocation & Language Alignment</h4>
+                <h4 style="font-size: 0.88rem; font-weight: 700; color: var(--primary); margin: 0;">📍 Location and language</h4>
                 <label style="display: flex; align-items: center; gap: 6px; font-size: 0.8rem; color: #2563eb; cursor: pointer;">
                   <input type="checkbox" id="modal-auto-match-geo" ${(!p.proxy || p.proxy.autoGeo !== false) ? 'checked' : ''} style="accent-color: var(--primary);">
-                  Auto-Match from Proxy IP
+                  Match to the proxy automatically
                 </label>
               </div>
               <div style="display: grid; grid-template-columns: 1fr 1fr 2fr; gap: 12px;">
                 <div>
                   <label style="font-size: 0.78rem; color: var(--text-muted); display: block; margin-bottom: 4px;">Latitude</label>
-                  <input type="number" step="0.0001" id="modal-lat" class="input-field" placeholder="e.g. 40.7128" value="${esc((p.proxy && p.proxy.lat) || p.lat || '')}">
+                  <input type="number" step="any" min="-90" max="90" id="modal-lat" class="input-field" placeholder="e.g. 40.7128" value="${esc(gcCoord(p, 'lat'))}">
                 </div>
                 <div>
                   <label style="font-size: 0.78rem; color: var(--text-muted); display: block; margin-bottom: 4px;">Longitude</label>
-                  <input type="number" step="0.0001" id="modal-lng" class="input-field" placeholder="e.g. -74.0060" value="${esc((p.proxy && p.proxy.lng) || p.lng || '')}">
+                  <input type="number" step="any" min="-180" max="180" id="modal-lng" class="input-field" placeholder="e.g. -74.0060" value="${esc(gcCoord(p, 'lng'))}">
                 </div>
                 <div>
-                  <label style="font-size: 0.78rem; color: var(--text-muted); display: block; margin-bottom: 4px;">Accept-Language / Locale</label>
+                  <label style="font-size: 0.78rem; color: var(--text-muted); display: block; margin-bottom: 4px;">Languages (Accept-Language), first one wins</label>
                   <input type="text" id="modal-languages" class="input-field" placeholder="en-US,en;q=0.9" value="${esc((p.proxy && p.proxy.acceptLanguage) || 'en-US,en;q=0.9')}">
                 </div>
               </div>
+              <div id="modal-geo-hint" aria-live="polite" style="font-size: 0.74rem; line-height: 1.45; color: var(--text-muted);"></div>
+              <div id="modal-geo-error" role="alert" style="display: none; font-size: 0.78rem; font-weight: 600; color: #b91c1c;"></div>
             </div>
 
             </div>
@@ -1364,7 +1417,7 @@
 
             <!-- Hardware Spoofing Active Summary (Feature 6) -->
             <div style="display: flex; gap: 12px; flex-wrap: wrap; background: rgba(29,78,216,0.03); border: 1px solid rgba(29,78,216,0.15); padding: 12px 16px; border-radius: 8px;">
-              <span style="font-size: 0.78rem; color: var(--primary); font-weight: 600;">🎙️ Realtek Audio & HD Webcam: <strong>Active (Spoofed)</strong></span>
+              <span style="font-size: 0.78rem; color: var(--primary); font-weight: 600;">🎙️ Microphone, speakers, webcam: <strong>this PC's own (not changed)</strong></span>
               <span style="font-size: 0.78rem; color: #2563eb; font-weight: 600; display: flex; align-items: center; gap: 6px;"><img src="assets/logo_emblem.png" style="width: 14px; height: 14px; border-radius: 2px;" alt="GhostCore Emblem"> WebGL & Direct3D11 Report: <strong>Hardware Matched</strong></span>
               <span style="font-size: 0.78rem; color: #6d28d9; font-weight: 600;">🎨 Canvas 2D & WebAudio Noise: <strong>Per-Profile Unique</strong></span>
             </div>
@@ -1425,10 +1478,10 @@
     } catch(e) {}
 
     const safeName = (prof.name || 'profile').toLowerCase().replace(/[^a-z0-9]/g, '_');
-    const baseDir = state.profilesDir || 'C:\\Users\\MASTER\\GhostCoreProfiles';
+    const baseDir = state.profilesDir || 'C:\\GhostCoreProfiles';
     const userDataDir = `${baseDir}\\${prof.id}_${safeName}`;
     const extDir = `${userDataDir}\\ghostcore_ext`;
-    const chromePath = state.chromePath || 'c:\\Users\\MASTER\\Downloads\\GhostCore\\browser_core\\chrome.exe';
+    const chromePath = state.chromePath || 'browser_core\\chrome.exe';
 
     const hasProxy = prof.proxy && prof.proxy.enabled && prof.proxy.ip;
     let proxyFlag = '--no-proxy-server';
@@ -1448,7 +1501,7 @@
     const startUrl = String(prof.startUrl || 'about:blank');
     const targetUrl = `"${/^(https?:\/\/|about:blank$)/i.test(startUrl) && !/["\s]/.test(startUrl) ? startUrl : 'about:blank'}"`;
 
-    const commonFlags = `--user-data-dir="${userDataDir}" --remote-debugging-port=9222 --remote-allow-origins=* --load-extension="${extDir}" --extension-mime-request-handling=always-prompt-for-install --enable-extensions --silent-debugger-extension-api --window-size=${w},${h} --user-agent="${ua}" ${proxyFlag} --no-first-run --no-default-browser-check ${targetUrl}`;
+    const commonFlags = `--user-data-dir="${userDataDir}" --remote-debugging-port=9222 --remote-allow-origins=* --load-extension="${extDir}" --extension-mime-request-handling=always-prompt-for-install --enable-features=GlobalPrivacyControlApi --enable-extensions --silent-debugger-extension-api --window-size=${w},${h} --user-agent="${ua}" ${proxyFlag} --no-first-run --no-default-browser-check ${targetUrl}`;
 
     const cmd = `"${chromePath}" ${commonFlags}`;
     const ps = `& "${chromePath}" ${commonFlags}`;
@@ -2092,6 +2145,7 @@
             if (passInput) passInput.value = px.password || '';
           }
         }
+        gcPaintGeoControls();
       });
     }
 
@@ -2391,22 +2445,24 @@
         const prof = state.profiles.find(p => p.id === profId);
         if (!prof) return;
 
+        const keep = gcProxyChoicesToKeep(prof.proxy);
         if (pxId === 'direct') {
-          prof.proxy = { enabled: false, type: 'SOCKS5', ip: '', port: '', username: '', password: '', location: 'Direct Network', timezone: 'Asia/Kolkata' };
+          prof.proxy = { ...keep, enabled: false, type: 'SOCKS5', ip: '', port: '', username: '', password: '', location: 'Direct Network', timezone: 'Asia/Kolkata' };
         } else {
           const selectedPx = state.proxies.find(x => x.id === pxId);
           if (selectedPx) {
             prof.proxy = {
+              ...keep,
               enabled: true,
               type: selectedPx.type || 'SOCKS5',
               ip: selectedPx.ip,
               port: selectedPx.port,
               username: selectedPx.username || '',
               password: selectedPx.password || '',
-              location: selectedPx.location || '🇮🇳 Mumbai, India',
-              countryCode: selectedPx.countryCode || 'IN',
-              city: selectedPx.city || 'Mumbai',
-              country: selectedPx.country || 'India',
+              location: selectedPx.location || '',
+              countryCode: selectedPx.countryCode || '',
+              city: selectedPx.city || '',
+              country: selectedPx.country || '',
               timezone: selectedPx.timezone || 'Asia/Kolkata'
             };
           }
@@ -2923,6 +2979,14 @@
       });
     }
 
+    if (document.getElementById('modal-auto-match-geo')) {
+      ['modal-auto-match-geo', 'modal-lat', 'modal-lng', 'modal-languages', 'modal-proxy-ip'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.addEventListener(id === 'modal-auto-match-geo' ? 'change' : 'input', gcPaintGeoControls);
+      });
+      gcPaintGeoControls();
+    }
+
     const autoMatchProxyBtn = document.getElementById('btn-auto-match-proxy');
     if (autoMatchProxyBtn) {
       autoMatchProxyBtn.addEventListener('click', () => {
@@ -2952,7 +3016,6 @@
         const proxyPortInput = document.getElementById('modal-proxy-port');
         const proxyUserInput = document.getElementById('modal-proxy-user');
         const proxyPassInput = document.getElementById('modal-proxy-pass');
-        const proxySessionSelect = document.getElementById('modal-proxy-session');
         const proxyWebrtcSelect = document.getElementById('modal-proxy-webrtc');
 
         const name = nameInput ? nameInput.value || 'Custom Profile' : 'Custom Profile';
@@ -2975,12 +3038,9 @@
         const proxyPort = proxyPortInput ? proxyPortInput.value.trim() : '';
         const proxyUser = proxyUserInput ? proxyUserInput.value.trim() : '';
         const proxyPass = proxyPassInput ? proxyPassInput.value.trim() : '';
-        const sessionMode = proxySessionSelect ? proxySessionSelect.value : 'sticky';
         const webrtc = proxyWebrtcSelect ? gcR().webrtcMode(proxyWebrtcSelect.value) : 'Engine';
-        const latVal = parseFloat(document.getElementById('modal-lat')?.value) || null;
-        const lngVal = parseFloat(document.getElementById('modal-lng')?.value) || null;
-        const langVal = document.getElementById('modal-languages')?.value?.trim() || 'en-US,en;q=0.9';
-        const autoGeo = document.getElementById('modal-auto-match-geo')?.checked ?? true;
+        const geoChoice = gcReadGeoControls();
+        if (geoChoice.error) { gcShowGeoError(geoChoice.error); return; }
 
         const existingTz = state.editingProfile && state.editingProfile.proxy ? state.editingProfile.proxy.timezone : '';
         const matchedPoolPx = state.proxies.find(px => px.ip === proxyIp);
@@ -3002,12 +3062,8 @@
           location: loc,
           countryCode: cc,
           timezone: tz,
-          sessionMode,
           webrtc,
-          lat: latVal,
-          lng: lngVal,
-          acceptLanguage: langVal,
-          autoGeo: autoGeo
+          ...geoChoice.values
         };
 
         const customExtensions = (state.editingProfile && state.editingProfile.customExtensions) ? state.editingProfile.customExtensions : [];
@@ -3050,6 +3106,9 @@
     const cloneModalBtn = document.getElementById('clone-modal-btn');
     if (cloneModalBtn) {
       cloneModalBtn.addEventListener('click', () => {
+        const geoChoice = gcReadGeoControls();
+        if (geoChoice.error) { gcShowGeoError(geoChoice.error); return; }
+        const cloneRtc = document.getElementById('modal-proxy-webrtc');
         const nameInput = document.getElementById('modal-name');
         const proxyTypeSelect = document.getElementById('modal-proxy-type');
         const proxyIpInput = document.getElementById('modal-proxy-ip');
@@ -3092,7 +3151,8 @@
           location: loc,
           countryCode: cc,
           timezone: tz,
-          webrtc: 'Engine'
+          webrtc: cloneRtc ? gcR().webrtcMode(cloneRtc.value) : 'Engine',
+          ...geoChoice.values
         };
 
         const clonedProf = {
@@ -3106,6 +3166,7 @@
           resolution: { width, height, dpr: 1 },
           hardware: hwObj,
           proxy: proxyObj,
+          customExtensions: [...((state.editingProfile && state.editingProfile.customExtensions) || [])],
           storage: { cookiesCount: 0 }
         };
 

@@ -40,6 +40,7 @@ class CdpSupervisor:
             locale           e.g. "en-IN"
             cores            int
             screen           {"width":..,"height":..,"dpr":..}  -> screen emulation (see _page_overrides)
+            geolocation      {"latitude":..,"longitude":..,"accuracy":..}; {} = position unavailable; missing / None = left alone
             worker_shim      JS source evaluated in every worker before it starts
             start_url        navigate the first tab here once overrides are applied
             bridge_auth      {"host","port","username","password"}: the local proxy bridge's login.  When given, every tab answers
@@ -412,6 +413,11 @@ class CdpSupervisor:
             await self._try(sid, "Emulation.setLocaleOverride", {"locale": s["locale"]})
         if s.get("cores"):
             await self._try(sid, "Emulation.setHardwareConcurrencyOverride", {"hardwareConcurrency": int(s["cores"])})
+        geo = s.get("geolocation")
+        if geo is not None and self._types.get(sid) == "page":
+            # Location of the whole tab, frames of other sites included (measured on Chrome 158).  The browser still asks the person for
+            # permission as always; {} means "position unavailable", so a proxied profile can never hand out this PC's real position.
+            await self._try(sid, "Emulation.setGeolocationOverride", geo)
         scr = s.get("screen")
         if scr and self._types.get(sid) == "page":
             # width/height = 0 keeps the real viewport (the window stays freely resizable);

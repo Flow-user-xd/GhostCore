@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 import secure_store as ss  # noqa: E402
@@ -69,9 +70,11 @@ class SecureStoreTests(unittest.TestCase):
 
     def test_no_backend_leaves_plain_text(self):
         ss._set_backend_for_tests(None)
-        ss._backend_checked = True          # behave like a system without DPAPI
-        self.assertEqual(ss.protect_secret('abc'), 'abc')
-        self.assertFalse(ss.is_available())
+        # behave like a system without DPAPI.  The platform has to be faked too: on Windows a missing backend is looked for again (see
+        # BackendRetryTests), so this test found the real DPAPI there and failed, on GitHub's Windows runners among others.
+        with mock.patch.object(ss.sys, 'platform', 'linux'):
+            self.assertEqual(ss.protect_secret('abc'), 'abc')
+            self.assertFalse(ss.is_available())
 
     def test_nested_structures_and_input_not_mutated(self):
         data = {'profiles': [{'id': 'a', 'proxy': {'host': 'h', 'password': 'pw1'}}], 'list': [{'password': 'pw2'}, {'password': ''}], 'note': 'password'}
