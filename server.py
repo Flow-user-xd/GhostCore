@@ -2940,9 +2940,22 @@ class GhostCoreRequestHandler(SimpleHTTPRequestHandler):
             return None
         return body
 
+    def _read_off(self):
+        """What came with a refused request is read and thrown away.  Windows resets a connection that is closed with something unread in it, and the visitor never sees the answer."""
+        try:
+            left = min(int(self.headers.get('Content-Length') or 0), 1 << 20)
+            self.connection.settimeout(1)
+            while left > 0:
+                got = self.rfile.read1(min(left, 65536))
+                if not got:
+                    break
+                left -= len(got)
+        except (ValueError, OSError):
+            pass
+
     def do_POST(self):
         if not self._guard():
-            return
+            return self._read_off()
         path = urlparse(self.path).path
         body = self._read_body()
         if body is None:
@@ -3174,7 +3187,7 @@ def _open_in_browser(url):
 def hand_over(open_browser=True):
     """Something already listens on our port.  Returns True when this start may go on (the port is free now), None when GhostCore runs already, False when something is in the way.
     A running GhostCore is never killed just because start.bat was clicked twice: its open profiles would lose their proxy connection."""
-    status, data = _ask_local('POST', '/api/session/login-code', API_TOKEN)
+    status, data = _ask_local('POST', '/api/session/login-code', API_TOKEN, timeout=20)          # (one that is just starting on a slow PC needs its time, and must not be taken for an old one)
     if status == 200 and data.get('app') == 'GhostCore':
         link = f"http://127.0.0.1:{PORT}/?gc_login={data.get('code')}"
         if data.get('build') != BUILD and not data.get('running'):
@@ -3225,16 +3238,17 @@ def main(argv):
     log_to_file()
     activity.keep_in(os.path.join(BASE_DIR, 'activity.json'))
     open_browser = '--no-browser' not in argv
-    goes_on = hand_over(open_browser) if is_port_open(PORT) else True
-    if not goes_on:
-        return 0 if goes_on is None else 1
-    try:
-        link_host = open_servers()
-    except OSError as e:
-        if is_port_open(PORT):                           # started twice at the same moment: the other one was quicker
-            return 0 if hand_over(open_browser) is None else 1
-        logger.error(f"[GhostCore Engine] Could not start on port {PORT}: {e.strerror or e}. Set GHOSTCORE_PORT to another number (for example 3100) and start again.")
-        return 1
+    for last_try in (False, True):
+        goes_on = hand_over(open_browser) if is_port_open(PORT) else True
+        if not goes_on:
+            return 0 if goes_on is None else 1
+        try:
+            link_host = open_servers()
+            break
+        except OSError as e:
+            if last_try or not is_port_open(PORT):       # (else it was started twice at the same moment, and the other one was quicker: ask that one)
+                logger.error(f"[GhostCore Engine] Could not start on port {PORT}: {e.strerror or e}. Set GHOSTCORE_PORT to another number (for example 3100) and start again.")
+                return 1
     _link['host'] = link_host
     _seal_stored_passwords()
     reconcile_running_processes()

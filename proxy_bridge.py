@@ -166,7 +166,7 @@ class ProxyBridge:
         self.has_login = bool(self.username or self.password)     # some providers use a token as the name and no password
         self.tls = False                                            # the proxy itself speaks TLS (found out in _auto_detect_protocol)
         self._spoken_key = (self.remote_type, self.remote_ip, self.remote_port)
-        self._from_memory = False
+        self._unsure = False                       # what it speaks is only remembered, or guessed because it could not be asked
         self.server_socket = None
         self.wanted_port = int(local_port or 0)        # a browser that is still open after a GhostCore restart knows its bridge by this port
         self.local_port = 0
@@ -194,32 +194,35 @@ class ProxyBridge:
         An answer that worked is remembered for an hour, so the next start of a profile does not ask again."""
         known = self._SPOKEN.get(self._spoken_key)
         if known and time.time() - known[2] < 3600:
-            self.remote_type, self.tls, self._from_memory = known[0], known[1], True
+            self.remote_type, self.tls, self._unsure = known[0], known[1], True
             return
-        self._from_memory = False
+        self._unsure = False
         if self.remote_type == "HTTPS":
             try:
-                self._tls_wrap(socket.create_connection((self.remote_ip, self.remote_port), timeout=5)).close()
+                s = socket.create_connection((self.remote_ip, self.remote_port), timeout=5)
+            except OSError as e:
+                self.tls = True
+                return self._not_reached(e)
+            try:
+                self._tls_wrap(s).close()
                 self.tls = True
                 return
             except ssl.SSLCertVerificationError as e:
                 self.tls = True                            # it does speak TLS, with a certificate that is not valid: said when it is used
                 print(f"[ProxyBridge] The proxy's certificate is not valid: {e}")
                 return
-            except (ssl.SSLError, ConnectionResetError, socket.timeout, EOFError):
-                # Not TLS: a plain HTTP proxy that was labelled HTTPS, which is common.  Its login travels unencrypted, as with every HTTP
-                # proxy, and the person is told (diagnostics -> notice).
+            except (ssl.SSLError, OSError, EOFError):
+                # Not TLS: a plain HTTP proxy that was labelled HTTPS, which is common.  It says something else, stays silent, or hangs up (Windows calls that
+                # "reset" or "aborted", as it comes).  Its login travels unencrypted, as with every HTTP proxy, and the person is told (diagnostics -> notice).
                 self.stats["notice"] = "This proxy is a plain HTTP proxy, not an HTTPS one: its login is sent unencrypted."
-            except OSError as e:
-                print(f"[ProxyBridge] Protocol detection failed ({e}), using configured: {self.remote_type}")
-                self.tls = True
-                return
             self.remote_type = "HTTP"
         if self.remote_type.startswith("SOCKS4"):
             return
-        s = None
         try:
             s = socket.create_connection((self.remote_ip, self.remote_port), timeout=5)
+        except OSError as e:
+            return self._not_reached(e)
+        try:
             # Send a SOCKS5 greeting
             s.sendall(b"\x05\x02\x00\x02")
             s.settimeout(3 if "SOCKS" in self.remote_type else 1.5)      # an HTTP proxy usually waits for more: do not hold up the launch
@@ -240,11 +243,15 @@ class ProxyBridge:
         except Exception as e:
             print(f"[ProxyBridge] Protocol detection failed ({e}), using configured: {self.remote_type}")
         finally:
-            if s is not None:
-                try:
-                    s.close()
-                except OSError:
-                    pass
+            try:
+                s.close()
+            except OSError:
+                pass
+
+    def _not_reached(self, error):
+        """It could not be asked, so it is taken for what the person called it, and asked again as soon as something does not fit."""
+        print(f"[ProxyBridge] Protocol detection failed ({error}), using configured: {self.remote_type}")
+        self._unsure = True
 
     # ── Remote socket ────────────────────────────────────────────
 
@@ -470,9 +477,9 @@ class ProxyBridge:
             try:
                 out = self.open_through(target_host, target_port)
             except UpstreamError as e:
-                if e.kind != "protocol" or not self._from_memory:
+                if e.kind != "protocol" or not self._unsure:
                     raise
-                self._SPOKEN.pop(self._spoken_key, None)               # it speaks something else now: ask again, once
+                self._SPOKEN.pop(self._spoken_key, None)               # what was remembered or guessed is wrong: ask (again), once
                 self.remote_type, self.tls = self._spoken_key[0], False
                 self._auto_detect_protocol()
                 out = self.open_through(target_host, target_port)

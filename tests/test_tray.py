@@ -124,6 +124,8 @@ class ASecondStart(unittest.TestCase):
 
         def ask(method, path, token, timeout=5.0):
             asked.append(path)
+            if path == '/api/session/login-code':
+                self.assertGreaterEqual(timeout, 15, 'one that is just starting on a slow PC answers late, and would be taken for an old one')
             return answers.get(path, (None, {}))
         with mock.patch.multiple(server, _ask_local=ask, _wait_for_free_port=lambda seconds: free, _open_in_browser=opened.append, _listening_pids=lambda port: [4711], _process_image_name=lambda pid: 'other.exe'), \
                 mock.patch.object(server.cdp_client, 'kill_process_tree', side_effect=AssertionError('nothing is killed')), mock.patch('builtins.print', lambda *a, **k: said.append(' '.join(a))):

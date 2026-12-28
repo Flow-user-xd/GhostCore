@@ -1,5 +1,22 @@
 # Changelog
 
+## Wave 5, after round 4 - what a very slow Windows machine showed (28 Dec 2026)
+
+The run of round 4 on GitHub was red on both Windows machines, which took two to three times as long as the hour before. That brought out faults that depend on the moment.
+
+### Fixed
+
+- **A plain HTTP proxy that is sold as "HTTPS" could be taken for a real HTTPS proxy on Windows, and then no page loaded.** GhostCore greets such a proxy with TLS first. Windows calls it "reset" or "aborted" when the proxy hangs up on that,
+  as it comes, and only the first was understood. Now every kind of hanging up means: plain HTTP. The dashboard still says that the login travels unencrypted to such a proxy.
+- A proxy that cannot be reached when a profile starts is asked later what it speaks. Until now it was taken for what it had been called until the next start of the profile, so one with the wrong name did not work when it came back.
+- **A request that GhostCore refuses gets its answer on Windows too.** The connection was closed with the body of the request unread; Windows then resets it, and the answer ("log in first") was sometimes never seen.
+- Two starts at the same moment on a slow PC: the second one waits longer for the answer of the first, and never takes it for an older GhostCore.
+
+### Tests
+
+- New tests for all three. All unit tests also ran on a Windows Python whose processor was kept busy by other programs.
+- On GitHub a failed test is now named on the page of the run (an annotation), where everybody can read it. The log needs a login.
+
 ## Wave 5, round 4 - many profiles, related graphics cards, moving a profile, no black window (28 Dec 2026)
 
 No. 5, 8, 9 and 10 of the improvement list.

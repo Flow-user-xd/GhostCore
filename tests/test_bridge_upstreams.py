@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 sys.path.insert(0, ROOT)
@@ -30,10 +31,10 @@ def rx(sock, n):
 class Proxy:
     """A fake remote proxy.  `serve(conn)` answers one connection after the protocol part; what was asked for is in .seen"""
 
-    def __init__(self, speak, serve=None, wrap=None):
+    def __init__(self, speak, serve=None, wrap=None, port=0):
         self.speak, self.serve, self.wrap, self.seen = speak, serve or (lambda c: None), wrap, []
         self.sock = socket.socket()
-        self.sock.bind(('127.0.0.1', 0))
+        self.sock.bind(('127.0.0.1', port))
         self.sock.listen(20)
         self.port = self.sock.getsockname()[1]
         threading.Thread(target=self._loop, daemon=True).start()
@@ -151,7 +152,7 @@ class Base(unittest.TestCase):
         self.addCleanup(proxy.close)
         return b
 
-    def ask(self, b, target=b'shop.example.test:443', send=b'', wait=3.0):
+    def ask(self, b, target=b'shop.example.test:443', send=b'', wait=12.0):
         c = socket.create_connection(('127.0.0.1', b.local_port), timeout=10)
         c.settimeout(wait)
         c.sendall(b'CONNECT ' + target + b' HTTP/1.1\r\nHost: x\r\n\r\n' + send)
@@ -234,8 +235,37 @@ class Protocols(Base):
     def test_https_label_on_a_plain_http_proxy_works_and_says_so(self):
         p = Proxy(http('u:p'), lambda c: c.sendall(b'plain'))
         b = self.bridge('HTTPS', p, 'u', 'p')
-        self.assertIn(b'plain', self.ask(b))
+        self.assertIn(b'plain', self.ask(b), b.diagnostics())
         self.assertIn('unencrypted', b.diagnostics()['notice'])
+
+    def test_however_a_plain_proxy_hangs_up_on_tls_it_is_a_plain_proxy(self):
+        """On Windows a connection that the other side has closed is "reset" one time and "aborted" (error 10053) another time; the second one was taken for an HTTPS proxy, and no page loaded."""
+        for reason in (ConnectionResetError(10054, 'reset'), ConnectionAbortedError(10053, 'aborted'), BrokenPipeError(32, 'closed'), ssl.SSLEOFError(8, 'EOF'), socket.timeout('timed out'), EOFError()):
+            with self.subTest(type(reason).__name__):
+                pb.ProxyBridge._SPOKEN.clear()
+                p = Proxy(http('u:p'), lambda c: c.sendall(b'plain'))
+
+                def hang_up(bridge, sock):
+                    sock.close()
+                    raise reason
+                with mock.patch.object(pb.ProxyBridge, '_tls_wrap', hang_up):
+                    b = self.bridge('HTTPS', p, 'u', 'p')
+                self.assertEqual((b.remote_type, b.tls), ('HTTP', False))
+                self.assertIn(b'plain', self.ask(b))
+
+    def test_a_proxy_that_was_away_at_the_start_is_asked_later(self):
+        """it is taken for what the person called it, and the profile must not stay without a connection until its next start"""
+        with socket.socket() as s:
+            s.bind(('127.0.0.1', 0))
+            nobody = mock.Mock(port=s.getsockname()[1])
+        b = self.bridge('HTTPS', nobody, 'u', 'p')
+        self.assertEqual((b.remote_type, b.tls, b.diagnostics()['notice']), ('HTTPS', True, ''))
+        self.assertTrue(self.ask(b).startswith(b'HTTP/1.1 502'))
+        self.assertEqual(b.diagnostics()['lastError']['kind'], 'unreachable')
+        p = Proxy(http('u:p'), lambda c: c.sendall(b'plain'), port=nobody.port)
+        self.addCleanup(p.close)
+        self.assertIn(b'plain', self.ask(b))
+        self.assertEqual((b.remote_type, b.tls, 'unencrypted' in b.diagnostics()['notice']), ('HTTP', False, True))
 
     @unittest.skipUnless(shutil.which('openssl'), 'needs the openssl command to make a certificate')
     def test_a_real_https_proxy_gets_tls_and_a_bad_certificate_gets_no_login(self):
@@ -268,7 +298,7 @@ class Protocols(Base):
         self.assertIn(b'one', self.ask(self.bridge('HTTP', p)))
         n = len(p.seen)
         b = self.bridge('HTTP', p)
-        self.assertTrue(b._from_memory)
+        self.assertTrue(b._unsure)
         p.speak = socks5()                                                 # the seller changed the port to SOCKS5
         p.serve = lambda c: c.sendall(b'two')
         self.assertIn(b'two', self.ask(b))

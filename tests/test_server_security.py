@@ -4,6 +4,7 @@ The server is started from a throw-away copy of the project with HOME pointed at
 port, so nothing in your real profiles.json / proxies.json / profile folders is touched."""
 import errno
 import http.client
+import io
 import json
 import os
 import shutil
@@ -179,6 +180,27 @@ class ServerSecurityTests(unittest.TestCase):
                                        body=b'{}' if method == 'POST' else None)
             self.assertEqual(status, 401, path)
             self.assertNotIn(b'SECRET_MARKER', body)
+
+    def test_a_refused_request_is_answered_and_not_reset(self):
+        """Windows resets a connection that is closed with something unread in it.  The visitor then never saw the 401, and the dashboard could not say that it is locked."""
+        with socket.create_connection(('127.0.0.1', self.port), timeout=10) as c:
+            c.sendall(b'POST /api/settings HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nContent-Length: 300000\r\n\r\n' % self.port + b'x' * 300000)
+            answer = b''
+            while True:
+                part = c.recv(65536)                                    # (a reset is an error here)
+                if not part:
+                    break
+                answer += part
+        self.assertIn(b' 401 ', answer.split(b'\r\n')[0])
+
+    def test_what_came_with_a_refused_request_is_read(self):
+        """(the test above only fails on Windows: Linux shows the answer although the connection is reset)"""
+        import server
+        for length, sent, left in ((300000, 300000, 0), (5, 300, 295), (3 << 20, 3 << 20, 2 << 20), ('x', 10, 10), (None, 10, 10), (500, 20, 0)):
+            handler = server.GhostCoreRequestHandler.__new__(server.GhostCoreRequestHandler)
+            handler.headers, handler.connection, handler.rfile = {} if length is None else {'Content-Length': str(length)}, mock.Mock(), io.BufferedReader(io.BytesIO(b'x' * sent))
+            handler._read_off()
+            self.assertEqual(len(handler.rfile.read()), left, length)
 
     def test_wrong_token_is_401(self):
         for value in ('wrong', TOKEN[:-1], TOKEN + 'x', ''):
