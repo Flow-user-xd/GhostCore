@@ -9,7 +9,8 @@ files served locally and Chrome for Testing 158.0.8127.88 with the supervisor at
     session on the same target waited for them (8 s limit), and the worker started about 8 s late.
   * Now a held service worker is resumed at once and configured right after (shim first).  Measured in the cloud: 0.18 - 0.20 s, ServiceWorkerGlobalScope
     (plain Chrome 0.21 - 0.25 s); before the change 4.04 s, SharedWorkerGlobalScope.
-Dedicated and shared workers, pages and iframes keep the order they had (configured while held, resumed last): they do answer while held.
+Dedicated and shared workers keep the order they had (configured while held, resumed last): they do answer while held.  Pages and iframes get everything in one
+burst that ends with the go-ahead, because the page behind a target="_blank" link answers nothing while held either (test_supervisor_new_tabs.py).
 The DevTools socket is replaced by a recorder that behaves like the real browser: a held service worker answers nothing until a resume reached its target.
 Run: python -m unittest discover -s tests -v"""
 import asyncio
@@ -32,7 +33,6 @@ class Browser(CdpSupervisor):
         self.calls = []
         self.silent = set(silent_until_resumed)
         self.resumed = {}
-        self._first_page_done = False                             # set per connection by the real run()
 
     def _event(self, tid):
         if tid not in self.resumed:

@@ -1,7 +1,7 @@
 """GhostCore JSON store: one lock, atomic writes, rotating backups, recovery from a damaged file.
 
-Used for profiles.json and proxies.json. The file format is unchanged (a plain JSON document), so older tools
-and the secret scanner keep working.
+Used for profiles.json, proxies.json, settings.json and activity.json (that one without backups). The file format is unchanged
+(a plain JSON document), so older tools and the secret scanner keep working.
 
 Guarantees
   * Writers in the same process never interleave (one RLock per file).
@@ -10,11 +10,18 @@ Guarantees
   * The previous good file is kept as <file>.bak, with two older generations (<file>.bak.1, <file>.bak.2).
     A generation only rotates when the content really changed, so repeated identical saves cannot push a good
     backup out of the chain.
-  * If the main file cannot be parsed, the newest readable backup is used and the damaged file is kept as
-    <file>.corrupt-<timestamp> instead of being overwritten.
+  * If the main file cannot be parsed, the newest readable backup is used AND written back as the main file, so the second read
+    gives the same answer as the first.  The damaged file is kept as <file>.corrupt-<timestamp>.
+  * A file that is only locked for a moment (antivirus, OneDrive, the search indexer) is not damaged: the read is repeated, then
+    the last good content is used; the file is never moved away for that.
+  * A main file that has disappeared while its backup is still there is restored from it.
+  * The first change of a day puts a copy of the state before it into backups/<name>-<date>.json (the newest 14 are kept).
 """
+import copy
+import datetime
 import json
 import os
+import re
 import threading
 import time
 import uuid
@@ -23,10 +30,14 @@ _REGISTRY = {}
 _REGISTRY_LOCK = threading.Lock()
 
 BACKUP_SUFFIXES = ('.bak', '.bak.1', '.bak.2')
+DAILY_FOLDER = 'backups'
+DAILY_KEEP = 14
+LOCK_RETRIES = 8            # a locked file is tried again for about 1.8 s in all
+_NOTHING = object()
 
 
 class StoreError(OSError):
-    """The file could not be written safely."""
+    """The file could not be read or written safely."""
 
 
 def get_store(path, logger=None):
@@ -44,6 +55,7 @@ class JsonStore:
         self.path = path
         self.lock = threading.RLock()
         self.logger = logger
+        self._last_good = _NOTHING          # what the last successful read or write held
 
     # ------------------------------------------------------------------ helpers
     def _log(self, level, msg):
@@ -55,31 +67,68 @@ class JsonStore:
         with open(path, 'r', encoding='utf-8') as f:
             return json.load(f)
 
+    def _parse_patiently(self, path):
+        """_parse, repeated while another program holds the file.  A damaged file raises ValueError at once."""
+        for i in range(LOCK_RETRIES):
+            try:
+                return self._parse(path)
+            except FileNotFoundError:
+                raise
+            except OSError:
+                if i == LOCK_RETRIES - 1:
+                    raise
+                time.sleep(0.05 * (i + 1))
+
     def _backup_paths(self):
         return [self.path + s for s in BACKUP_SUFFIXES]
 
     # ------------------------------------------------------------------ read
     def read(self, default=None):
-        """Return the stored document, or `default` when there is nothing usable.
-        Falls back to the newest readable backup when the main file is damaged."""
+        """Return the stored document, or `default` when there is nothing usable (no file and no backup)."""
         with self.lock:
-            if os.path.exists(self.path):
+            name = os.path.basename(self.path)
+            try:
+                data = self._parse_patiently(self.path)
+                self._last_good = copy.deepcopy(data)
+                return data
+            except FileNotFoundError:
+                data = self._restore(f"{name} is missing")
+                return default if data is _NOTHING else data
+            except OSError as exc:
+                if self._last_good is not _NOTHING:
+                    self._log('warning', f"{name} is in use by another program ({exc}); using the content read before.")
+                    return copy.deepcopy(self._last_good)
+                raise StoreError(f"{name} is in use by another program and could not be read: {exc}") from exc
+            except ValueError as exc:                    # not JSON / not UTF-8: really damaged
+                self._log('warning', f"{name} is damaged ({exc}); looking for a backup.")
+                self._quarantine()
+                data = self._restore(f"{name} was damaged")
+                if data is _NOTHING:
+                    self._log('error', f"No readable backup for {name}; starting from the default.")
+                    return default
+                return data
+
+    def _restore(self, why):
+        """What this process last read or wrote (the newest state there is), else the newest readable backup.  It is written back as
+        the main file.  _NOTHING when there is neither."""
+        for bak in [None] + self._backup_paths():
+            if bak is None:
+                if self._last_good is _NOTHING:
+                    continue
+                data = copy.deepcopy(self._last_good)
+            else:
                 try:
-                    return self._parse(self.path)
-                except Exception as exc:
-                    self._log('warning', f"{os.path.basename(self.path)} is unreadable ({exc}); looking for a backup.")
-                    self._quarantine()
-                    for bak in self._backup_paths():
-                        if not os.path.exists(bak):
-                            continue
-                        try:
-                            data = self._parse(bak)
-                        except Exception:
-                            continue
-                        self._log('info', f"Restored {os.path.basename(self.path)} from {os.path.basename(bak)}.")
-                        return data
-                    self._log('error', f"No readable backup for {os.path.basename(self.path)}; starting from the default.")
-            return default
+                    data = self._parse_patiently(bak)
+                except (OSError, ValueError):
+                    continue
+            try:
+                self._swap_in(json.dumps(data, indent=2).encode('utf-8'))
+            except Exception as exc:
+                self._log('error', f"{why}; its backup is used, but could not be written back: {exc}")
+            self._log('warning', f"{why}: restored from {os.path.basename(bak) if bak else 'memory'}.")
+            self._last_good = copy.deepcopy(data)
+            return data
+        return _NOTHING
 
     def _quarantine(self):
         """Keep a damaged file for inspection and take it out of the way (so it is never copied into the backups)."""
@@ -90,26 +139,36 @@ class JsonStore:
         except OSError:
             pass
 
+    def _swap_in(self, payload, before_replace=None):
+        """Temporary file, flush to disk, then replace: the main file is always either the old or the new content.
+        `before_replace` runs once the new content is safely on the disk (a full disk has failed by then)."""
+        tmp = f"{self.path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            with open(tmp, 'wb') as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            if before_replace:
+                before_replace()
+            self._replace(tmp, self.path)
+        finally:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+
     # ------------------------------------------------------------------ write
-    def write(self, data, indent=2, ensure_ascii=True):
-        """Atomically replace the file with `data`. Raises StoreError if that is not possible."""
+    def write(self, data, indent=2, ensure_ascii=True, backups=True):
+        """Atomically replace the file with `data`. Raises StoreError if that is not possible.  backups=False: for files that change every minute and hold nothing a
+        person would miss for long."""
         text = json.dumps(data, indent=indent, ensure_ascii=ensure_ascii)
         payload = text.encode('utf-8')
         with self.lock:
-            tmp = f"{self.path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
             try:
-                with open(tmp, 'wb') as f:
-                    f.write(payload)
-                    f.flush()
-                    os.fsync(f.fileno())
-                self._rotate_backups(payload)
-                self._replace(tmp, self.path)
+                self._swap_in(payload, (lambda: self._rotate_backups(payload)) if backups else None)
+                self._last_good = json.loads(text)
             except Exception as exc:
-                try:
-                    if os.path.exists(tmp):
-                        os.remove(tmp)
-                except OSError:
-                    pass
                 self._log('error', f"Could not save {os.path.basename(self.path)}: {exc}")
                 raise StoreError(f"Could not save {os.path.basename(self.path)}: {exc}") from exc
 
@@ -149,6 +208,7 @@ class JsonStore:
             json.loads(current.decode('utf-8'))      # never put a damaged file into the chain
         except Exception:
             return
+        self._daily_copy(current)
         b0, b1, b2 = self._backup_paths()
         try:
             if os.path.exists(b1):
@@ -161,3 +221,21 @@ class JsonStore:
                 os.fsync(f.fileno())
         except OSError as exc:
             self._log('warning', f"Backup rotation for {os.path.basename(self.path)} failed: {exc}")
+
+    def _daily_copy(self, current):
+        """The state before the first change of a day, kept for two weeks: the three rolling backups are used up by three clicks."""
+        folder = os.path.join(os.path.dirname(self.path) or '.', DAILY_FOLDER)
+        stem = os.path.splitext(os.path.basename(self.path))[0]
+        target = os.path.join(folder, f"{stem}-{datetime.date.today().isoformat()}.json")
+        try:
+            if os.path.exists(target) or current.strip() in (b'[]', b'{}', b'null', b''):
+                return
+            os.makedirs(folder, exist_ok=True)
+            with open(target + '.tmp', 'wb') as f:
+                f.write(current)
+            os.replace(target + '.tmp', target)
+            pattern = re.compile(re.escape(stem) + r'-\d{4}-\d{2}-\d{2}\.json$')
+            for old in sorted(n for n in os.listdir(folder) if pattern.match(n))[:-DAILY_KEEP]:
+                os.remove(os.path.join(folder, old))
+        except OSError as exc:
+            self._log('warning', f"Daily backup of {os.path.basename(self.path)} failed: {exc}")

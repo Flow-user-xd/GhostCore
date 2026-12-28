@@ -12,8 +12,7 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
-sys.path.insert(0, os.path.join(ROOT, 'tests', 'mismatch_probe'))
-import check  # noqa: E402
+import check_rules as check  # noqa: E402
 
 UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36'
 ORDER = ['host', 'connection', 'sec-ch-ua', 'sec-ch-ua-mobile', 'sec-ch-ua-platform', 'user-agent', 'accept', 'sec-fetch-site', 'sec-fetch-mode', 'sec-fetch-dest',
@@ -111,13 +110,11 @@ class EchoKeepsTheOrder(unittest.TestCase):
 
     def test_the_server_side_keeps_the_order_of_the_request(self):
         import http.client
-        import threading
-        from http.server import ThreadingHTTPServer
-        import run_probe
-        srv = ThreadingHTTPServer(('127.0.0.1', 0), run_probe.Handler)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        import urllib.parse
+        import profile_check
+        site = profile_check.Site()
         try:
-            c = http.client.HTTPConnection('127.0.0.1', srv.server_address[1])
+            c = http.client.HTTPConnection('127.0.0.1', urllib.parse.urlsplit(site.address()).port)
             c.putrequest('GET', '/echo', skip_host=True, skip_accept_encoding=True)
             sent = ['Host', 'X-Zeta', 'User-Agent', 'X-Alpha', 'Accept-Language', 'Accept']
             for h in sent:
@@ -127,7 +124,7 @@ class EchoKeepsTheOrder(unittest.TestCase):
             c.close()
             self.assertEqual(list(got), [h.lower() for h in sent])
         finally:
-            srv.shutdown()
+            site.close()
 
 
 if __name__ == '__main__':

@@ -1,125 +1,121 @@
 @echo off
-chcp 65001 >nul
-title GhostCore Anti-Detect Studio
+:: Starts GhostCore: finds Python, installs what is missing, starts the server.  The server opens the dashboard in the browser by itself.
+:: start.bat --check   goes through all steps without starting the server and without asking or waiting (used by the tests).
+title GhostCore Studio
 cd /d "%~dp0"
+set "CHECK_ONLY="
+if /i "%~1"=="--check" set "CHECK_ONLY=1"
 
 echo ===================================================================
-echo           GhostCore Studio - Anti-Detect Launcher
+echo   GhostCore Studio
 echo ===================================================================
 echo.
 
-:: 1. Verify Python Installation
-where python >nul 2>nul
-if %errorlevel% equ 0 goto :python_ready
-
+:: 1. Python
+call "%~dp0tools\find_python.bat"
+if defined PY goto :python_ready
+if defined CHECK_ONLY echo check: no Python 3.10 or newer
+if defined CHECK_ONLY exit /b 2
+echo   [!] No Python 3.10 or newer was found. GhostCore needs it.
+echo       (The "python" that Windows itself brings only opens the Microsoft Store.)
 echo.
-echo ===================================================================
-echo   [!] Python 3 was not detected in your system PATH.
-echo ===================================================================
-echo GhostCore requires Python 3.10+ to run the anti-detect server.
+set "ANSWER=Y"
+set /p "ANSWER=Install Python 3.13 now? [Y/N] (Enter = Y): "
+if /i "%ANSWER:~0,1%"=="N" goto :no_python
 echo.
-set "INSTALL_PY=Y"
-set /p "INSTALL_PY=Would you like to install Python 3 automatically from CMD? [Y/N] (default: Y): "
-if /i "%INSTALL_PY%"=="N" goto :no_python
-
-echo.
-echo [*] Installing Python 3 via Windows Package Manager (winget)...
 where winget >nul 2>nul
-if %errorlevel% equ 0 (
-    winget install --id Python.Python.3.12 -e --accept-package-agreements --accept-source-agreements
-) else (
-    echo [*] winget not found. Downloading official Python installer via PowerShell...
-    powershell -NoProfile -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; (New-Object System.Net.WebClient).DownloadFile('https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe', '%TEMP%\py_installer.exe')"
-    echo [*] Verifying the installer's digital signature...
-    powershell -NoProfile -Command "$s = Get-AuthenticodeSignature '%TEMP%\py_installer.exe'; if ($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -like '*Python Software Foundation*') { exit 0 } else { exit 1 }"
-    if errorlevel 1 (
-        echo [ERROR] The Python installer failed to download or failed its signature check. It was deleted.
-        if exist "%TEMP%\py_installer.exe" del "%TEMP%\py_installer.exe"
-        pause
-        exit /b 1
-    )
-    echo [*] Running quiet installer...
-    "%TEMP%\py_installer.exe" /passive PrependPath=1 Include_test=0 SimpleInstall=1
-    if exist "%TEMP%\py_installer.exe" del "%TEMP%\py_installer.exe"
-)
+if %errorlevel% neq 0 goto :python_installer
+echo [*] Installing Python 3.13 with the Windows package manager ...
+winget install --id Python.Python.3.13 -e --accept-package-agreements --accept-source-agreements
+if %errorlevel% equ 0 goto :python_look_again
 
-:: Refresh PATH for current CMD session
-set "PATH=%LOCALAPPDATA%\Programs\Python\Python312;%LOCALAPPDATA%\Programs\Python\Python312\Scripts;C:\Program Files\Python312;C:\Program Files\Python312\Scripts;%PATH%"
+:python_installer
+echo [*] Downloading the installer from python.org ...
+set "INSTALLER=%TEMP%\ghostcore_python_3.13.17.exe"
+powershell -NoProfile -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; (New-Object System.Net.WebClient).DownloadFile('https://www.python.org/ftp/python/3.13.17/python-3.13.17-amd64.exe', $env:INSTALLER)"
+echo [*] Checking its digital signature ...
+powershell -NoProfile -Command "$s = Get-AuthenticodeSignature -LiteralPath $env:INSTALLER; if ($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -like '*Python Software Foundation*') { exit 0 } else { exit 1 }"
+if %errorlevel% neq 0 goto :installer_refused
+echo [*] Installing ...
+"%INSTALLER%" /passive PrependPath=1 Include_test=0
+del "%INSTALLER%" >nul 2>nul
 
-where python >nul 2>nul
-if %errorlevel% neq 0 (
-    echo.
-    echo [ERROR] Python installation finished, but python.exe is not yet in the active PATH.
-    echo Please close this window and double-click start.bat again!
-    echo.
-    pause
-    exit /b 1
-)
-echo [+] Python 3 successfully installed!
+:python_look_again
+call "%~dp0tools\find_python.bat"
+if defined PY goto :python_ready
 echo.
-
-:python_ready
-echo [1/3] Python detected:
-python --version
-
-:: 2. Verify Dependencies
-echo.
-echo [2/3] Checking requirements...
-if exist requirements.txt (
-    python -m pip install -q -r requirements.txt
-)
-
-:: 3. Verify Chromium Engine
-echo.
-echo [3/3] Checking Chromium browser engine...
-if exist "browser_core\chrome.exe" goto :chrome_ready
-
-echo.
-echo ===================================================================
-echo   [!] Portable Chromium engine not found in browser_core\
-echo ===================================================================
-echo GhostCore uses Ungoogled Chromium for 100%% stealth profile isolation.
-echo.
-set "INSTALL_CR=Y"
-set /p "INSTALL_CR=Would you like to select and install Chromium browser core? [Y/N] (default: Y): "
-if /i "%INSTALL_CR%"=="N" goto :skip_chrome
-
-python setup_portable_chromium.py --interactive
-
-if exist "browser_core\chrome.exe" goto :chrome_ready
-
-echo.
-echo [ERROR] Chromium browser core not found in browser_core\chrome.exe!
-echo You can run 'python setup_portable_chromium.py --interactive' at any time.
+echo   Python still cannot be found.
+echo   If the installation above went through: close this window and start GhostCore again.
 echo.
 pause
 exit /b 1
 
-:skip_chrome
+:python_ready
+echo [1/3] Python:
+call %PY% --version
+
+:: 2. The packages in requirements.txt.  pip runs only when one is missing or does not fit.
+echo [2/3] Packages:
+call %PY% tools\check_requirements.py
+if %errorlevel% equ 0 goto :packages_ready
+if defined CHECK_ONLY echo check: a package is missing
+if defined CHECK_ONLY exit /b 3
+call %PY% -m pip install --disable-pip-version-check -r requirements.txt
+call %PY% tools\check_requirements.py
+if %errorlevel% equ 0 goto :packages_ready
 echo.
-echo [WARNING] Continuing without portable Chromium. Profiles cannot be launched until installed.
+echo   [!] The packages could not be installed (see above). Is this PC online?
+echo       By hand:  %PY% -m pip install -r requirements.txt
+echo.
+pause
+exit /b 1
+
+:packages_ready
+:: 3. The browser engine
+echo [3/3] Browser engine:
+if exist "browser_core\chrome.exe" goto :engine_ready
+if defined CHECK_ONLY echo check: the browser engine is missing
+if defined CHECK_ONLY exit /b 4
+echo   [!] The portable browser (ungoogled-chromium) is not installed yet. Profiles run in it.
+echo.
+set "ANSWER=Y"
+set /p "ANSWER=Choose a version and install it now? [Y/N] (Enter = Y): "
+if /i "%ANSWER:~0,1%"=="N" goto :without_engine
+call %PY% setup_portable_chromium.py --interactive
+if exist "browser_core\chrome.exe" goto :engine_ready
+echo.
+echo   [!] The browser was not installed (see above).
+echo       You can also install it later in the dashboard, or with switch_engine.bat.
 echo.
 
-:chrome_ready
-echo.
-echo ===================================================================
-echo   Launching GhostCore Studio on http://localhost:3000 ...
-echo ===================================================================
-echo.
+:without_engine
+echo   Going on without it: profiles cannot be opened until it is there.
+goto :start
 
-python server.py
+:engine_ready
+echo   ready
 
+:start
 echo.
-echo [GhostCore] Server closed.
+if defined CHECK_ONLY echo check: everything is there
+if defined CHECK_ONLY exit /b 0
+echo   Starting. The dashboard opens in your browser by itself; keep this window open.
+echo.
+call %PY% server.py
+echo.
+echo   GhostCore has stopped.
 pause
 exit /b 0
 
+:installer_refused
+if exist "%INSTALLER%" del "%INSTALLER%"
+echo.
+echo   [!] The installer could not be downloaded, or its signature is not valid. It was deleted and not started.
+
 :no_python
 echo.
-echo [ERROR] Python 3 is required to run GhostCore Studio.
-echo Please install Python from https://www.python.org/downloads/
-echo (Make sure to check "Add python.exe to PATH" during install)
+echo   Please install Python 3.10 or newer from https://www.python.org/downloads/
+echo   (tick "Add python.exe to PATH") and start GhostCore again.
 echo.
 pause
 exit /b 1
-

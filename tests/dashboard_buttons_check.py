@@ -37,7 +37,7 @@ try:
         not_found = []
         page.on('response', lambda r: not_found.append(r.url.split('?')[0].replace(base, '')) if r.status == 404 else None)
         page.on('console', lambda m: log.append(m.text) if m.type == 'error' and '404' not in m.text else None)
-        page.on('dialog', lambda d: d.accept())
+        page.on('dialog', lambda d: (problems.append('a browser message window came up: ' + d.message[:80]), d.accept()))
         page.route('**/api/system/chromium-versions', lambda r: r.fulfill(json={'versions': [], 'chromeAvailable': True, 'chromePath': 'x', 'availableSeries': []}))
         def launch_stub(route):
             launches.append(route.request.post_data); route.fulfill(json={'success': True, 'pid': 4242})
@@ -142,14 +142,18 @@ try:
         n1 = state('window.__GHOSTCORE_STATE__.profiles.length')
         page.click('#btn-quick-random-profile'); page.wait_for_timeout(500)
         expect(state('window.__GHOSTCORE_STATE__.profiles.length') == n1 + 1, 'Quick random profile did not add exactly one profile')
-        page.locator('.btn-row-menu').first.click(); page.click('.btn-delete-prof'); page.wait_for_timeout(500)
+        page.locator('.btn-row-menu').first.click(); page.click('.btn-delete-prof'); page.click('#gc-ask-ok'); page.wait_for_timeout(500)
 
         # clone and delete from the row menu
         n0 = state('window.__GHOSTCORE_STATE__.profiles.length')
         page.locator('.btn-row-menu').first.click(); page.click('.btn-clone-prof'); page.wait_for_timeout(700)
         expect(state('window.__GHOSTCORE_STATE__.profiles.length') == n0 + 1, 'Clone from the row menu did not add a profile')
         expect(len(pec.stored_profiles(port)) == n0 + 1, 'the clone was not stored')
-        page.locator('tr:has-text("(Copy)") .btn-row-menu').first.click(); page.click('.btn-delete-prof'); page.wait_for_timeout(700)
+        page.locator('tr:has-text("(Copy)") .btn-row-menu').first.click(); page.click('.btn-delete-prof'); page.wait_for_selector('.gc-ask')
+        expect(not page.locator('.gc-ask input[name=erase]').is_checked(), 'erasing the browser data is ticked by default')
+        page.click('#gc-ask-cancel'); page.wait_for_timeout(200)
+        expect(state('window.__GHOSTCORE_STATE__.profiles.length') == n0 + 1, 'Cancel in the delete question deleted the profile')
+        page.locator('tr:has-text("(Copy)") .btn-row-menu').first.click(); page.click('.btn-delete-prof'); page.click('#gc-ask-ok'); page.wait_for_timeout(700)
         expect(state('window.__GHOSTCORE_STATE__.profiles.length') == n0, 'Delete from the row menu did not remove the profile')
 
         # selection bar: appears with a selection, Clone and Clear work
@@ -159,7 +163,7 @@ try:
         page.click('#bulk-clone-btn'); page.wait_for_timeout(700)
         expect(state('window.__GHOSTCORE_STATE__.profiles.length') == n0 + 2, 'bulk Clone did not add two profiles')
         page.locator('tr:has-text("(Copy)") .profile-checkbox').nth(0).check(); page.locator('tr:has-text("(Copy)") .profile-checkbox').nth(1).check()
-        page.click('#bulk-delete-btn'); page.wait_for_timeout(800)
+        page.click('#bulk-delete-btn'); page.click('#gc-ask-ok'); page.wait_for_timeout(800)
         expect(state('window.__GHOSTCORE_STATE__.profiles.length') == n0, 'bulk Delete did not remove the clones')
         page.locator('.profile-checkbox').nth(0).check(); page.click('#bulk-clear-btn'); page.wait_for_timeout(150)
         expect(page.locator('.gc-bulkbar').count() == 0, 'Clear selection did not hide the selection bar')
@@ -192,14 +196,15 @@ try:
         expect(page.locator('#btn-import-all-pasted').inner_text().strip() == 'Add 2 proxies', 'add button does not count the readable lines')
         page.click('#btn-import-all-pasted'); page.wait_for_timeout(700)
         expect(state('window.__GHOSTCORE_STATE__.proxies.length') == 2, 'pasted proxies were not added')
-        expect(page.locator('#proxy-paste-area').input_value() == '', 'the paste box was not cleared after adding')
+        expect(page.locator('#proxy-paste-area').input_value() == 'not a proxy', 'after adding, the box does not hold exactly the lines that could not be read')
+        page.fill('#proxy-paste-area', '')
         expect('Not tested yet' in page.locator('.gc-table').inner_text(), 'new proxies are shown as tested')
         page.click('#btn-export-menu'); page.wait_for_selector('#btn-export-txt-file')
         expect(page.locator('#btn-export-working-proxies').is_visible(), 'export working missing')
         page.keyboard.press('Escape'); page.wait_for_timeout(150)
         page.click('#btn-clean-menu'); page.wait_for_selector('#btn-delete-all-proxies')
         expect(page.locator('#btn-purge-dead-proxies').is_visible(), 'remove dead missing')
-        page.click('#btn-delete-all-proxies'); page.wait_for_timeout(700)
+        page.click('#btn-delete-all-proxies'); page.click('#gc-ask-ok'); page.wait_for_timeout(700)
         expect(state('window.__GHOSTCORE_STATE__.proxies.length') == 0, 'Delete all proxies did not clear the pool')
         page.click('#gc-manual-proxy summary'); page.wait_for_timeout(150)
         for sel in ('#px-col-ip', '#px-col-port', '#btn-save-col-proxy'):

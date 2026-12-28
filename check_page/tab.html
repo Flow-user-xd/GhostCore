@@ -1,0 +1,6 @@
+<!doctype html><meta charset=utf-8><title>tab</title><script>
+const n = navigator, u = n.userAgentData, f = Intl.DateTimeFormat().resolvedOptions(), say = new BroadcastChannel('probe-tab');
+say.postMessage({ ua: n.userAgent, platform: n.platform, cores: n.hardwareConcurrency, mem: n.deviceMemory, tz: f.timeZone, locale: f.locale, off: new Date(2026, 6, 1, 12).getTimezoneOffset(),
+  lang: n.language, langs: Array.from(n.languages), webdriver: n.webdriver, uadBrands: u && u.brands.map(b => b.brand + '/' + b.version).join(', '), uadPlatform: u && u.platform, opener: !!window.opener });
+setTimeout(() => window.close(), 200);
+</script>

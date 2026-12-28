@@ -9,9 +9,10 @@ try {
     window.detectedMajorVersion = data.major;
     window.detectedFullVersion = data.full;
   }
-} catch (e) {
-  window.detectedMajorVersion = '153';
-  window.detectedFullVersion = '153.0.8010.36';
+} catch (e) { /* the defaults below */ }
+if (!window.detectedMajorVersion) {
+  window.detectedMajorVersion = '158';
+  window.detectedFullVersion = '158.0.8127.88';
 }
 
 // What this PC really is (threads, memory, screen, Windows version): the profile editor never offers more than this PC can claim.
@@ -38,8 +39,8 @@ window.GC_HOST = null;
   load(true);
 })();
 
-// GhostCore protects its API with an access token (a cookie set when the dashboard is opened from the link that start.bat
-// prints). If a request is ever refused with 401, say so once instead of letting every panel fail silently.
+// GhostCore only answers a browser that is logged in (a cookie set when start.bat opens the dashboard; it runs out after a week without
+// use). If a request is ever refused with 401, say so once instead of letting every panel fail silently.
 (function () {
   var realFetch = window.fetch;
   var shown = false;
@@ -59,7 +60,7 @@ window.GC_HOST = null;
         bar.style.background = '#7f1d1d';
         bar.style.color = '#fff';
         bar.style.font = '600 14px system-ui, sans-serif';
-        bar.textContent = 'GhostCore access expired or was refused. Close this tab and reopen the dashboard from start.bat (or the link printed in its window).';
+        bar.textContent = 'This browser is not logged in to GhostCore any more. Start start.bat once more: it opens the dashboard again, unlocked. Then close this tab.';
         document.body.appendChild(bar);
       }
       return res;

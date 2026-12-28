@@ -53,7 +53,12 @@ def scenario(pw, base, installed, name):
         else:
             vs = LATEST
         route.fulfill(json={'versions': vs, 'availableSeries': ['158', '157', '150'], 'chromeAvailable': installed,
-                            'chromePath': path if installed else None, 'installState': {'status': 'idle', 'percent': 0}})
+                            'chromePath': path if installed else None, 'installState': {'status': 'idle', 'percent': 0},
+                            'previousEngine': installed, 'listFrom': 'github'})
+
+    def rollback_route(route):
+        seen['rollback'] = seen.get('rollback', 0) + 1
+        route.fulfill(json={'success': True, 'version': '157.0.8103.78'})
 
     def install_route(route):
         seen['install'].append(json.loads(route.request.post_data or '{}'))
@@ -75,6 +80,7 @@ def scenario(pw, base, installed, name):
     page.route('**/api/system/chromium-versions*', versions_route)
     page.route('**/api/system/install-chromium', install_route)
     page.route('**/api/system/chromium-status', status_route)
+    page.route('**/api/system/engine-rollback', rollback_route)
     page.route('**/api/profiles', profiles_route)
     page.goto(f'{base}/?gc_token={pec.TOKEN}', wait_until='networkidle')
     page.wait_for_function('window.GC_HOST && window.GCRules')
@@ -211,6 +217,29 @@ def scenario(pw, base, installed, name):
     check(not page.is_disabled('#cancel-chromium-modal-btn'), f'[{name}] Cancel must work again after a failure')
     page.click('#cancel-chromium-modal-btn'); page.wait_for_timeout(150)
     check(not modal_open(), f'[{name}] could not close after a failure')
+
+    # ---- the server refuses to start one (a profile is open), and going back to the engine before ------------------------------
+    install_reply.update(status=409, json={'success': False, 'error': 'Close every running profile first.'})
+    open_modal()
+    page.click('input[value="156.0.8078.79-1.1"]')
+    page.click('#btn-start-chromium-install')
+    page.wait_for_selector('text=Installation failed: Close every running profile first.')
+    check((page.locator('#btn-engine-rollback').count() == 1) == installed, f'[{name}] "Go back" should be offered exactly when an earlier engine is there')
+    if installed:
+        page.click('#btn-engine-rollback'); page.wait_for_selector('.gc-toast:has-text("157.0.8103.78")')
+        check(seen.get('rollback') == 1, f'[{name}] the rollback request was not sent once')
+    page.click('#close-chromium-modal')
+
+    # ---- GitHub cannot be reached: the built-in list says so and claims no "latest" -------------------------------------------
+    page.unroute('**/api/system/chromium-versions*')
+    page.route('**/api/system/chromium-versions*', lambda r: r.fulfill(json={'versions': LATEST, 'availableSeries': [], 'chromeAvailable': installed, 'chromePath': path, 'listFrom': 'built-in'}))
+    open_modal()
+    txt = label_text()
+    check('GitHub could not be reached' in txt and 'LATEST' not in txt, f'[{name}] the built-in list is not labelled as such')
+    page.click('#close-chromium-modal')
+    page.unroute('**/api/system/chromium-versions*')
+    page.route('**/api/system/chromium-versions*', lambda r: r.fulfill(status=500, json={'error': 'no connection'}))
+    page.click('#btn-install-chromium-sidebar'); page.wait_for_selector('text=could not be loaded: no connection')
     br.close()
 
 

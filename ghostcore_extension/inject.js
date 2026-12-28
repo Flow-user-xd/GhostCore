@@ -1,1491 +1,757 @@
-// GhostCore Anti-Detect Engine v3.0 (GoLogin/Multilogin Spec Anti-Fingerprinting)
-// Covers: Canvas, WebGL parameters & extensions, AudioContext, Media Devices, Font Metrics,
-// Speech Synthesis, Battery API, Screen & Orientation, Navigator Plugins, and WebRTC.
+// GhostCore page script.
+//
+// The browser runs this file in every frame before the page's own scripts (manifest.json: world MAIN, document_start).  Whatever DevTools can set
+// natively is set natively by cdp_supervisor.py: user agent and client hints, time zone, locale, core count, screen, location.  This file covers what is
+// left (GPU names, device memory, canvas and audio noise, battery) and stands in for DevTools when that is switched off.
+//
+// Three rules for everything in here:
+//   * What is already right stays the browser's own.  Every replaced function is one more thing a page can look at.
+//   * A replaced function calls the browser's own one, so its checks, its errors and its side effects stay the browser's.
+//   * Nothing is answered that looks different from another side: in a worker, in a request header, through a second way of reading the same thing.
+//
+// What this file no longer does, and why, is written down at the end.
 (function ghostMain() {
-  const cfg = Object.assign({},
-    (typeof window !== 'undefined' && (window.__ghost_tmp_cfg__ || window.__GHOST_CONFIG || window.__omni_tmp_cfg__ || window.__OMNI_CONFIG)) ||
-    (typeof self !== 'undefined' && (self.__ghost_tmp_cfg__ || self.__GHOST_CONFIG || self.__omni_tmp_cfg__ || self.__OMNI_CONFIG)) ||
-    {}
-  );
-  try {
-    if (typeof window !== 'undefined') {
-      delete window.__ghost_tmp_cfg__;
-      delete window.__GHOST_CONFIG;
-      delete window.__omni_tmp_cfg__;
-      delete window.__OMNI_CONFIG;
-    }
-    if (typeof self !== 'undefined') {
-      delete self.__ghost_tmp_cfg__;
-      delete self.__GHOST_CONFIG;
-      delete self.__omni_tmp_cfg__;
-      delete self.__OMNI_CONFIG;
-    }
-  } catch(e) {}
+  const cfg = window.__ghost_tmp_cfg__ || {};
+  try { delete window.__ghost_tmp_cfg__; } catch (e) {}
 
-  // Noise seeds & Hardware config
-  const rShift = cfg.canvasR || 13;
-  const gShift = cfg.canvasG || 17;
-  const bShift = cfg.canvasB || 23;
-  const pixelStride = cfg.canvasStride || 8;
-  // Pixel noise.  Whether a pixel is touched, and whether it moves up or down, depends only on its POSITION in the
-  // canvas (x, y) and on the profile's seed, never on where it sits inside the buffer that was read.  The same pixel
-  // therefore gets the same change in getImageData of any region, toDataURL, toBlob, WebGL readPixels and inside workers
-  // (stealth_engine.py carries a copy of this function), so reading a canvas in pieces and reading it whole agree.
-  const noiseSalt = (cfg.canvasSalt | 0);
-  const noisePhase = ((cfg.canvasPhase | 0) % pixelStride + pixelStride) % pixelStride;
-  const rDelta = (rShift >= -1 && rShift <= 1) ? rShift : ((rShift % 3) - 1);
-  const gDelta = (gShift >= -1 && gShift <= 1) ? gShift : ((gShift % 3) - 1);
-  const bDelta = (bShift >= -1 && bShift <= 1) ? bShift : ((bShift % 3) - 1);
-  function pixelNoise(x, y) {
-    let h = Math.imul((((y & 0xFFFF) << 16) | (x & 0xFFFF)) ^ noiseSalt, 0x9E3779B1);
-    h ^= h >>> 15; h = Math.imul(h, 0x85EBCA6B); h ^= h >>> 13; h ^= h >>> 16;
-    if (((h >>> 1) % pixelStride) !== noisePhase) return 0;
-    return (h & 1) ? 1 : -1;
-  }
-  // Trivial content carries no fingerprint and is left exactly as drawn: flat fills, QR codes, simple charts - and hard-edged blocks of
-  // solid colour, which is what a noise detector draws (Pixelscan draws 14 solid colours, sends them through toDataURL and fails the
-  // browser when ONE pixel comes back different).  What differs between machines is anti-aliasing: text edges, curves, gradients.  A
-  // pixel of that kind differs from BOTH of its neighbours on a row or on a column; in flat or hard-edged content every pixel equals
-  // one of them.  A picture is rich when it has 8 colours and at least 8 such pixels.  w = width of the block d holds.
-  function isRichPixels(d, w) {
-    const seen = new Set();
-    const n = d.length >> 2;
-    w = (w | 0) > 0 ? (w | 0) : n;
-    const rows = Math.floor(n / w);
-    const key = (o) => ((d[o] << 24) | (d[o + 1] << 16) | (d[o + 2] << 8) | d[o + 3]) >>> 0;
-    let soft = 0;
-    for (let i = 0, o = 0; i < n; i++, o += 4) {
-      if (d[o + 3] === 0) continue;
-      const k = key(o);
-      if (seen.size < 8) seen.add(k);
-      const x = i % w, y = (i / w) | 0;
-      if ((x > 0 && x < w - 1 && k !== key(o - 4) && k !== key(o + 4)) ||
-          (y > 0 && y < rows - 1 && k !== key(o - 4 * w) && k !== key(o + 4 * w))) {
-        if (++soft >= 8 && seen.size >= 8) return true;
-      }
-    }
-    return soft >= 8 && seen.size >= 8;
-  }
-  // d = RGBA bytes of a w*h block whose first pixel is at canvas position (x0, y0).  flipH > 0 means the rows run
-  // bottom-to-top inside a framebuffer that is flipH pixels high (WebGL readPixels), so positions are mapped to the
-  // same top-left coordinates a 2D canvas uses.
-  // Only fully opaque pixels are changed.  A canvas keeps its pixels premultiplied by alpha, so a colour change on a
-  // semi-transparent pixel (text edges, rgba() fills) does not survive being written back and read again: getImageData would
-  // return one value and the picture decoded from toDataURL / toBlob / convertToBlob another.  Pages that compare the read
-  // paths (BrowserScan's "Canvas Tampering" does) see that difference.  At alpha 255 the round trip is exact, so every way of
-  // reading the same canvas gives the same pixels, and the noise still changes every picture that has solid colour in it.
-  function noiseRegion(d, x0, y0, w, h, flipH) {
-    for (let j = 0; j < h; j++) {
-      const yy = flipH ? (flipH - 1 - (y0 + j)) : (y0 + j);
-      let o = j * w * 4;
-      for (let i = 0; i < w; i++, o += 4) {
-        if (d[o + 3] !== 255) continue;
-        const s = pixelNoise(x0 + i, yy);
-        if (s === 0) continue;
-        d[o]     = Math.max(0, Math.min(255, d[o]     + rDelta * s));
-        d[o + 1] = Math.max(0, Math.min(255, d[o + 1] + gDelta * s));
-        d[o + 2] = Math.max(0, Math.min(255, d[o + 2] + bDelta * s));
-      }
-    }
-    return true;
-  }
-  // Smaller reads than this (single pixels, 7x7 blocks) are left alone on purpose: colour pickers and hit-testing
-  // canvases read exact values from tiny regions and would break.
-  const MIN_NOISE_PIXELS = 64;
+  // Errors inside this script never reach the page.  A test that puts an array into the settings as `report` gets to see them.
+  const fail = cfg.report ? e => { cfg.report.push(String((e && e.stack) || e)); } : () => {};
 
-  const webglVendor = cfg.webglVendor || 'Google Inc. (NVIDIA)';
-  const webglRenderer = cfg.webglRenderer || 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 (0x00002206) Direct3D11 vs_5_0 ps_5_0, D3D11)';
-  // stealth_engine.py has already turned the profile's claim into what this browser reports: the claimed thread count (never more
-  // than this PC has) and this PC's own Chrome deviceMemory value (the Device-Memory request header is the real one).  Nothing is rounded here.
-  const cpuCores = cfg.cpuCores || 8;
-  const memoryGb = cfg.memoryGb || 8;
-  const audioNoise = cfg.audioNoise || 0.00000005;
+  // How this script's own lines look in an error stack: "chrome-extension://<id>/".  A page may have files called config.js or inject.js of its own.
+  const OWN = (() => {
+    const text = String(new Error().stack), i = text.indexOf('chrome-extension://');
+    return i < 0 ? '' : text.slice(i, text.indexOf('/', i + 19) + 1);
+  })();
 
-  // Helper for generating pseudo-random values based on seed
-  function seedHash(key) {
-    let str = (cfg.profileId || 'prof-default') + '_' + key;
-    let hash = 0;
-    for (let i = 0; i < str.length; i++) {
-      hash = ((hash << 5) - hash) + str.charCodeAt(i);
-      hash |= 0;
-    }
-    return Math.abs(hash);
-  }
+  // >>> shared with workers.  stealth_engine.build_worker_shim copies the lines from here to "<<< shared with workers" into the script that every worker gets before
+  // it starts, so a page and its workers run the same code.  From outside this part it uses only OWN and fail.
+  //
+  // The browser's own functions, taken before the page runs: a page that replaces Reflect.apply or WeakMap.prototype.get later does not see this script at work.
+  const apply = Reflect.apply, descriptor = Object.getOwnPropertyDescriptor, define = Object.defineProperty, protoOf = Object.getPrototypeOf, setProto = Object.setPrototypeOf;
+  const imul = Math.imul, toTag = Object.prototype.toString, then = Promise.prototype.then;
+  const includes = String.prototype.includes, indexOf = String.prototype.indexOf, slice = String.prototype.slice, split = String.prototype.split, lower = String.prototype.toLowerCase;
+  const MapOf = WeakMap, SetOf = WeakSet, mapGet = MapOf.prototype.get, mapSet = MapOf.prototype.set, mapHas = MapOf.prototype.has, setAdd = SetOf.prototype.add, setHas = SetOf.prototype.has;
+  const pin = (o, key, value) => { define(o, key, { __proto__: null, value }); return o; };
+  const weakMap = () => pin(pin(pin(new MapOf(), 'get', mapGet), 'set', mapSet), 'has', mapHas);
+  const weakSet = () => pin(pin(new SetOf(), 'add', setAdd), 'has', setHas);
+  const tag = o => apply(slice, apply(toTag, o, []), [8, -1]);                                             // 'HTMLCanvasElement', 'ImageBitmap', ...
+  // An object as an argument is turned into its number here, once, the way the browser would do it: asking it a second time would be visible (valueOf).
+  const plain = v => ((typeof v === 'object' && v !== null) || typeof v === 'function' ? +v : v);
 
-  // ---- Native-looking function infrastructure ------------------------------------------------
-  // Every function this script installs is registered here so that Function.prototype.toString
-  // prints "[native code]", and every error that passes through one of them is scrubbed of
-  // frames that belong to this script (so stack traces look exactly like the browser's own).
-  const nativeFnToString = Function.prototype.toString;
-  const nativeMap = new WeakMap();
-  // Source text of every function this script hands to the page.  Each frame runs its own copy of this script, so a function
-  // made by the copy in the page is foreign to the copy in a fresh frame (an empty iframe a fingerprinting script creates only
-  // to get the browser's pristine toString): that frame's toString would print the wrapper's real code.  The copies are
-  // identical, so a source found here was made by this script wherever it ran, and prints as native too.
-  const ownSources = new Set();
-  function register(fn, name, exposed = true) {
-    nativeMap.set(fn, name);
-    if (!exposed) return;
-    try { ownSources.add(nativeFnToString.call(fn)); } catch (e) {}
-  }
-  const EXT_FRAME = /^\s*at .*(?:chrome-extension:\/\/|\/inject\.js|\/config\.js)/;
+  let realm = null;                         // the global object that is being covered (a page covers script-less frames of its own as well)
 
+  // FUNCTIONS THAT PRINT AS THE BROWSER'S OWN.  A page can make the browser print the real text of a function, and not only with toString: the messages of some errors hold
+  // it (class X extends f, Reflect.construct(String, [], f), structuredClone(f)), and those cannot be changed.  But V8 prints "function f() { [native code] }"
+  // by itself when it could not note down how far a function's name is from its bracket, and that is so from 65536 characters on.  So every function that takes the place
+  // of one of the browser's is made from a literal of its own, with its real name, and for /*far*/ stealth_engine.page_script puts that many spaces into the
+  // copy a profile gets.  Nothing else has to be hidden: Function.prototype.toString is the browser's own.
+  const getterIn = (o, key) => descriptor(o, key).get;
+  const METHOD = {
+    getContext: f => ({ getContext/*far*/(...args) { return f(this, args); } }).getContext,
+    convertToBlob: f => ({ convertToBlob/*far*/(...args) { return f(this, args); } }).convertToBlob,
+    transferToImageBitmap: f => ({ transferToImageBitmap/*far*/(...args) { return f(this, args); } }).transferToImageBitmap,
+    createImageBitmap: f => ({ createImageBitmap/*far*/(...args) { return f(this, args); } }).createImageBitmap,
+    getImageData: f => ({ getImageData/*far*/(...args) { return f(this, args); } }).getImageData,
+    drawImage: f => ({ drawImage/*far*/(...args) { return f(this, args); } }).drawImage,
+    fillText: f => ({ fillText/*far*/(...args) { return f(this, args); } }).fillText,
+    strokeText: f => ({ strokeText/*far*/(...args) { return f(this, args); } }).strokeText,
+    fill: f => ({ fill/*far*/(...args) { return f(this, args); } }).fill,
+    stroke: f => ({ stroke/*far*/(...args) { return f(this, args); } }).stroke,
+    getParameter: f => ({ getParameter/*far*/(...args) { return f(this, args); } }).getParameter,
+    readPixels: f => ({ readPixels/*far*/(...args) { return f(this, args); } }).readPixels
+  };
+  // A line that ends in "without DevTools" is left out while the DevTools supervisor is on: the browser then has these values itself.
+  const GETTER = {
+    platform: f => getterIn({ get platform/*far*/() { return f(this); } }, 'platform'),
+    hardwareConcurrency: f => getterIn({ get hardwareConcurrency/*far*/() { return f(this); } }, 'hardwareConcurrency'),
+    deviceMemory: f => getterIn({ get deviceMemory/*far*/() { return f(this); } }, 'deviceMemory'),
+    vendor: f => getterIn({ get vendor/*far*/() { return f(this); } }, 'vendor'),
+    architecture: f => getterIn({ get architecture/*far*/() { return f(this); } }, 'architecture'),
+    userAgent: f => getterIn({ get userAgent/*far*/() { return f(this); } }, 'userAgent'),                     // without DevTools
+    appVersion: f => getterIn({ get appVersion/*far*/() { return f(this); } }, 'appVersion'),                   // without DevTools
+    language: f => getterIn({ get language/*far*/() { return f(this); } }, 'language'),                         // without DevTools
+    languages: f => getterIn({ get languages/*far*/() { return f(this); } }, 'languages')                       // without DevTools
+  };
+
+  // Takes this script's lines out of an error's stack.  Assigning keeps the property what it is in the browser (an accessor since Chrome 154, a value before).
   function scrub(e) {
     try {
-      if (e && typeof e === 'object') {
-        const st = e.stack;
-        if (typeof st === 'string' && st.indexOf('\n') > -1) {
-          const lines = st.split('\n');
-          const kept = lines.filter(l => !EXT_FRAME.test(l));
-          if (kept.length !== lines.length) {
-            Object.defineProperty(e, 'stack', { value: kept.join('\n'), writable: true, configurable: true, enumerable: false });
-          }
-        }
+      const text = OWN && e !== null && typeof e === 'object' ? e.stack : '';
+      if (typeof text === 'string' && apply(includes, text, [OWN])) {
+        const lines = apply(split, text, ['\n']);
+        let kept = lines[0];
+        for (let i = 1; i < lines.length; i++) if (!apply(includes, lines[i], [OWN])) kept += '\n' + lines[i];
+        e.stack = kept;
       }
-    } catch (_) {}
+    } catch (x) {}
     return e;
   }
 
-  function makeNative(fn, name, isConstructor = false) {
-    const cleanName = name || fn.name || '';
-    if (name) {
-      try { Object.defineProperty(fn, 'name', { value: name, configurable: true }); } catch(e) {}
-    }
-    if (isConstructor || (fn.prototype && typeof fn.prototype === 'object' && fn.prototype.constructor === fn && Object.keys(fn.prototype).length > 0)) {
-      register(fn, cleanName);
-      return fn;
-    }
-    // Method shorthand yields a function without .prototype that cannot be constructed, like native methods and getters.
-    const wrapper = {
-      [cleanName](...args) {
-        try { return Reflect.apply(fn, this, args); } catch (e) { throw scrub(e); }
-      }
-    }[cleanName];
-    try { Object.defineProperty(wrapper, 'length', { value: fn.length, configurable: true }); } catch(e) {}
-    register(wrapper, cleanName);
-    register(fn, cleanName, false);               // the inner function never reaches the page
-    return wrapper;
+  // Puts a function in the place of P[key].  work(original, self, args) does the job.
+  function hook(P, key, work) {
+    const d = P && descriptor(P, key);
+    if (!d || typeof d.value !== 'function' || !METHOD[key]) return;
+    const original = d.value;
+    const fn = METHOD[key]((self, args) => { try { return work(original, self, args); } catch (e) { throw scrub(e); } });
+    define(P, key, { __proto__: null, value: likeNative(fn, original), writable: d.writable, enumerable: d.enumerable, configurable: d.configurable });
   }
 
-  function installToString(win) {
-    try {
-      const FP = win.Function.prototype;
-      const current = FP.toString;
-      if (nativeMap.has(current)) return;
-      const patched = {
-        toString() {
-          try {
-            if (typeof this === 'function') {
-              if (nativeMap.has(this)) return 'function ' + nativeMap.get(this) + '() { [native code] }';
-              const src = Reflect.apply(current, this, []);
-              // made by this script's copy in another realm: same text, and the name it was given
-              if (ownSources.has(src)) { const n = this.name; if (typeof n === 'string') return 'function ' + n + '() { [native code] }'; }
-              return src;
+  // The same for a getter.  The browser's own getter runs first and refuses a foreign receiver ("Illegal invocation"); answer(value, self) says what the page gets.
+  // A property the browser does not have is never added: on plain http pages there is no navigator.deviceMemory, for example.
+  function hookGetter(P, key, answer) {
+    const d = P && descriptor(P, key);
+    if (!d || typeof d.get !== 'function' || !GETTER[key]) return;
+    const original = d.get;
+    const fn = GETTER[key](self => { try { return answer(apply(original, self, []), self); } catch (e) { throw scrub(e); } });
+    define(P, key, { __proto__: null, get: likeNative(fn, original), set: d.set, enumerable: d.enumerable, configurable: d.configurable });
+  }
+  const fixedGetter = (P, key, value) => hookGetter(P, key, () => value);
+
+  function likeNative(fn, original) {
+    define(fn, 'length', { __proto__: null, value: original.length, configurable: true });
+    const home = realm.Function.prototype;                                                 // a function for another frame belongs to that frame
+    if (protoOf(fn) !== home) setProto(fn, home);
+    return fn;
+  }
+
+  // ---- Canvas and WebGL ------------------------------------------------------------------------------------------------------------------------------------
+  // G: the global object.  N: the profile's noise settings.  gpu: the names WebGL reports, or null.  bitmapLevel: what to think of an ImageBitmap that nobody here
+  // has seen being made (see levels below): 1 in a page, which may have got it from a worker that drew text; 0 in a worker, which mostly gets decoded pictures,
+  // such as map tiles, whose pixels are numbers that must stay exact.
+  //
+  // WHAT GETS NOISE.  Two machines draw text and curves differently at their soft edges, and two graphics cards calculate the colours of a WebGL picture differently.
+  // Nowhere else: a filled rectangle, a crisp line, a picture that was decoded and pixels that the page wrote itself are the same everywhere, and a page knows
+  // what they have to be.  So the noise goes
+  //   1. only into canvases on which text, a shape, or another canvas of that kind was drawn, and into canvases that are not 2D (WebGL ...);
+  //   2. there only to pixels that lie on a ramp: their value is strictly between those of their two neighbours in the row or in the column; in WebGL pictures
+  //      also on a slow ramp, where neighbours are one or two steps apart;
+  //   3. of those only to some, chosen by their position and the profile's salt.
+  // At a chosen pixel the last bit of the colour (for a half-transparent pixel: of the transparency) is set to a value that depends on the position alone: one step
+  // at most, and two pixels that are two steps apart never change places.
+  // Whether a pixel is on a ramp is decided without looking at last bits.  So the answer is the same whichever function reads the canvas, whichever part of
+  // it is read, and however often a picture is read, written back and read again.
+  function coverGraphics(G, N, gpu, bitmapLevel) {
+    const proto = name => { const C = G[name]; return C && C.prototype; };
+    const method = (P, key) => { const d = P && descriptor(P, key); return d && d.value; };
+    const getter = (P, key) => { const d = P && descriptor(P, key); return d && d.get; };
+
+    for (const P of [proto('WebGLRenderingContext'), proto('WebGL2RenderingContext')]) {
+      const getParameter = method(P, 'getParameter');
+      if (!getParameter) continue;
+      const isTwo = P === proto('WebGL2RenderingContext');
+      const readPixels = method(P, 'readPixels'), bufferWidth = getter(P, 'drawingBufferWidth'), bufferHeight = getter(P, 'drawingBufferHeight');
+      if (gpu && gpu.vendor && gpu.renderer) {
+        hook(P, 'getParameter', (original, self, args) => {
+          if (args.length) args[0] = plain(args[0]);
+          const answer = apply(original, self, args);
+          if (typeof answer !== 'string') return answer;
+          const name = +args[0] >>> 0;                             // '37446' and 37446.5 mean the same to the browser
+          return name === 37445 ? gpu.vendor : name === 37446 ? gpu.renderer : answer;      // UNMASKED_VENDOR_WEBGL, UNMASKED_RENDERER_WEBGL
+        });
+      }
+      if (!N) continue;
+      // Only the picture on the canvas itself: a program that draws into a buffer of its own reads numbers from it (object picking, calculations), and so does one that
+      // reads a handful of pixels.
+      hook(P, 'readPixels', (original, self, args) => {
+        for (let i = 0; i < 4 && i < args.length; i++) args[i] = plain(args[i]);
+        const answer = apply(original, self, args);
+        try {
+          const x = args[0] | 0, y = args[1] | 0, w = args[2] | 0, h = args[3] | 0, into = args[6], kind = into && tag(into);
+          if (w < 1 || h < 1 || w * h < 64 || +args[4] !== 6408 || +args[5] !== 5121 || (kind !== 'Uint8Array' && kind !== 'Uint8ClampedArray')) return answer;
+          if (apply(getParameter, self, [isTwo ? 0x8CAA : 0x8CA6]) !== null) return answer;                                   // READ_FRAMEBUFFER_BINDING, FRAMEBUFFER_BINDING
+          if (isTwo && (apply(getParameter, self, [0x0D02]) || apply(getParameter, self, [0x0D03]) || apply(getParameter, self, [0x0D04]))) return answer;   // rows laid out in
+          if (w % 2 && apply(getParameter, self, [0x0D05]) === 8) return answer;                                                                            // a way of its own
+          const W = apply(bufferWidth, self, []), H = apply(bufferHeight, self, []);
+          const view = new Uint8Array(into.buffer, into.byteOffset + (args.length > 7 ? args[7] >>> 0 : 0), w * h * 4);
+          if (x === 0 && y === 0 && w === W && h === H) { alter(view, w, h, 0, 0, 0, H, 0, true); return answer; }
+          const wide = w + 2 * RIM, high = h + 2 * RIM, around = new Uint8Array(wide * high * 4);
+          apply(readPixels, self, [x - RIM, y - RIM, wide, high, 6408, 5121, around]);
+          const hits = alter(around, wide, high, x - RIM, y - RIM, RIM, H, 0, true);
+          for (let i = 0; i < hits.length; i++) { const o = hits[i], t = inner(o, wide, w); for (let c = 0; c < 3; c++) view[t + c] = around[o + c]; }
+        } catch (e) { fail(e); }
+        return answer;
+      });
+    }
+    if (!N) return;
+
+    const STRIDE = N.stride > 0 ? N.stride : 4, SALT = N.salt | 0, PHASE = ((N.phase | 0) % STRIDE + STRIDE) % STRIDE;
+    const pixels = getter(proto('ImageData'), 'data'), dataWidth = getter(proto('ImageData'), 'width'), dataHeight = getter(proto('ImageData'), 'height'), dataSpace = getter(proto('ImageData'), 'colorSpace');
+    const ImageDataOf = G.ImageData, Offscreen = G.OffscreenCanvas;
+
+    // Where byte o of a block with a rim lies in the block without it.
+    const inner = (o, wide, w) => { const p = o >> 2; return (((p / wide | 0) - RIM) * w + p % wide - RIM) * 4; };
+
+    // Is v on a ramp from a to b?  Compared without the last bit.  An even area, a hard edge and the middle of a crisp line are not on one.
+    function ramp(a, v, b, slow) {
+      a >>= 1; v >>= 1; b >>= 1;
+      if (a > b) { const t = a; a = b; b = t; }
+      return (v > a && v < b) || (slow && a !== b && b - a < 3 && v >= a && v <= b);
+    }
+
+    // What belongs to a pixel: a number made of its position and the profile's salt.  It says to which last bits the noise sets the pixel, and for a solid pixel (chosen)
+    // whether at all.  Half-transparent pixels are changed on the squares of one colour of a chess board only: the four beside such a pixel then stay as they are.
+    function mark(x, y) {
+      let p = imul((((y & 0xFFFF) << 16) | (x & 0xFFFF)) ^ SALT, 0x9E3779B1);
+      p ^= p >>> 15; p = imul(p, 0x85EBCA6B); p ^= p >>> 13;
+      return p ^ p >>> 16;
+    }
+    const chosen = p => (p >>> 4) % STRIDE === PHASE;
+    const square = (x, y) => (x + y + SALT) & 1;
+
+    // d: RGBA bytes of a block, w pixels wide and h high, whose first pixel is at (x0, y0) of the canvas.  rim > 0: that many pixels on every side are there only to be
+    // looked at.  flip > 0: the rows run from bottom to top in a picture of that height (WebGL).  soft: how the canvas keeps the colour of half-transparent pixels
+    // (BYTES, NUMBERS), or 0 to leave those alone.  slow: slow ramps count too.  Changes d and returns where (byte offsets); was, if given, collects the bytes that stood there.
+    function alter(d, w, h, x0, y0, rim, flip, soft, slow, was) {
+      const hits = [], next = [], row = w * 4;
+      let n = 0;
+      // First only look, so that every pixel is judged by the neighbours the canvas has: the answer must not depend on where a block begins.
+      for (let j = rim; j < h - rim; j++) {
+        const y = flip ? flip - 1 - (y0 + j) : y0 + j;
+        for (let i = rim, o = (j * w + rim) * 4; i < w - rim; i++, o += 4) {
+          const alpha = d[o + 3];
+          if (alpha === 0) continue;
+          if (alpha !== 255 && !(soft && square(x0 + i, y))) continue;
+          const p = mark(x0 + i, y);
+          if (alpha === 255 && !chosen(p)) continue;
+          // the neighbours; outside the canvas there is nothing (transparent)
+          const L = i > 0 ? o - 4 : -1, R = i < w - 1 ? o + 4 : -1, U = j > 0 ? o - row : -1, D = j < h - 1 ? o + row : -1;
+          let r = d[o], g = d[o + 1], b = d[o + 2], a = alpha;
+          if (alpha === 255) {
+            const across = L >= 0 && R >= 0 && d[L + 3] === 255 && d[R + 3] === 255, down = U >= 0 && D >= 0 && d[U + 3] === 255 && d[D + 3] === 255;
+            if ((across && ramp(d[L], r, d[R], slow)) || (down && ramp(d[U], r, d[D], slow))) r = (r & 254) | (p & 1);
+            if ((across && ramp(d[L + 1], g, d[R + 1], slow)) || (down && ramp(d[U + 1], g, d[D + 1], slow))) g = (g & 254) | (p >>> 1 & 1);
+            if ((across && ramp(d[L + 2], b, d[R + 2], slow)) || (down && ramp(d[U + 2], b, d[D + 2], slow))) b = (b & 254) | (p >>> 2 & 1);
+          } else if (alpha > 1 && alpha < 254) {
+            const l = L < 0 ? 0 : d[L + 3], e = R < 0 ? 0 : d[R + 3], u = U < 0 ? 0 : d[U + 3], t = D < 0 ? 0 : d[D + 3];
+            if (ramp(l, alpha, e, slow) || ramp(u, alpha, t, slow)) a = (alpha & 254) | (p >>> 3 & 1);
+            if (a !== alpha && soft === BYTES) {
+              const colour = recolour(d, w, h, i, j, x0, y0, a, slow);
+              if (colour) { r = colour[0]; g = colour[1]; b = colour[2]; } else a = alpha;
             }
-            return Reflect.apply(current, this, []);
-          } catch (e) { throw scrub(e); }
-        }
-      }.toString;
-      register(patched, 'toString');
-      Object.defineProperty(FP, 'toString', { value: patched, writable: true, configurable: true, enumerable: false });
-    } catch (e) {}
-  }
-  installToString(window);
-
-  // Snapshot of the browser's own API surface, taken before anything is changed. At the very end the
-  // names, lengths and property flags of every function we replaced are restored to the originals.
-  const API_SNAP = [];
-  (function takeApiSnapshot() {
-    const add = (o) => {
-      if (!o || (typeof o !== 'object' && typeof o !== 'function')) return;
-      let keys; try { keys = Reflect.ownKeys(o); } catch (e) { return; }
-      for (const k of keys) {
-        let d; try { d = Object.getOwnPropertyDescriptor(o, k); } catch (e) { continue; }
-        if (d) API_SNAP.push([o, k, d]);
-      }
-    };
-    try {
-      for (const n of Object.getOwnPropertyNames(window)) {
-        if (n.charCodeAt(0) < 65 || n.charCodeAt(0) > 90) continue;      // only Capitalised globals
-        let c; try { c = window[n]; } catch (e) { continue; }
-        if (typeof c === 'function') { add(c); if (c.prototype && typeof c.prototype === 'object') add(c.prototype); }
-      }
-      add(window); add(screen); add(document);
-      if (typeof Intl === 'object') {
-        for (const n of Object.getOwnPropertyNames(Intl)) { const c = Intl[n]; if (typeof c === 'function') { add(c); if (c.prototype) add(c.prototype); } }
-      }
-    } catch (e) {}
-  })();
-
-  function normalizeApi() {
-    const fixFn = (f, o) => {
-      try {
-        if (typeof f !== 'function' || typeof o !== 'function' || f === o) return;
-        Object.defineProperty(f, 'name', { value: o.name, configurable: true });
-        Object.defineProperty(f, 'length', { value: o.length, configurable: true });
-        register(f, o.name);
-      } catch (e) {}
-    };
-    const BRAND = new Set([Navigator.prototype, Screen.prototype]);
-    if (typeof BatteryManager === 'function') BRAND.add(BatteryManager.prototype);     // its getters refuse foreign receivers too
-    for (let i = 0; i < API_SNAP.length; i++) {
-      const [o, k, d] = API_SNAP[i];
-      let c; try { c = Object.getOwnPropertyDescriptor(o, k); } catch (e) { continue; }
-      if (!c) continue;
-      try {
-        if ('value' in d && 'value' in c) {
-          if (c.value !== d.value) fixFn(c.value, d.value);
-          if (c.writable !== d.writable || c.enumerable !== d.enumerable || c.configurable !== d.configurable) {
-            Object.defineProperty(o, k, { writable: d.writable, enumerable: d.enumerable, configurable: d.configurable });
           }
-        } else if (('get' in d || 'set' in d) && ('get' in c || 'set' in c)) {
-          if (c.get && d.get && c.get !== d.get) {
-            fixFn(c.get, d.get);
-            if (BRAND.has(o) && typeof k === 'string') {
-              // a native getter refuses foreign receivers ("Illegal invocation"); keep that behaviour
-              const og = d.get, cg = c.get;
-              const holder = { get [k]() { try { Reflect.apply(og, this, []); return Reflect.apply(cg, this, []); } catch (e) { throw scrub(e); } } };
-              const ng = Object.getOwnPropertyDescriptor(holder, k).get;
-              Object.defineProperty(ng, 'length', { value: og.length, configurable: true });
-              register(ng, og.name);
-              Object.defineProperty(o, k, { get: ng });
-            }
-          }
-          if (c.set && d.set && c.set !== d.set) fixFn(c.set, d.set);
-          if (c.enumerable !== d.enumerable || c.configurable !== d.configurable) {
-            Object.defineProperty(o, k, { enumerable: d.enumerable, configurable: d.configurable });
-          }
-        }
-      } catch (e) {}
-    }
-  }
-
-  // Clean any existing own properties on navigator to ensure navigator.hasOwnProperty(p) === false
-  const propsToClean = [
-    'webdriver', 'platform', 'hardwareConcurrency', 'deviceMemory',
-    'languages', 'userAgent', 'appVersion', 'maxTouchPoints',
-    'pdfViewerEnabled', 'userAgentData', 'plugins', 'mimeTypes', 'getBattery'
-  ];
-  for (const p of propsToClean) {
-    try { if (navigator.hasOwnProperty(p)) delete navigator[p]; } catch(e) {}
-  }
-
-  // OS & UA Parsing
-  const ua = cfg.userAgent || navigator.userAgent || '';
-  // GhostCore is Windows-only: these never change (no macOS / Linux / mobile claims).
-  const targetPlatform = 'Win32';
-  const targetOSName = 'Windows';
-  const targetPlatformVersion = cfg.uaPlatformVersion || '10.0.0';   // what Windows reports to this browser (read by host_info)
-  const targetArch = 'x86';
-  const targetModel = '';
-  const isMobile = false;
-
-  const userLang = cfg.locale || 'en-US';
-  const userLangs = cfg.acceptLanguage 
-    ? cfg.acceptLanguage.split(',').map(l => l.split(';')[0].trim()).filter(Boolean) 
-    : [userLang, 'en'];
-  if (!userLangs.includes(userLang)) userLangs.unshift(userLang);
-
-  // ==========================================
-  // 1. AUTOMATION DETECTION STRIPPING
-  // ==========================================
-  try {
-    if (navigator.hasOwnProperty('webdriver')) delete navigator.webdriver;
-    // navigator.webdriver is already false in a browser started without --enable-automation (measured with and without the
-    // remote-debugging port), so nothing is patched here: a patch would only add a detectable seam.
-    const autoGlobals = [
-      '__playwright', '__puppeteer_evaluation_script__',
-      '$cdc_asdjflasutopfhvcZLmcfl_', '$chrome_asyncScriptInfo',
-      'domAutomation', 'domAutomationController'
-    ];
-    for (const g of autoGlobals) {
-      try {
-        if (typeof window !== 'undefined' && g in window) {
-          delete window[g];
-        }
-      } catch(e) {}
-    }
-  } catch (e) {}
-
-  // ==========================================
-  // 2. NAVIGATOR & PLATFORM SPOOFING (PROTOTYPE-ONLY DISGUISE)
-  // ==========================================
-  try {
-    const clampedMemoryGb = memoryGb;
-    const navProps = {
-      platform: targetPlatform,
-      hardwareConcurrency: cpuCores,
-      deviceMemory: clampedMemoryGb,
-      language: userLang,
-      languages: Object.freeze(userLangs),
-      userAgent: ua,
-      appVersion: ua.replace(/^Mozilla\//, ''),
-      vendor: 'Google Inc.',
-      maxTouchPoints: 0,
-      pdfViewerEnabled: true
-    };
-
-    // Values the browser already reports (set natively through DevTools) need no JavaScript override at all.
-    const sameValue = (a, b) => {
-      if (Array.isArray(b)) { try { return Array.isArray(a) && a.length === b.length && b.every((x, i) => x === a[i]); } catch (e) { return false; } }
-      return a === b;
-    };
-    if (window.Navigator && window.Navigator.prototype) {
-      for (const [p, v] of Object.entries(navProps)) {
-        try {
-          let nativeNow; try { nativeNow = navigator[p]; } catch (e) {}
-          if (nativeNow !== undefined && sameValue(nativeNow, v)) continue;
-          let getter = function() { return v; };
-          getter = makeNative(getter, `get ${p}`);
-          Object.defineProperty(window.Navigator.prototype, p, {
-            get: getter,
-            set: undefined,
-            configurable: true,
-            enumerable: true
-          });
-        } catch (e) {}
-      }
-    }
-
-  } catch (e) {}
-
-  // Client hints (navigator.userAgentData).  The brand list is compiled once in Python (client_hints.py, Chromium's own
-  // algorithm) and handed in through cfg; DevTools normally installs it natively.  This JavaScript copy only runs when the
-  // native value is missing or different, and it uses the very same list.
-  let uaDataIsNative = false;
-  try {
-    const nu = navigator.userAgentData;
-    const want = (cfg.uaBrands || []).map(b => b.brand + '/' + b.version).join(',');
-    uaDataIsNative = !!nu && nu.platform === targetOSName && nu.mobile === isMobile &&
-      nu.brands.map(b => b.brand + '/' + b.version).join(',') === want;
-  } catch (e) {}
-  if (!uaDataIsNative && cfg.uaBrands && cfg.uaBrands.length && (navigator.userAgentData || window.NavigatorUAData)) {
-    try {
-      const chromeFull = cfg.chromeFullVersion || (cfg.chromeMajorVersion + '.0.0.0');
-      const brands = Object.freeze(cfg.uaBrands.map(b => Object.freeze({ brand: b.brand, version: b.version })));
-      const fullList = Object.freeze((cfg.uaFullVersionList || []).map(b => Object.freeze({ brand: b.brand, version: b.version })));
-      const highEntropy = {
-        architecture: targetArch,
-        bitness: '64',
-        brands: brands,
-        fullVersionList: fullList,
-        mobile: isMobile,
-        model: targetModel,
-        platform: targetOSName,
-        platformVersion: targetPlatformVersion,
-        uaFullVersion: chromeFull,
-        wow64: false
-      };
-
-      if (window.NavigatorUAData && window.NavigatorUAData.prototype) {
-        const mockUAData = Object.create(window.NavigatorUAData.prototype);
-        Object.defineProperty(mockUAData, 'brands', { get: makeNative(() => brands, 'get brands'), enumerable: true });
-        Object.defineProperty(mockUAData, 'mobile', { get: makeNative(() => isMobile, 'get mobile'), enumerable: true });
-        Object.defineProperty(mockUAData, 'platform', { get: makeNative(() => targetOSName, 'get platform'), enumerable: true });
-        mockUAData.getHighEntropyValues = makeNative(async (hints = []) => {
-          const res = {};
-          hints.forEach(h => { if (h in highEntropy) res[h] = highEntropy[h]; });
-          res.brands = highEntropy.brands;
-          res.mobile = highEntropy.mobile;
-          res.platform = highEntropy.platform;
-          return res;
-        }, 'getHighEntropyValues');
-        mockUAData.toJSON = makeNative(function() {
-          return { brands: brands, mobile: isMobile, platform: targetOSName };
-        }, 'toJSON');
-        Object.defineProperty(mockUAData, Symbol.toStringTag, { value: 'NavigatorUAData' });
-
-        if (window.Navigator && window.Navigator.prototype) {
-          let getUAData = function() { return mockUAData; };
-          getUAData = makeNative(getUAData, 'get userAgentData');
-          Object.defineProperty(window.Navigator.prototype, 'userAgentData', {
-            get: getUAData,
-            configurable: true,
-            enumerable: true
-          });
+          if (r === d[o] && g === d[o + 1] && b === d[o + 2] && a === alpha) continue;
+          hits[n] = o; next[n * 4] = r; next[n * 4 + 1] = g; next[n * 4 + 2] = b; next[n * 4 + 3] = a;
+          n++;
         }
       }
-    } catch (e) {}
-  }
-
-  // ==========================================
-  // 3. SCREEN & ORIENTATION SPOOFING
-  // ==========================================
-  try {
-    const targetW = cfg.width || 1920;
-    const targetH = cfg.height || 1080;
-    const targetDpr = 1;
-    const colDepth = 24;
-
-    function makeScreenGetter(prop, val) {
-      let g = function() { return val; };
-      g = makeNative(g, `get ${prop}`);
-      return { get: g, configurable: true, enumerable: true };
+      for (let i = 0; i < n; i++) for (let c = 0; c < 4; c++) { const o = hits[i] + c; if (was) was[i * 4 + c] = d[o]; d[o] = next[i * 4 + c]; }
+      return hits;
     }
 
-    const screenDescriptors = {
-      width: makeScreenGetter('width', targetW),
-      height: makeScreenGetter('height', targetH),
-      availWidth: makeScreenGetter('availWidth', targetW - (cfg.availInsetW || 0)),
-      availHeight: makeScreenGetter('availHeight', targetH - (cfg.availInsetH === undefined ? 48 : cfg.availInsetH)),
-      colorDepth: makeScreenGetter('colorDepth', colDepth),
-      pixelDepth: makeScreenGetter('pixelDepth', colDepth),
-      availLeft: makeScreenGetter('availLeft', 0),
-      availTop: makeScreenGetter('availTop', 0)
-    };
-
-    if (window.Screen && window.Screen.prototype) {
-      try { Object.defineProperties(window.Screen.prototype, screenDescriptors); } catch (e) {}
+    // The colour of the half-transparent pixel (i, j) at another transparency, or null to leave the pixel alone.  A canvas keeps colours multiplied by their
+    // transparency and rounded, and a renderer always rounds the same way: in a word of one colour a page finds exactly one colour for every transparency.  So the new
+    // colour is calculated the way the renderer did it, from the full colour of the letter.  That colour stands in a solid pixel next to this one; in thin
+    // letters without any solid pixel it is the one that explains most of the soft pixels around.  Rounding is to the nearest (graphics cards) or as Chrome's own renderer
+    // does it, whichever fits the pixels around.  Where they do not tell, the pixel stays as it is.
+    //
+    // WHO DIVIDES.  To hand a pixel to the page the browser divides the kept colour by the transparency again: the processor does it for a small block and for a canvas
+    // that is read often, the graphics card for the rest, and one page sees both.  They agree unless the result is close to a half: the processor makes 128 of 127.6, a
+    // Radeon cuts the number to 16 bits first and makes it 127, and Direct3D allows a tenth to either side.  Of the 32,639 pairs of colour and transparency 6,600 are
+    // that close, all of them within an eighth.  The untouched pixels are as they are; a changed one never gets such a pair, so everybody reads the same.
+    //
+    // WHAT IS LOOKED AT.  Whether a pixel is left alone must not depend on who divided, nor on the noise itself (else a picture that is written back would be read
+    // differently).  So only pixels count that the noise never changes, and of those only where the byte tells for certain what the canvas keeps.
+    const BYTES = 1, NUMBERS = 2;
+    const RIM = 5;                                                             // so far away are the pixels that are looked at
+    const nearest = (c, a) => (c * a + 127) / 255 | 0, shifted = (c, a) => c * (a + 1) >> 8;
+    const cut = (c, a) => { const over = 2 * (c * a % 255) - 255; return over > 0 && over * 512 < c * a; };      // a Radeon may have rounded this one down as well
+    const handed = (kept, a) => (510 * kept + a) / (2 * a) | 0, near = (kept, a) => Math.abs(510 * kept % (2 * a) - a) * 4 <= a;       // near: at most an eighth from a half
+    const told = (d, o) => { const a = d[o + 3]; return a < 204 || a === 255 || !(near(nearest(d[o], a), a) || near(nearest(d[o + 1], a), a) || near(nearest(d[o + 2], a), a)); };
+    // Does the solid pixel (x, y), which stands at o, lie on a ramp of colours?  The same question as in alter.
+    function sloping(d, w, h, x, y, o, slow) {
+      const row = w * 4, across = x > 0 && x < w - 1 && d[o - 1] === 255 && d[o + 7] === 255, down = y > 0 && y < h - 1 && d[o - row + 3] === 255 && d[o + row + 3] === 255;
+      for (let c = o; c < o + 3; c++) if ((across && ramp(d[c - 4], d[c], d[c + 4], slow)) || (down && ramp(d[c - row], d[c], d[c + row], slow))) return true;
+      return false;
     }
-
-    // Override inner/outer window dimensions and DPR on window (responsive to automation resizing)
-    try {
-      if (typeof window.innerWidth === 'number' && window.innerWidth === 0) {
-        let getInnerW = function() { return window.innerWidth || targetW; };
-        getInnerW = makeNative(getInnerW, 'get innerWidth');
-        Object.defineProperty(window, 'innerWidth', { get: getInnerW, configurable: true });
-
-        let getInnerH = function() { return window.innerHeight || (targetH - 85); };
-        getInnerH = makeNative(getInnerH, 'get innerHeight');
-        Object.defineProperty(window, 'innerHeight', { get: getInnerH, configurable: true });
-
-        let getOuterW = function() { return window.outerWidth || targetW; };
-        getOuterW = makeNative(getOuterW, 'get outerWidth');
-        Object.defineProperty(window, 'outerWidth', { get: getOuterW, configurable: true });
-
-        let getOuterH = function() { return window.outerHeight || (targetH - 40); };
-        getOuterH = makeNative(getOuterH, 'get outerHeight');
-        Object.defineProperty(window, 'outerHeight', { get: getOuterH, configurable: true });
-      }
-
-    } catch (e) {}
-
-    const orientType = isMobile ? 'portrait-primary' : 'landscape-primary';
-    const orientAngle = 0;
-
-    if (window.ScreenOrientation && window.ScreenOrientation.prototype) {
-      try {
-        let getOType = function() { return orientType; };
-        getOType = makeNative(getOType, 'get type');
-        Object.defineProperty(window.ScreenOrientation.prototype, 'type', {
-          get: getOType,
-          configurable: true,
-          enumerable: true
-        });
-
-        let getOAngle = function() { return orientAngle; };
-        getOAngle = makeNative(getOAngle, 'get angle');
-        Object.defineProperty(window.ScreenOrientation.prototype, 'angle', {
-          get: getOAngle,
-          configurable: true,
-          enumerable: true
-        });
-      } catch(e) {}
-    }
-    if (screen.orientation) {
-      try {
-        if (screen.orientation.hasOwnProperty('type')) delete screen.orientation.type;
-        if (screen.orientation.hasOwnProperty('angle')) delete screen.orientation.angle;
-      } catch(e) {}
-    }
-  } catch (e) {}
-
-  // ==========================================
-  // 4. (removed) geolocation and media devices
-  // ==========================================
-  // Media devices are NOT patched: enumerateDevices() answers with the real list (a browser without a granted permission lists the
-  // kinds and counts of the real devices with empty labels).  A made-up list was one more seam: its 5 entries, with labels, differ
-  // from what this browser says on its own, and a page can see the difference in the prototype chain and in the permission state.
-  // The position itself is NOT patched here either: the DevTools supervisor sets it in the browser (Emulation.setGeolocationOverride, see
-  // stealth_engine.geolocation_override), so the permission prompt, the GeolocationPosition object and its timing stay the browser's own.
-  // The script that used to stand here answered without asking for permission, and never ran: no profile config carried coordinates.
-
-  // Document Focus & Visibility Alignment (prototype-only to prevent detection)
-  try {
-    if (typeof Document !== 'undefined' && Document.prototype) {
-      if (Document.prototype.hasFocus) {
-        Document.prototype.hasFocus = makeNative(function() { return true; }, 'hasFocus');
-      }
-      if ('hidden' in Document.prototype) {
-        Object.defineProperty(Document.prototype, 'hidden', {
-          get: makeNative(function() { return false; }, 'get hidden'),
-          configurable: true,
-          enumerable: true
-        });
-      }
-      if ('visibilityState' in Document.prototype) {
-        Object.defineProperty(Document.prototype, 'visibilityState', {
-          get: makeNative(function() { return 'visible'; }, 'get visibilityState'),
-          configurable: true,
-          enumerable: true
-        });
-      }
-    }
-    if (typeof document !== 'undefined') {
-      if (document.hasOwnProperty('hasFocus')) delete document.hasFocus;
-      if (document.hasOwnProperty('hidden')) delete document.hidden;
-      if (document.hasOwnProperty('visibilityState')) delete document.visibilityState;
-    }
-  } catch(e) {}
-
-
-  // ==========================================
-  // 5. WEBGL: UNMASKED VENDOR / RENDERER ONLY
-  // ==========================================
-  // The claimed GPU name is the only WebGL value changed.  Limits (MAX_TEXTURE_SIZE ...), extension lists and shader precision
-  // stay exactly what the real GPU reports: faking them made WebGL1, WebGL2 and workers disagree with each other, and a page
-  // can compare all of them.  Workers get the same two strings from the worker shim.
-  try {
-    const patchGetParameter = (proto) => {
-      const orig = proto.getParameter;
-      if (typeof orig !== 'function') return;
-      let patched = function(param) {
-        const res = orig.apply(this, arguments);
-        if (typeof res === 'string') {
-          if (param === 37445) return webglVendor;       // UNMASKED_VENDOR_WEBGL
-          if (param === 37446) return webglRenderer;     // UNMASKED_RENDERER_WEBGL
+    function recolour(d, w, h, i, j, x0, y0, to, slow) {
+      const o = (j * w + i) * 4, alpha = d[o + 3], kept = [0, 0, 0];
+      // Where the pixel (x, y) stands if it counts, or -1; and the least transparent one that counts beside it.
+      const firm = (x, y) => {
+        if (x < 0 || y < 0 || x >= w || y >= h) return -1;
+        const q = (y * w + x) * 4, a = d[q + 3];
+        if (a === 255) return chosen(mark(x0 + x, y0 + y)) && sloping(d, w, h, x, y, q, slow) ? -1 : q;
+        return a < 2 || square(x0 + x, y0 + y) || !told(d, q) ? -1 : q;
+      };
+      const beside = (x, y) => { let best = -1; for (let s = 0; s < 4; s++) { const q = firm(x + (s === 0 ? -1 : s === 1 ? 1 : 0), y + (s === 2 ? -1 : s === 3 ? 1 : 0)); if (q >= 0 && (best < 0 || d[q + 3] > d[best + 3])) best = q; } return best; };
+      const from = told(d, o) ? beside(i, j) : -1;
+      if (from < 0 || d[from + 3] < 8) return null;
+      if (d[from + 3] === 255) {
+        const colour = [d[from], d[from + 1], d[from + 2]];
+        let another = false, unsure = false, votes = 0;
+        for (let c = 0; c < 3; c++) { const is = nearest(d[o + c], alpha); if (is < shifted(colour[c], alpha) - 1 || is > nearest(colour[c], alpha) + 1) another = true; }
+        if (another) for (let c = 0; c < 3; c++) colour[c] = handed(nearest(d[o + c], alpha), alpha);           // a neighbour of another colour: go by the pixel's own
+        for (let c = 0; c < 3; c++) if (nearest(colour[c], to) !== shifted(colour[c], to) || cut(colour[c], to)) unsure = true;
+        if (unsure) {
+          // It matters which way this renderer rounds.  Ask the soft pixels around that have a solid one beside them.
+          for (let y = j - 3; y <= j + 3; y++) for (let x = i - 3; x <= i + 3; x++) {
+            const q = firm(x, y), a = q < 0 ? 255 : d[q + 3], next = a === 255 ? -1 : beside(x, y);
+            if (next < 0 || d[next + 3] !== 255) continue;
+            for (let c = 0; c < 3; c++) { const n = nearest(d[next + c], a), s = shifted(d[next + c], a), is = nearest(d[q + c], a); if (n !== s && !cut(d[next + c], a)) votes += is === n ? 1 : is === s ? -1 : 0; }
+          }
+          if (votes === 0) return null;
+          if (votes > 0) for (let c = 0; c < 3; c++) if (cut(colour[c], to)) return null;
         }
-        return res;
-      };
-      proto.getParameter = makeNative(patched, 'getParameter');
-    };
-    patchGetParameter(WebGLRenderingContext.prototype);
-    if (window.WebGL2RenderingContext) patchGetParameter(WebGL2RenderingContext.prototype);
-  } catch (e) {}
-
-  // ==========================================
-  // 5. CANVAS 2D NOISE INJECTION (TOP WINDOW & IFRAME RECURSIVE)
-  // ==========================================
-  const hookedWins = new WeakSet();
-
-  function hookCanvasWindow(targetWin) {
-    if (!targetWin || typeof targetWin !== 'object' || hookedWins.has(targetWin)) return;
-    try { hookedWins.add(targetWin); } catch(e) {}
-
-    try {
-      if (!targetWin.HTMLCanvasElement || !targetWin.CanvasRenderingContext2D) return;
-      
-      installToString(targetWin);
-
-      const origToDataURL = targetWin.HTMLCanvasElement.prototype.toDataURL;
-      const origGetImageData = targetWin.CanvasRenderingContext2D.prototype.getImageData;
-      const origToBlob = targetWin.HTMLCanvasElement.prototype.toBlob;
-
-      const canvasContextMap = new WeakMap();
-      const drawnImageCanvases = new WeakSet();
-
-      if (targetWin.HTMLCanvasElement.prototype.getContext) {
-        const origGetCtx = targetWin.HTMLCanvasElement.prototype.getContext;
-        let patchedGetCtx = function(type) {
-          const res = origGetCtx.apply(this, arguments);
-          if (res && typeof type === 'string') {
-            canvasContextMap.set(this, type.toLowerCase());
-          }
-          return res;
-        };
-        patchedGetCtx = makeNative(patchedGetCtx, 'getContext');
-        targetWin.HTMLCanvasElement.prototype.getContext = patchedGetCtx;
-      }
-
-      if (targetWin.CanvasRenderingContext2D.prototype.drawImage) {
-        const origDrawImage = targetWin.CanvasRenderingContext2D.prototype.drawImage;
-        let patchedDrawImage = function(...args) {
-          if (this && this.canvas) {
-            drawnImageCanvases.add(this.canvas);
-          }
-          return origDrawImage.apply(this, arguments);
-        };
-        patchedDrawImage = makeNative(patchedDrawImage, 'drawImage');
-        targetWin.CanvasRenderingContext2D.prototype.drawImage = patchedDrawImage;
-      }
-
-      // d = RGBA bytes of a w*h block starting at canvas position (x0, y0).  True when the pixels were rich enough to alter.
-      function applyCanvasNoise(d, x0, y0, w, h) {
-        if (!d || !d.length || !(w > 0) || !(h > 0) || !isRichPixels(d, w)) return false;
-        return noiseRegion(d, x0, y0, w, h, 0);
-      }
-      // Where a getImageData(sx, sy, sw, sh) block really starts (negative sizes are legal and flip the rectangle).
-      function blockOrigin(s, size) { s = s | 0; size = size | 0; return size < 0 ? s + size : s; }
-
-      function isFingerprintCanvas(canvas, w, h) {
-        // No canvas size is exempt: a size-based exemption (240x60 and 21x120 used to be) hands back the machine's own hash to
-        // every page that draws at that size - BrowserLeaks' canvas test is 240x60 - and the same hash in every profile.
-        if (!canvas) return true;
-        if (drawnImageCanvases.has(canvas)) return false;
-        try {
-          const id = (canvas.id || '').toLowerCase();
-          const cls = (canvas.className || '').toLowerCase();
-          if (id.includes('captcha') || cls.includes('captcha') || id.includes('cimage') || id.includes('captcha-img')) {
-            return false;
-          }
-          // Attached canvases are covered too: BrowserLeaks-style pages draw on a visible canvas, and skipping those
-          // returned the real, machine-wide hash.  Flat and hard-edged content (UI, QR codes, colour blocks) is already exempt via isRichPixels.
-        } catch (e) {}
-        return true;
-      }
-
-      // A noisy copy of an HTML canvas (null = leave the canvas alone).
-      function noisyCopy(canvas) {
-        try {
-          if (!isFingerprintCanvas(canvas, canvas.width, canvas.height)) return null;
-          if (canvas.width * canvas.height < MIN_NOISE_PIXELS) return null;
-          const ctxType = canvasContextMap.get(canvas);
-          if (!(ctxType === '2d' || (ctxType && ctxType.includes('webgl')))) return null;
-          const off = targetWin.document.createElement('canvas');
-          off.width = canvas.width;
-          off.height = canvas.height;
-          const offCtx = off.getContext('2d');
-          offCtx.drawImage(canvas, 0, 0);
-          const imgData = origGetImageData.call(offCtx, 0, 0, canvas.width, canvas.height);
-          if (!imgData || !imgData.data || !applyCanvasNoise(imgData.data, 0, 0, canvas.width, canvas.height)) return null;
-          offCtx.putImageData(imgData, 0, 0);
-          return off;
-        } catch (err) { return null; }
-      }
-
-      const patchedToDataURL = function(type) {
-        const off = noisyCopy(this);
-        return Reflect.apply(origToDataURL, off || this, arguments);
-      };
-      targetWin.HTMLCanvasElement.prototype.toDataURL = makeNative(patchedToDataURL, 'toDataURL');
-
-      const patchedGetImageData = function(sx, sy, sw, sh) {
-        const res = origGetImageData.apply(this, arguments);
-        if (!isFingerprintCanvas(this.canvas, sw, sh)) return res;
-        try {
-          if (res && res.data && Math.abs(sw * sh) >= MIN_NOISE_PIXELS) {
-            applyCanvasNoise(res.data, blockOrigin(sx, sw), blockOrigin(sy, sh), res.width, res.height);
-          }
-        } catch (e) {}
-        return res;
-      };
-      targetWin.CanvasRenderingContext2D.prototype.getImageData = makeNative(patchedGetImageData, 'getImageData');
-
-      const patchedToBlob = function(callback) {
-        const off = noisyCopy(this);
-        return Reflect.apply(origToBlob, off || this, arguments);
-      };
-      targetWin.HTMLCanvasElement.prototype.toBlob = makeNative(patchedToBlob, 'toBlob');
-
-      // OffscreenCanvas & OffscreenCanvasRenderingContext2D Hooking
-      const origOffGetImageData = targetWin.OffscreenCanvasRenderingContext2D && targetWin.OffscreenCanvasRenderingContext2D.prototype.getImageData;
-      if (targetWin.OffscreenCanvas && targetWin.OffscreenCanvas.prototype.convertToBlob) {
-        const origConvertToBlob = targetWin.OffscreenCanvas.prototype.convertToBlob;
-        const patchedConvertToBlob = async function(options) {
-          try {
-            // Every OffscreenCanvas of a useful size: the context type is not tracked for them (only HTML canvases record it), and
-            // gating on it left convertToBlob without noise while getImageData and toDataURL had it - the same picture then read
-            // differently through different functions.  Flat or empty content is left alone by applyCanvasNoise.
-            if (this.width * this.height >= MIN_NOISE_PIXELS) {
-              const off = new targetWin.OffscreenCanvas(this.width, this.height);
-              const offCtx = off.getContext('2d');
-              offCtx.drawImage(this, 0, 0);
-              // the browser's own getImageData: the patched one would add the noise a second time
-              const imgData = origOffGetImageData ? Reflect.apply(origOffGetImageData, offCtx, [0, 0, this.width, this.height]) : offCtx.getImageData(0, 0, this.width, this.height);
-              if (imgData && imgData.data && applyCanvasNoise(imgData.data, 0, 0, this.width, this.height)) {
-                offCtx.putImageData(imgData, 0, 0);
-                return Reflect.apply(origConvertToBlob, off, arguments);
+        for (let c = 0; c < 3; c++) kept[c] = votes < 0 ? shifted(colour[c], to) : nearest(colour[c], to);
+      } else {
+        const around = [];                                                       // of every pixel around: its transparency and the three colours that are kept
+        for (let y = Math.max(0, j - 3); y <= j + 3 && y < h; y++) for (let x = Math.max(0, i - 3); x <= i + 3 && x < w; x++) {
+          if (d[(y * w + x) * 4 + 3] === 255) return null;                       // the solid colour is near but not next to it: which one it is stays a guess
+          const q = firm(x, y);
+          if (q < 0) continue;
+          const t = around.length, a = around[t] = d[q + 3];
+          for (let c = 0; c < 3; c++) around[t + 1 + c] = nearest(d[q + c], a);
+        }
+        // Which full colours explain these pixels best?  They all have to give the same pixel, else it stays a guess too.  Looked for from the middle to both sides:
+        // the right one is mostly near the middle, and every other one is dropped as soon as it has missed more pixels.
+        const reach = 256 / d[from + 3] + 2 | 0;                                   // so far may the full colour be from the one that this neighbour shows
+        let best = 1 / 0, sure = false;
+        for (let way = 0; way < 2; way++) {
+          const found = [0, 0, 0];
+          let missed = 0, one = true;
+          for (let c = 0; c < 3; c++) {
+            const middle = handed(nearest(d[from + c], d[from + 3]), d[from + 3]);
+            let least = 1 / 0, same = true;
+            for (let n = 0; n <= 2 * reach; n++) {
+              const k = middle + (n & 1 ? -(n + 1 >> 1) : n >> 1);
+              if (k < 0 || k > 255) continue;
+              let misses = 0;
+              for (let t = 0; t < around.length && misses <= least; t += 4) {
+                const a = around[t], more = (way ? shifted(k, a) : nearest(k, a)) - around[t + 1 + c];
+                if (more !== 0 && !(more === 1 && !way && cut(k, a))) misses++;
               }
+              if (misses > least) continue;
+              const gives = way ? shifted(k, to) : nearest(k, to);
+              if (misses < least) { least = misses; found[c] = gives; same = true; }
+              if (gives !== found[c] || (!way && cut(k, to))) same = false;
             }
-          } catch(e) {}
-          return Reflect.apply(origConvertToBlob, this, arguments);
-        };
-        targetWin.OffscreenCanvas.prototype.convertToBlob = makeNative(patchedConvertToBlob, 'convertToBlob');
-      }
-
-      if (targetWin.OffscreenCanvasRenderingContext2D && targetWin.OffscreenCanvasRenderingContext2D.prototype.getImageData) {
-        const patchedOffGetImageData = function(x, y, w, h) {
-          const res = origOffGetImageData.apply(this, arguments);
-          try {
-            if (res && res.data && Math.abs(w * h) >= MIN_NOISE_PIXELS) {
-              applyCanvasNoise(res.data, blockOrigin(x, w), blockOrigin(y, h), res.width, res.height);
-            }
-          } catch(e) {}
-          return res;
-        };
-        targetWin.OffscreenCanvasRenderingContext2D.prototype.getImageData = makeNative(patchedOffGetImageData, 'getImageData');
-      }
-
-      // Path-tracing rasterization micro-jitter (isPointInPath & isPointInStroke)
-      const pointJitter = ((seedHash('canvas_point') % 5) - 2) * 0.00005;
-      if (targetWin.CanvasRenderingContext2D && targetWin.CanvasRenderingContext2D.prototype.isPointInPath) {
-        const origIsPoint = targetWin.CanvasRenderingContext2D.prototype.isPointInPath;
-        let patchedIsPoint = function(a, b, c, d) {
-          if (typeof a === 'number' && typeof b === 'number') {
-            return origIsPoint.call(this, a + pointJitter, b + pointJitter, c);
-          } else if (a instanceof Path2D && typeof b === 'number' && typeof c === 'number') {
-            return origIsPoint.call(this, a, b + pointJitter, c + pointJitter, d);
+            if (!same) one = false;
+            missed += least;
           }
-          return origIsPoint.apply(this, arguments);
-        };
-        patchedIsPoint = makeNative(patchedIsPoint, 'isPointInPath');
-        targetWin.CanvasRenderingContext2D.prototype.isPointInPath = patchedIsPoint;
-
-        const origIsStroke = targetWin.CanvasRenderingContext2D.prototype.isPointInStroke;
-        let patchedIsStroke = function(a, b, c, d) {
-          if (typeof a === 'number' && typeof b === 'number') {
-            return origIsStroke.call(this, a + pointJitter, b + pointJitter, c);
-          } else if (a instanceof Path2D && typeof b === 'number' && typeof c === 'number') {
-            return origIsStroke.call(this, a, b + pointJitter, c + pointJitter, d);
-          }
-          return origIsStroke.apply(this, arguments);
-        };
-        patchedIsStroke = makeNative(patchedIsStroke, 'isPointInStroke');
-        targetWin.CanvasRenderingContext2D.prototype.isPointInStroke = patchedIsStroke;
+          if (missed < best) { best = missed; sure = one; for (let c = 0; c < 3; c++) kept[c] = found[c]; }
+          else if (missed === best && !(one && found[0] === kept[0] && found[1] === kept[1] && found[2] === kept[2])) sure = false;
+        }
+        if (!sure) return null;
       }
+      for (let c = 0; c < 3; c++) if (near(kept[c], to)) return null;
+      return [handed(kept[0], to), handed(kept[1], to), handed(kept[2], to)];
+    }
 
-      if (targetWin.OffscreenCanvasRenderingContext2D && targetWin.OffscreenCanvasRenderingContext2D.prototype.isPointInPath) {
-        const origOffIsPoint = targetWin.OffscreenCanvasRenderingContext2D.prototype.isPointInPath;
-        let patchedOffIsPoint = function(a, b, c, d) {
-          if (typeof a === 'number' && typeof b === 'number') {
-            return origOffIsPoint.call(this, a + pointJitter, b + pointJitter, c);
-          } else if (a instanceof Path2D && typeof b === 'number' && typeof c === 'number') {
-            return origOffIsPoint.call(this, a, b + pointJitter, c + pointJitter, d);
-          }
-          return origOffIsPoint.apply(this, arguments);
-        };
-        patchedOffIsPoint = makeNative(patchedOffIsPoint, 'isPointInPath');
-        targetWin.OffscreenCanvasRenderingContext2D.prototype.isPointInPath = patchedOffIsPoint;
+    // How far a canvas or a picture depends on the machine: 0 not at all, 1 soft edges (text, shapes), 2 also slow ramps (WebGL and other kinds that are not 2D).
+    const known = weakSet();             // 2D contexts that were made through this copy of the script
+    const levels = weakMap();            // 2D context -> level, once something above 0 was drawn
+    const contextOf = weakMap();         // canvas -> its 2D context, null when it has another kind
+    const bitmaps = weakMap();           // ImageBitmap -> level
+    // A stranger counts as 1: a page can take getImageData from another frame and use it on a canvas of its own.
+    const levelOf = ctx => levels.get(ctx) || (known.has(ctx) ? 0 : 1);
+    const canvasLevel = canvas => { const ctx = contextOf.get(canvas); return ctx ? levelOf(ctx) : ctx === null ? 2 : 1; };
+    const raise = (ctx, level) => { if (level > (levels.get(ctx) || 0)) levels.set(ctx, level); };
+
+    // Can this picture hold text or shapes that the browser draws itself?  An SVG can; for a blob: address nobody here knows.
+    function vector(address) {
+      const start = apply(lower, apply(slice, String(address || ''), [0, 2048]), []);
+      return apply(indexOf, start, ['data:image/svg']) === 0 || apply(indexOf, start, ['blob:']) === 0 || (apply(indexOf, start, ['data:']) !== 0 && apply(indexOf, start, ['.svg']) > 0);
+    }
+    function sourceLevel(source) {
+      switch (tag(source)) {
+        case 'HTMLCanvasElement': case 'OffscreenCanvas': return canvasLevel(source);
+        case 'ImageBitmap': return bitmaps.has(source) ? bitmaps.get(source) : bitmapLevel;
+        case 'VideoFrame': return bitmapLevel;
+        case 'HTMLImageElement': return vector(source.currentSrc || source.src) ? 1 : 0;
+        case 'SVGImageElement': return vector(source.href.baseVal) ? 1 : 0;
+        default: return 0;                                 // Blob, ImageData, HTMLVideoElement
       }
-    } catch (e) {}
+    }
+
+    const off = kindOf('OffscreenCanvas', 'OffscreenCanvasRenderingContext2D');
+    const page = kindOf('HTMLCanvasElement', 'CanvasRenderingContext2D');
+    if (page) {
+      const createElement = method(proto('Document'), 'createElementNS'), doc = G.document;
+      const setWidth = descriptor(page.C, 'width').set, setHeight = descriptor(page.C, 'height').set;
+      page.make = (w, h) => { const c = apply(createElement, doc, ['http://www.w3.org/1999/xhtml', 'canvas']); apply(setWidth, c, [w]); apply(setHeight, c, [h]); return c; };
+    }
+    if (off) off.make = (w, h) => new Offscreen(w, h);
+
+    function kindOf(canvasName, contextName) {
+      const C = proto(canvasName), X = proto(contextName);
+      return C && X ? { C, X, getContext: method(C, 'getContext'), width: getter(C, 'width'), height: getter(C, 'height'), canvas: getter(X, 'canvas'),
+        settings: method(X, 'getContextAttributes'), read: method(X, 'getImageData'), write: method(X, 'putImageData'), draw: method(X, 'drawImage'),
+        mix: descriptor(X, 'globalCompositeOperation').set } : null;
+    }
+    const settingsOf = (kind, ctx) => (ctx && kind.settings ? apply(kind.settings, ctx, []) : { __proto__: null });
+    const keeps = set => (set.colorType === 'float16' ? NUMBERS : BYTES);              // a canvas of 16-bit numbers does not round the colours of half-transparent pixels
+
+    // What the encoders get: a copy of the canvas with the noise in it, or null when there is nothing to change.  A canvas that holds a picture from another
+    // site throws here, as it does for the page; the caller then lets the browser's own function say so.  Chrome keeps the copy of a canvas on the graphics card on the
+    // card too, so whoever divides for getImageData also divides for toDataURL.
+    function noisyCopy(kind, canvas) {
+      const level = canvasLevel(canvas);
+      if (!level) return null;
+      const w = apply(kind.width, canvas, []), h = apply(kind.height, canvas, []);
+      if (!(w > 0 && h > 0)) return null;
+      const set = settingsOf(kind, contextOf.get(canvas)), space = set.colorSpace || 'srgb';
+      const copy = kind.make(w, h);
+      const ctx = apply(kind.getContext, copy, ['2d', { __proto__: null, alpha: set.alpha !== false, colorSpace: space, colorType: set.colorType || 'unorm8', willReadFrequently: true }]);
+      apply(kind.draw, ctx, [canvas, 0, 0]);
+      const image = apply(kind.read, ctx, [0, 0, w, h]), soft = keeps(set), hits = alter(apply(pixels, image, []), w, h, 0, 0, 0, 0, soft, level === 2);
+      if (!hits.length) return null;
+      if (soft === BYTES) {
+        const d = apply(pixels, image, []);
+        let glass = false;
+        for (let i = 3; i < d.length && !glass; i += 4) glass = d[i] !== 0 && d[i] !== 255;
+        if (glass) swap(kind, ctx, d, w, hits, space); else apply(kind.write, ctx, [image, 0, 0]);
+      } else for (let i = 0; i < hits.length; i++) { const p = hits[i] >> 2; apply(kind.write, ctx, [image, 0, 0, p % w, p / w | 0, 1, 1]); }       // the other pixels keep their 16 bits
+      return copy;
+    }
+
+    // Puts the changed pixels of a picture with half-transparent ones into a canvas and leaves all others as they are kept.  Writing the whole picture would multiply every
+    // colour once more, and not every colour that a graphics card has divided comes back as it was.  So holes are cut where a pixel changes, and the new ones added there.
+    function swap(kind, ctx, d, w, hits, space) {
+      let left = w, right = 0;
+      for (let i = 0; i < hits.length; i++) { const x = (hits[i] >> 2) % w; if (x < left) left = x; if (x > right) right = x; }
+      const top = (hits[0] >> 2) / w | 0, wide = right - left + 1, high = ((hits[hits.length - 1] >> 2) / w | 0) - top + 1;
+      const sheet = kind.make(wide, high), on = apply(kind.getContext, sheet, ['2d', { __proto__: null, colorSpace: space, willReadFrequently: true }]);
+      for (const step of ['destination-out', 'lighter']) {
+        const part = new ImageDataOf(wide, high, { __proto__: null, colorSpace: space }), to = apply(pixels, part, []);
+        for (let i = 0; i < hits.length; i++) {
+          const o = hits[i], p = o >> 2, t = (((p / w | 0) - top) * wide + p % w - left) * 4;
+          if (step === 'lighter') for (let c = 0; c < 4; c++) to[t + c] = d[o + c]; else to[t + 3] = 255;
+        }
+        apply(kind.write, on, [part, 0, 0]);
+        apply(kind.mix, ctx, [step]);
+        apply(kind.draw, ctx, [sheet, left, top]);
+      }
+    }
+
+    // The block that getImageData(x, y, w, h) returned, with the noise in it.
+    function noisyBlock(kind, ctx, answer, args, slow) {
+      const canvas = apply(kind.canvas, ctx, []), w = apply(dataWidth, answer, []), h = apply(dataHeight, answer, []), out = apply(pixels, answer, []);
+      let x = args[0] | 0, y = args[1] | 0;                                // a negative size is legal: the block then lies on the other side of the point
+      if ((args[2] | 0) < 0) x += args[2] | 0;
+      if ((args[3] | 0) < 0) y += args[3] | 0;
+      const set = settingsOf(kind, ctx), soft = keeps(set);
+      const asStored = tag(out) === 'Uint8ClampedArray' && apply(dataSpace, answer, []) === (set.colorSpace || 'srgb');
+      if (asStored && x === 0 && y === 0 && w === apply(kind.width, canvas, []) && h === apply(kind.height, canvas, [])) { alter(out, w, h, 0, 0, 0, 0, soft, slow); return; }
+      // Part of a canvas: a few more pixels on every side are needed to decide at its edges.
+      const wide = w + 2 * RIM, d = apply(pixels, apply(kind.read, ctx, [x - RIM, y - RIM, wide, h + 2 * RIM]), []), was = asStored ? null : [];
+      const hits = alter(d, wide, h + 2 * RIM, x - RIM, y - RIM, RIM, 0, soft, slow, was);
+      const full = tag(out) === 'Uint8ClampedArray' ? 1 : 255;             // numbers from 0 to 1 when the page asked for them
+      for (let i = 0; i < hits.length; i++) {
+        const o = hits[i], t = inner(o, wide, w);
+        for (let c = 0; c < 4; c++) out[t + c] = asStored ? d[o + c] : out[t + c] + (d[o + c] - was[i * 4 + c]) / full;
+      }
+    }
+
+    for (const kind of [page, off]) {
+      if (!kind) continue;
+      hook(kind.C, 'getContext', (original, self, args) => {
+        const ctx = apply(original, self, args);
+        if (ctx && !contextOf.has(self)) {
+          let flat = true;
+          try { apply(kind.canvas, ctx, []); } catch (e) { flat = false; }         // only a 2D context has this getter
+          contextOf.set(self, flat ? ctx : null);
+          if (flat) known.add(ctx);
+        }
+        return ctx;
+      });
+      for (const name of ['fillText', 'strokeText', 'fill', 'stroke']) {
+        hook(kind.X, name, (original, self, args) => { const answer = apply(original, self, args); if (!levels.has(self)) levels.set(self, 1); return answer; });
+      }
+      hook(kind.X, 'drawImage', (original, self, args) => {
+        const answer = apply(original, self, args);
+        try { raise(self, sourceLevel(args[0])); } catch (e) { fail(e); }
+        return answer;
+      });
+      hook(kind.X, 'getImageData', (original, self, args) => {
+        for (let i = 0; i < 4 && i < args.length; i++) args[i] = plain(args[i]);
+        const answer = apply(original, self, args);
+        const level = levelOf(self);
+        if (level) { try { noisyBlock(kind, self, answer, args, level === 2); } catch (e) { fail(e); } }
+        return answer;
+      });
+      for (const name of ['toDataURL', 'toBlob', 'convertToBlob']) {
+        hook(kind.C, name, (original, self, args) => {
+          let copy = null;
+          try { copy = noisyCopy(kind, self); } catch (e) {}                 // the browser's own function says what is wrong
+          const answer = apply(original, copy || self, args);
+          if (name === 'convertToBlob') apply(then, answer, [() => {}, scrub]);                // its errors come inside a promise
+          return answer;
+        });
+      }
+    }
+    if (off) {
+      hook(off.C, 'transferToImageBitmap', (original, self, args) => { const answer = apply(original, self, args); bitmaps.set(answer, canvasLevel(self)); return answer; });
+    }
+    let owner = G;                          // a window has createImageBitmap itself, a worker inherits it
+    while (owner && !descriptor(owner, 'createImageBitmap')) owner = protoOf(owner);
+    hook(owner, 'createImageBitmap', (original, self, args) => {
+      const answer = apply(original, self, args), source = args[0];
+      let level = bitmapLevel;
+      try { level = sourceLevel(source); } catch (e) {}
+      apply(then, answer, [bitmap => { bitmaps.set(bitmap, level); }, scrub]);              // runs before anything the page attaches to the promise
+      return answer;
+    });
+  }
+  // <<< shared with workers
+
+  Object.assign(METHOD, {
+    toDataURL: f => ({ toDataURL/*far*/(...args) { return f(this, args); } }).toDataURL,
+    toBlob: f => ({ toBlob/*far*/(...args) { return f(this, args); } }).toBlob,
+    getChannelData: f => ({ getChannelData/*far*/(...args) { return f(this, args); } }).getChannelData,
+    copyFromChannel: f => ({ copyFromChannel/*far*/(...args) { return f(this, args); } }).copyFromChannel,
+    copyToChannel: f => ({ copyToChannel/*far*/(...args) { return f(this, args); } }).copyToChannel,
+    getFloatFrequencyData: f => ({ getFloatFrequencyData/*far*/(...args) { return f(this, args); } }).getFloatFrequencyData,
+    getHighEntropyValues: f => ({ getHighEntropyValues/*far*/(...args) { return f(this, args); } }).getHighEntropyValues,       // without DevTools
+    toJSON: f => ({ toJSON/*far*/(...args) { return f(this, args); } }).toJSON,                                                 // without DevTools
+    resolvedOptions: f => ({ resolvedOptions/*far*/(...args) { return f(this, args); } }).resolvedOptions,                      // without DevTools
+    getTimezoneOffset: f => ({ getTimezoneOffset/*far*/(...args) { return f(this, args); } }).getTimezoneOffset,                // without DevTools
+    createObjectURL: f => ({ createObjectURL/*far*/(...args) { return f(this, args); } }).createObjectURL                       // without DevTools
+  });
+  Object.assign(GETTER, {
+    width: f => getterIn({ get width/*far*/() { return f(this); } }, 'width'),
+    height: f => getterIn({ get height/*far*/() { return f(this); } }, 'height'),
+    availWidth: f => getterIn({ get availWidth/*far*/() { return f(this); } }, 'availWidth'),
+    availHeight: f => getterIn({ get availHeight/*far*/() { return f(this); } }, 'availHeight'),
+    availLeft: f => getterIn({ get availLeft/*far*/() { return f(this); } }, 'availLeft'),
+    availTop: f => getterIn({ get availTop/*far*/() { return f(this); } }, 'availTop'),
+    colorDepth: f => getterIn({ get colorDepth/*far*/() { return f(this); } }, 'colorDepth'),
+    pixelDepth: f => getterIn({ get pixelDepth/*far*/() { return f(this); } }, 'pixelDepth'),
+    type: f => getterIn({ get type/*far*/() { return f(this); } }, 'type'),
+    angle: f => getterIn({ get angle/*far*/() { return f(this); } }, 'angle'),
+    level: f => getterIn({ get level/*far*/() { return f(this); } }, 'level'),
+    charging: f => getterIn({ get charging/*far*/() { return f(this); } }, 'charging'),
+    chargingTime: f => getterIn({ get chargingTime/*far*/() { return f(this); } }, 'chargingTime'),
+    dischargingTime: f => getterIn({ get dischargingTime/*far*/() { return f(this); } }, 'dischargingTime'),
+    contentWindow: f => getterIn({ get contentWindow/*far*/() { return f(this); } }, 'contentWindow'),
+    contentDocument: f => getterIn({ get contentDocument/*far*/() { return f(this); } }, 'contentDocument'),
+    brands: f => getterIn({ get brands/*far*/() { return f(this); } }, 'brands'),                               // without DevTools
+    mobile: f => getterIn({ get mobile/*far*/() { return f(this); } }, 'mobile')                                // without DevTools
+  });
+
+  // A number that belongs to this profile and this purpose.
+  function seedHash(purpose) {
+    const text = (cfg.seedKey || cfg.profileId || 'default') + '_' + purpose;
+    let h = 0;
+    for (let i = 0; i < text.length; i++) h = ((h << 5) - h + text.charCodeAt(i)) | 0;
+    return Math.abs(h);
   }
 
-  hookCanvasWindow(window);
-
-  // ---- Frames that cannot run this script themselves ------------------------------------------------------------------------
-  // The browser injects this script into every frame, except into a same-origin frame whose sandbox forbids scripts
-  // (<iframe sandbox="allow-same-origin">).  BrowserLeaks' canvas test draws in exactly such a frame (iframe.contentDocument
-  // .createElement('canvas')), so it got the browser's own, un-noised canvas - the same signature in every profile - and the same
-  // trick would show the real GPU through WebGL.  A page can still reach that frame's window through iframe.contentWindow /
-  // contentDocument, and a parent may run code in a script-less same-origin frame, so when the page does, this whole script
-  // runs once inside that window too (with the same settings).  Frames that are not sandboxed that way got the script from the
-  // browser already and are left alone, so nothing is applied twice.
-  try {
-    const frameSrc = nativeFnToString.call(ghostMain);
-    const seenRealms = new WeakSet();                       // one key per JavaScript realm: it changes when a frame navigates
-    const scriptless = f => { try { return f.hasAttribute('sandbox') && !f.sandbox.contains('allow-scripts'); } catch (e) { return false; } };
-    const iframeProto = window.HTMLIFrameElement && window.HTMLIFrameElement.prototype;
-    const cwDesc = iframeProto && Object.getOwnPropertyDescriptor(iframeProto, 'contentWindow');
-    const cdDesc = iframeProto && Object.getOwnPropertyDescriptor(iframeProto, 'contentDocument');
-    const adopt = f => {
-      try {
-        if (!f || !scriptless(f)) return;
-        const w = Reflect.apply(cwDesc.get, f, []);
-        const key = w && w.Function && w.Function.prototype;
-        if (!key || seenRealms.has(key)) return;
-        seenRealms.add(key);
-        try {
-          w.__ghost_tmp_cfg__ = Object.assign({}, cfg);
-          w.eval('(' + frameSrc + ')()');
-        } catch (e) {
-          // a strict page policy can forbid eval inside the frame: at least the canvas is covered without it
-          try { delete w.__ghost_tmp_cfg__; } catch (e2) {}
-          installToString(w);
-          hookCanvasWindow(w);
-        }
-      } catch (e) {}
-    };
-    const hookFrameGetter = (name, desc) => {
-      if (!desc || !desc.get) return;
-      const original = desc.get;
-      let patched = function () { adopt(this); return Reflect.apply(original, this, []); };
-      patched = makeNative(patched, 'get ' + name);
-      Object.defineProperty(iframeProto, name, { get: patched, set: desc.set, enumerable: desc.enumerable, configurable: desc.configurable });
-    };
-    if (cwDesc && cdDesc) {
-      hookFrameGetter('contentWindow', cwDesc);
-      hookFrameGetter('contentDocument', cdDesc);
-      // a frame that navigates gets a new realm: cover it before the page's own load handler can use it
-      window.addEventListener('load', ev => { try { if (ev.target && ev.target.nodeName === 'IFRAME') adopt(ev.target); } catch (e) {} }, true);
-      // ...and a frame added to the page is covered as soon as it exists, so window.frames[i] / window[i] work too once the adding script yields
-      new MutationObserver(list => {
-        try { for (const m of list) for (const n of m.addedNodes) { if (n.nodeName === 'IFRAME') adopt(n); else if (n.querySelectorAll) for (const f of n.querySelectorAll('iframe[sandbox]')) adopt(f); } } catch (e) {}
-      }).observe(document, { childList: true, subtree: true });
-    }
-  } catch (e) {}
-
-  // ==========================================
-  // 6. (removed) measureText width offset
-  // ==========================================
-  // The tiny offset was applied through an own accessor on every TextMetrics object (a property real browsers do not have),
-  // left the bounding-box values untouched so width disagreed with them, and was not applied in workers.  Text metrics are
-  // now the browser's own in every context; canvas text pixels are still covered by the pixel noise above.
-
-  // ==========================================
-  // 7. AUDIOCONTEXT FINGERPRINT NOISE (AudioBuffer)
-  // ==========================================
-  // The noise is added to a channel exactly once, at positions that depend only on the sample index, so reading the
-  // same buffer twice, through getChannelData or copyFromChannel, from any offset, always shows the same samples.
-  // (The old code added it again on every call, so the data drifted with each read.)
-  try {
-    const audioPhase = seedHash('audio') % 100;
-    const origGetChannelData = AudioBuffer.prototype.getChannelData;
-    const origCopyFromChannel = AudioBuffer.prototype.copyFromChannel;
-    const audioState = new WeakMap();       // AudioBuffer -> { channel: 'fresh' | 'silent' | 'noisy' }
-    function channelState(buf, ch, data) {
-      let m = audioState.get(buf);
-      if (!m) { m = Object.create(null); audioState.set(buf, m); }
-      if (!m[ch]) {
-        let silent = true;
-        const lim = Math.min(data.length, 500);
-        for (let i = 0; i < lim; i++) { if (Math.abs(data[i]) > 1e-6) { silent = false; break; } }
-        m[ch] = silent ? 'silent' : 'fresh';
-      }
-      return m;
-    }
-    let patchedGetChannelData = function(channel) {
-      const data = origGetChannelData.apply(this, arguments);
-      try {
-        if (data && data.length) {
-          const m = channelState(this, channel, data);
-          if (m[channel] === 'fresh') {
-            // exact zeros stay zeros: the start of a rendered signal is silent in the browser's own output, and a tiny value
-            // there is something no real browser produces
-            for (let i = audioPhase; i < data.length; i += 100) if (data[i] !== 0) data[i] = data[i] + audioNoise;
-            m[channel] = 'noisy';
-          }
-        }
-      } catch (e) {}
-      return data;
-    };
-    AudioBuffer.prototype.getChannelData = makeNative(patchedGetChannelData, 'getChannelData');
-
-    // A buffer the page fills itself (copyToChannel) holds the page's own samples, not rendered audio: they must read back exactly.
-    // (CreepJS writes a value this way and sees any difference as proof that the audio is tampered with.)
-    const origCopyToChannel = AudioBuffer.prototype.copyToChannel;
-    if (origCopyToChannel) {
-      let patchedCopyTo = function(source, channelNumber, bufferOffset) {
-        const r = origCopyToChannel.apply(this, arguments);
-        try {
-          let m = audioState.get(this);
-          if (!m) { m = Object.create(null); audioState.set(this, m); }
-          if (!m[channelNumber]) m[channelNumber] = 'silent';       // 'silent' = never touched by the noise
-        } catch (e) {}
-        return r;
-      };
-      AudioBuffer.prototype.copyToChannel = makeNative(patchedCopyTo, 'copyToChannel');
-    }
-
-    if (origCopyFromChannel) {
-      let patchedCopy = function(destination, channelNumber, startInChannel) {
-        origCopyFromChannel.apply(this, arguments);
-        try {
-          if (destination && destination.length) {
-            const src = origGetChannelData.call(this, channelNumber);
-            const m = channelState(this, channelNumber, src);
-            if (m[channelNumber] === 'fresh') {          // a channel already noised in place needs nothing more
-              const start = startInChannel >>> 0;
-              let i = (audioPhase - (start % 100) + 100) % 100;
-              for (; i < destination.length && start + i < src.length; i += 100) if (destination[i] !== 0) destination[i] = destination[i] + audioNoise;
-            }
-          }
-        } catch (e) {}
-      };
-      AudioBuffer.prototype.copyFromChannel = makeNative(patchedCopy, 'copyFromChannel');
-    }
-  } catch (e) {}
-
-  // ==========================================
-  // 8. (removed) speech voices
-  // ==========================================
-  // The invented voice list is gone: on Windows the browser's own voices are the right answer in every context.
-
-  // ==========================================
-  // 10. BATTERY STATUS API
-  // ==========================================
-  // Fix 21.  The browser's own BatteryManager stays as it is: only the four state getters on BatteryManager.prototype (where the
-  // browser keeps them) report another state.  So `getBattery()` is the browser's function, `instanceof BatteryManager` is true, the
-  // object has no own keys, the events are the browser's, and a foreign receiver gets the browser's "Illegal invocation" (normalizeApi
-  // wraps these getters like the Navigator ones).  Until fix 20 a plain object replaced it: not a BatteryManager, 11 own keys, and a
-  // discharging battery with the same time left in every profile, on one that claims a desktop.
-  //   desktop-class claim   what Chrome on Windows prints on a PC without a battery: level 1, charging, 0, Infinity
-  //   laptop-class claim    one steady state per profile: on AC and full (level 1, charging, 0, Infinity), on AC and charging (Windows
-  //                         gives no charging time: Infinity), or on battery with a time left that fits the level (whole seconds)
-  try {
-    if (typeof BatteryManager === 'function' && BatteryManager.prototype) {
-      const batState = (function () {
-        const full = { level: 1, charging: true, chargingTime: 0, dischargingTime: Infinity };
-        if (cfg.machineClass !== 'laptop') return full;
-        const roll = seedHash('batstate') % 100;
-        if (roll < 35) return full;
-        const level = ((seedHash('bat') % 85) + 12) / 100;                   // 12 - 96 %, a whole percent like Windows reports it
-        if (roll < 55) return { level: level, charging: true, chargingTime: Infinity, dischargingTime: Infinity };
-        const hours = 3.5 + (seedHash('bathours') % 56) / 10;                // 3.5 - 9.0 hours of battery at a full charge
-        const drain = 0.92 + (seedHash('batdrain') % 17) / 100;              // how hard this profile's imaginary laptop works
-        return { level: level, charging: false, chargingTime: Infinity, dischargingTime: Math.round(level * hours * 3600 * drain) };
-      })();
-      for (const p of ['level', 'charging', 'chargingTime', 'dischargingTime']) {
-        try {
-          const d = Object.getOwnPropertyDescriptor(BatteryManager.prototype, p);
-          if (!d || typeof d.get !== 'function') continue;
-          const v = batState[p];
-          let getter = function () { return v; };
-          getter = makeNative(getter, 'get ' + p);
-          Object.defineProperty(BatteryManager.prototype, p, { get: getter, set: d.set, configurable: d.configurable, enumerable: d.enumerable });
-        } catch (e) {}
-      }
-    }
-  } catch (e) {}
-
-  // ==========================================
-  // 11. NAVIGATOR PLUGINS & MIMETYPES SPOOFING
-  // ==========================================
-  try {
-    function buildPluginsAndMimes() {
-      const pluginsData = [
-        { name: 'PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
-        { name: 'Chrome PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
-        { name: 'Chromium PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
-        { name: 'Microsoft Edge PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
-        { name: 'WebKit built-in PDF', filename: 'internal-pdf-viewer', description: 'Portable Document Format' }
-      ];
-
-      const mimesData = [
-        { type: 'application/pdf', suffixes: 'pdf', description: 'Portable Document Format' },
-        { type: 'text/pdf', suffixes: 'pdf', description: 'Portable Document Format' }
-      ];
-
-      const pArr = Object.create(PluginArray.prototype);
-      const mArr = Object.create(MimeTypeArray.prototype);
-
-      const mimeObjs = mimesData.map(m => {
-        const obj = Object.create(MimeType.prototype);
-        Object.defineProperty(obj, 'type', { value: m.type, enumerable: true, configurable: true });
-        Object.defineProperty(obj, 'suffixes', { value: m.suffixes, enumerable: true, configurable: true });
-        Object.defineProperty(obj, 'description', { value: m.description, enumerable: true, configurable: true });
-        Object.defineProperty(obj, Symbol.toStringTag, { value: 'MimeType' });
-        return obj;
-      });
-
-      const pluginObjs = pluginsData.map(p => {
-        const obj = Object.create(Plugin.prototype);
-        // On a real Plugin only the numbered MimeType entries are enumerable (a page that lists Object.values(plugin) must
-        // get MimeType objects); name, filename, description, length, the named entries and the methods are not.
-        const hidden = (k, v) => Object.defineProperty(obj, k, { value: v, enumerable: false, configurable: true, writable: true });
-        hidden('name', p.name);
-        hidden('filename', p.filename);
-        hidden('description', p.description);
-        hidden('length', mimeObjs.length);
-        Object.defineProperty(obj, Symbol.toStringTag, { value: 'Plugin' });
-
-        mimeObjs.forEach((m, mIdx) => {
-          Object.defineProperty(obj, mIdx, { value: m, enumerable: true, configurable: true, writable: true });
-          hidden(m.type, m);
-        });
-
-        hidden('item', makeNative(function(i) { return this[i] || null; }, 'item'));
-        hidden('namedItem', makeNative(function(name) { return this[name] || null; }, 'namedItem'));
-        return obj;
-      });
-
-      // Point each mimeType's enabledPlugin to the primary PDF Viewer plugin
-      mimeObjs.forEach(m => {
-        Object.defineProperty(m, 'enabledPlugin', { value: pluginObjs[0], enumerable: true, configurable: true });
-      });
-
-      pluginObjs.forEach((p, idx) => {
-        pArr[idx] = p;
-        pArr[p.name] = p;
-      });
-      Object.defineProperty(pArr, 'length', { value: pluginObjs.length });
-      pArr.item = makeNative(function(i) { return this[i] || null; }, 'item');
-      pArr.namedItem = makeNative(function(name) { return this[name] || null; }, 'namedItem');
-      pArr.refresh = makeNative(function() {}, 'refresh');
-      Object.defineProperty(pArr, Symbol.toStringTag, { value: 'PluginArray' });
-
-      mimeObjs.forEach((m, idx) => {
-        mArr[idx] = m;
-        mArr[m.type] = m;
-      });
-      Object.defineProperty(mArr, 'length', { value: mimeObjs.length });
-      mArr.item = makeNative(function(i) { return this[i] || null; }, 'item');
-      mArr.namedItem = makeNative(function(name) { return this[name] || null; }, 'namedItem');
-      Object.defineProperty(mArr, Symbol.toStringTag, { value: 'MimeTypeArray' });
-
-      return { pluginArr: pArr, mimeArr: mArr };
-    }
-
-    // The browser already lists its built-in PDF viewer the way Chrome does (five plugins, two MIME types), with real
-    // PluginArray / Plugin / MimeType objects.  Those are used as they are; the stand-ins below exist only for an engine
-    // that reports none.
-    let nativeListOk = false;
-    try {
-      nativeListOk = navigator.plugins.length > 0 && navigator.mimeTypes.length > 0 &&
-        Object.getPrototypeOf(navigator.plugins) === PluginArray.prototype &&
-        Object.getPrototypeOf(navigator.plugins[0]) === Plugin.prototype &&
-        Object.getPrototypeOf(navigator.mimeTypes[0]) === MimeType.prototype &&
-        navigator.mimeTypes['application/pdf'] !== undefined;
-    } catch (e) {}
-    const { pluginArr, mimeArr } = nativeListOk ? { pluginArr: null, mimeArr: null } : buildPluginsAndMimes();
-
-    if (!nativeListOk && window.Navigator && window.Navigator.prototype) {
-      let getPlugins = function() { return pluginArr; };
-      getPlugins = makeNative(getPlugins, 'get plugins');
-      Object.defineProperty(window.Navigator.prototype, 'plugins', {
-        get: getPlugins,
-        configurable: true,
-        enumerable: true
-      });
-
-      let getMimes = function() { return mimeArr; };
-      getMimes = makeNative(getMimes, 'get mimeTypes');
-      Object.defineProperty(window.Navigator.prototype, 'mimeTypes', {
-        get: getMimes,
-        configurable: true,
-        enumerable: true
-      });
-    }
-    if (navigator.hasOwnProperty('plugins')) {
-      delete navigator.plugins;
-    }
-    if (navigator.hasOwnProperty('mimeTypes')) {
-      delete navigator.mimeTypes;
-    }
-
-    // Permissions.query('notifications'), Notification.permission and requestPermission are the browser's own (fix 23).  The stand-ins that used
-    // to be here covered a quirk of headless Chrome, and a page could tell them apart: the answer came before every other permission, the
-    // object had six own keys, its native getter threw "Illegal invocation", and plain http pages got 'default' where Chrome says 'denied'.
-  } catch (e) {}
-
-  // ==========================================
-  // 12. WEBGL READPIXELS NOISE
-  // ==========================================
-  // Same pixel function as the 2D canvas, with positions mapped to top-left coordinates, so readPixels and toDataURL of one
-  // WebGL canvas describe the same noisy picture.  Flat results (a cleared colour) are returned exactly as rendered.
-  try {
-    const noiseReadPixels = (gl, args) => {
-      // readPixels(x, y, width, height, format, type, pixels[, dstOffset])
-      const x = args[0] | 0, y = args[1] | 0, w = args[2] | 0, h = args[3] | 0, pixels = args[6];
-      if (args[4] !== 6408 || args[5] !== 5121) return;                           // RGBA / UNSIGNED_BYTE only
-      if (!(pixels instanceof Uint8Array || pixels instanceof Uint8ClampedArray)) return;
-      if (w <= 0 || h <= 0 || w * h < MIN_NOISE_PIXELS) return;
-      const off = args.length > 7 ? (args[7] >>> 0) : 0;
-      const view = pixels.subarray(off, off + w * h * 4);
-      if (view.length < w * h * 4 || !isRichPixels(view, w)) return;
-      noiseRegion(view, x, y, w, h, gl.drawingBufferHeight | 0);
-    };
-    const patchReadPixels = (proto) => {
-      const orig = proto.readPixels;
-      if (typeof orig !== 'function') return;
-      let patched = function() {
-        const res = orig.apply(this, arguments);
-        try { noiseReadPixels(this, arguments); } catch (e) {}
-        return res;
-      };
-      proto.readPixels = makeNative(patched, 'readPixels');
-    };
-    patchReadPixels(WebGLRenderingContext.prototype);
-    if (window.WebGL2RenderingContext) patchReadPixels(WebGL2RenderingContext.prototype);
-  } catch (e) {}
-
-  // ==========================================
-  // 13. TIMEZONE & LOCALE SPOOFING
-  // ==========================================
-  const tzLegacyMap = {
-    'Asia/Calcutta': 'Asia/Kolkata',
-    'Asia/Katmandu': 'Asia/Kathmandu',
-    'Asia/Saigon': 'Asia/Ho_Chi_Minh',
-    'US/Eastern': 'America/New_York',
-    'US/Central': 'America/Chicago',
-    'US/Mountain': 'America/Denver',
-    'US/Pacific': 'America/Los_Angeles'
+  const same = (a, b) => {
+    if (!Array.isArray(b)) return a === b;
+    if (!Array.isArray(a) || a.length !== b.length) return false;
+    for (let i = 0; i < b.length; i++) if (a[i] !== b[i]) return false;
+    return true;
   };
 
-  let tzPatchNeeded = false;
-  try {
-    const targetLoc = (cfg.locale && cfg.locale.trim()) || userLang;
-    const targetTz = (cfg.timezone && cfg.timezone.trim()) || '';
-    const canonTz = (z) => tzLegacyMap[z] || z;
-
-    // With the DevTools supervisor the browser already runs on the profile's timezone and locale natively; then nothing needs patching.
-    let nativeTz = '', nativeLoc = '';
-    try { const ro = new Intl.DateTimeFormat().resolvedOptions(); nativeTz = ro.timeZone; nativeLoc = ro.locale; } catch (e) {}
-    const tzIsNative = !targetTz || canonTz(nativeTz) === canonTz(targetTz);
-    const locIsNative = !targetLoc || nativeLoc === targetLoc;
-    tzPatchNeeded = !tzIsNative;
-
-    if (!tzIsNative || !locIsNative) {
-      const intlConstructors = [
-        Intl.DateTimeFormat,
-        Intl.NumberFormat,
-        Intl.Collator,
-        Intl.PluralRules,
-        Intl.RelativeTimeFormat,
-        Intl.ListFormat,
-        Intl.Segmenter,
-        Intl.DisplayNames
-      ].filter(Boolean);
-
-      for (const ctor of intlConstructors) {
-        if (ctor && ctor.prototype && ctor.prototype.resolvedOptions) {
-          const origRes = ctor.prototype.resolvedOptions;
-          const patchedRes = function() {
-            const res = origRes.apply(this, arguments);
-            if (res) {
-              // only replace the browser's own default - an explicitly requested locale / zone is reported as asked
-              if (!locIsNative && res.locale === nativeLoc) res.locale = targetLoc;
-              if (!tzIsNative && ctor === Intl.DateTimeFormat && 'timeZone' in res && res.timeZone === nativeTz) {
-                res.timeZone = targetTz;
-              }
-            }
-            return res;
-          };
-          ctor.prototype.resolvedOptions = makeNative(patchedRes, 'resolvedOptions');
-        }
-      }
-    }
-  } catch (e) {}
-
-  if (cfg.timezone && cfg.timezone.trim()) {
-    try {
-      const targetTz = cfg.timezone.trim();
-      if (tzPatchNeeded) {
-        const origGetTimezoneOffset = Date.prototype.getTimezoneOffset;
-        const tzFormatter = new Intl.DateTimeFormat('en-US', { timeZone: targetTz, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' });
-        const origGetTime = Date.prototype.getTime;
-        const patchedGetTimezoneOffset = function() {
-          const t = Reflect.apply(origGetTimezoneOffset, this, arguments);   // keeps the native brand check / NaN handling
-          try {
-            const ms = Reflect.apply(origGetTime, this, []);
-            if (isNaN(ms)) return t;
-            const sec = Math.floor(ms / 1000) * 1000;
-            const parts = {};
-            for (const p of tzFormatter.formatToParts(new Date(sec))) parts[p.type] = p.value;
-            const wall = Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour % 24, +parts.minute, +parts.second);
-            const diff = Math.round((sec - wall) / 60000);
-            if (!isNaN(diff)) return diff;
-          } catch(e) {}
-          return t;
-        };
-        Date.prototype.getTimezoneOffset = makeNative(patchedGetTimezoneOffset, 'getTimezoneOffset');
-      }
-    } catch (e) {}
+  function coverNavigator(W) {
+    const P = W.Navigator.prototype, languages = cfg.languages && cfg.languages.length ? Object.freeze(cfg.languages.slice()) : undefined;
+    const claim = {
+      platform: 'Win32',                                      // GhostCore is Windows only: no profile claims anything else
+      hardwareConcurrency: cfg.cpuCores,                      // stealth_engine.py has turned both numbers into what a browser on this PC may report
+      deviceMemory: cfg.memoryGb,
+      userAgent: cfg.userAgent || undefined,
+      appVersion: cfg.userAgent ? cfg.userAgent.replace(/^Mozilla\//, '') : undefined,
+      vendor: 'Google Inc.',
+      languages,
+      language: languages && languages[0]
+    };
+    for (const key in claim) if (claim[key] !== undefined && !same(W.navigator[key], claim[key])) fixedGetter(P, key, claim[key]);
   }
 
-  if (cfg.locale || cfg.acceptLanguage) {
-    try {
-      const userLang = cfg.locale || 'en-US';
-      const userLangs = cfg.acceptLanguage ? cfg.acceptLanguage.split(',').map(l => l.split(';')[0].trim()) : [userLang, 'en'];
-      
-      let getLang = function() { return userLang; };
-      getLang = makeNative(getLang, 'get language');
-      Object.defineProperty(Navigator.prototype, 'language', { get: getLang, configurable: true, enumerable: true });
-
-      let getLangs = function() { return Object.freeze(userLangs); };
-      getLangs = makeNative(getLangs, 'get languages');
-      Object.defineProperty(Navigator.prototype, 'languages', { get: getLangs, configurable: true, enumerable: true });
-
-      if (navigator.hasOwnProperty('language')) delete navigator.language;
-      if (navigator.hasOwnProperty('languages')) delete navigator.languages;
-    } catch (e) {}
+  // navigator.userAgentData.  The brand list is made once, in Python, with Chromium's own algorithm (client_hints.py).  DevTools installs it natively; this
+  // stands in when it did not, with the same list.
+  function coverClientHints(W) {
+    const P = W.NavigatorUAData && W.NavigatorUAData.prototype, now = P && W.navigator.userAgentData;
+    if (!now || !cfg.uaBrands || !cfg.uaBrands.length) return;
+    const text = list => list.map(b => b.brand + '/' + b.version).join();
+    if (now.platform === 'Windows' && now.mobile === false && text(now.brands) === text(cfg.uaBrands)) return;
+    const copy = list => list.map(b => ({ brand: b.brand, version: b.version }));
+    const brands = Object.freeze(copy(cfg.uaBrands).map(Object.freeze));
+    const answers = { architecture: 'x86', bitness: '64', brands, fullVersionList: copy(cfg.uaFullVersionList || []), mobile: false, model: '', platform: 'Windows',
+      platformVersion: cfg.uaPlatformVersion || '10.0.0', uaFullVersion: cfg.chromeFullVersion || cfg.chromeMajorVersion + '.0.0.0', wow64: false };
+    const put = given => { for (const key in given) if (key in answers) given[key] = answers[key]; return given; };
+    fixedGetter(P, 'brands', brands);
+    fixedGetter(P, 'mobile', false);
+    fixedGetter(P, 'platform', 'Windows');
+    hook(P, 'getHighEntropyValues', (original, self, args) => apply(then, apply(original, self, args), [put]));
+    hook(P, 'toJSON', (original, self, args) => put(apply(original, self, args)));
   }
 
-  // ==========================================
-  // 14. WEBRTC
-  // ==========================================
-  // Only the mode "Disabled" acts here.  "Engine" and "Chrome" are native settings (the launch policy, see profile_rules.webrtc_policy):
-  // nothing is injected for them, so RTCPeerConnection stays the browser's own function.  (An earlier "Proxy IP" block that wrapped the
-  // constructor never ran - it reassigned a const - and was removed in fix 14.)
-  // "Disabled" removes the whole WebRTC family of global names (RTCPeerConnection, RTCSessionDescription, RTCIceCandidate, RTCDataChannel ...,
-  // webkitRTCPeerConnection): a browser without WebRTC has none of them.  Fix 16 only set the two constructors to undefined, so
-  // 'RTCPeerConnection' in window stayed true and the other constructors stayed functions - a page could tell WebRTC had been switched off
-  // afterwards.  The names are found by pattern, so the list follows the browser's own; the worker shim does the same inside workers.
-  try {
-    if (cfg.webrtc === 'Disabled') {
-      Object.getOwnPropertyNames(window).forEach(function (n) {
-        if (/^(webkitRTC|RTC)/.test(n)) { try { delete window[n]; } catch (e) {} }
+  function coverScreen(W) {
+    const w = cfg.width, h = cfg.height;
+    if (!w || !h) return;
+    const P = W.Screen.prototype;
+    const claim = { width: w, height: h, availWidth: w - (cfg.availInsetW || 0), availHeight: h - (cfg.availInsetH === undefined ? 48 : cfg.availInsetH),
+      colorDepth: 24, pixelDepth: 24, availLeft: 0, availTop: 0 };
+    for (const key in claim) fixedGetter(P, key, claim[key]);
+    const O = W.ScreenOrientation && W.ScreenOrientation.prototype, way = w >= h ? 'landscape-primary' : 'portrait-primary';
+    if (O && W.screen.orientation.type !== way) { fixedGetter(O, 'type', way); fixedGetter(O, 'angle', 0); }
+  }
+
+  // Audio.  Two machines calculate a sound differently in the last digits.  A few samples get their last bits from the profile, chosen by position: reading the same
+  // sound twice, through either function, in any frame, gives the same samples.  Silence stays exact (no machine makes noise there), and so do samples the page wrote.
+  function coverAudio(W) {
+    const P = W.AudioBuffer && W.AudioBuffer.prototype;
+    if (!P || !cfg.audioNoise) return;
+    const read = descriptor(P, 'getChannelData').value;
+    const step = 20, phase = seedHash('audio') % step, salt = seedHash('audiobits') ^ (cfg.canvasSalt | 0), BITS = 0xFF;
+    const exact = weakMap();                                   // AudioBuffer -> channels that hold the page's own samples
+    const mark = (buffer, channel) => { if (!exact.has(buffer)) exact.set(buffer, { __proto__: null }); exact.get(buffer)[channel] = true; };
+    const settle = (buffer, channel) => {
+      const own = exact.get(buffer);
+      if (own && own[channel]) return;
+      const d = apply(read, buffer, [channel]);
+      let i = 0;
+      while (i < d.length && Math.abs(d[i]) <= 1e-6) i++;
+      if (i === d.length) { mark(buffer, channel); return; }       // empty: a buffer the page has just made and is going to fill
+      const bits = new Int32Array(d.buffer, d.byteOffset, d.length);
+      for (i = phase; i < bits.length; i += step) {
+        if (d[i] === 0) continue;
+        let p = imul(i ^ salt, 0x9E3779B1); p ^= p >>> 15; p = imul(p, 0x85EBCA6B); p ^= p >>> 13;
+        bits[i] = (bits[i] & ~BITS) | (p & BITS);
+      }
+    };
+    for (const [name, at] of [['getChannelData', 0], ['copyFromChannel', 1]]) {
+      hook(P, name, (original, self, args) => {
+        if (args.length > at) { args[at] = plain(args[at]); try { settle(self, args[at] >>> 0); } catch (e) {} }
+        return apply(original, self, args);
       });
     }
-  } catch (e) {}
+    hook(P, 'copyToChannel', (original, self, args) => {
+      if (args.length > 1) args[1] = plain(args[1]);
+      const answer = apply(original, self, args);
+      try { mark(self, args[1] >>> 0); } catch (e) {}
+      return answer;
+    });
+    hook(W.AnalyserNode && W.AnalyserNode.prototype, 'getFloatFrequencyData', (original, self, args) => {
+      const answer = apply(original, self, args), a = args[0];
+      for (let i = phase; i < a.length; i += 50) a[i] += cfg.audioNoise * 1000;                // decibels; silence is -Infinity and stays that
+      return answer;
+    });
+  }
 
-  // ==========================================
-  // 15. (removed) fonts
-  // ==========================================
-  // The former "cross-OS font shield" hid Windows fonts on macOS / Linux profiles and added +-2 px noise to the size of
-  // elements that looked like font probes.  Those operating systems are gone, and the noise made offsetWidth,
-  // getBoundingClientRect, clientWidth and canvas measureText disagree with each other (and changed the size of ordinary
-  // off-screen elements pages measure).  Fonts are now the machine's real fonts, the same in every context.
-
-  // ==========================================
-  // 16. ADVANCED AUDIO FINGERPRINTING SPOOFING
-  // ==========================================
-  try {
-    // (OfflineAudioContext.startRendering used to add noise here as well, on top of section 7: every rendered buffer
-    // carried it twice and then once more per getChannelData call.  Section 7 now noises each buffer exactly once.)
-    if (window.AnalyserNode) {
-      const origGetFloatFreq = AnalyserNode.prototype.getFloatFrequencyData;
-      let patchedGetFloatFreq = function(array) {
-        origGetFloatFreq.apply(this, arguments);
-        if (array && array.length) {
-          for (let i = 0; i < array.length; i += 50) {
-            array[i] = array[i] + (audioNoise * 1000);
-          }
-        }
-      };
-      patchedGetFloatFreq = makeNative(patchedGetFloatFreq, 'getFloatFrequencyData');
-      AnalyserNode.prototype.getFloatFrequencyData = patchedGetFloatFreq;
-
-      const origGetByteFreq = AnalyserNode.prototype.getByteFrequencyData;
-      let patchedGetByteFreq = function(array) {
-        origGetByteFreq.apply(this, arguments);
-        if (array && array.length) {
-          const delta = (seedHash('bytefreq') % 3) - 1;
-          for (let i = 0; i < array.length; i += 50) {
-            if (array[i] > 0 && array[i] < 255) {
-              array[i] = Math.max(0, Math.min(255, array[i] + delta));
-            }
-          }
-        }
-      };
-      patchedGetByteFreq = makeNative(patchedGetByteFreq, 'getByteFrequencyData');
-      AnalyserNode.prototype.getByteFrequencyData = patchedGetByteFreq;
-
-      const origGetByteTime = AnalyserNode.prototype.getByteTimeDomainData;
-      let patchedGetByteTime = function(array) {
-        origGetByteTime.apply(this, arguments);
-        if (array && array.length) {
-          const delta = (seedHash('bytetimed') % 3) - 1;
-          for (let i = 0; i < array.length; i += 50) {
-            if (array[i] > 0 && array[i] < 255) {
-              array[i] = Math.max(0, Math.min(255, array[i] + delta));
-            }
-          }
-        }
-      };
-      patchedGetByteTime = makeNative(patchedGetByteTime, 'getByteTimeDomainData');
-      AnalyserNode.prototype.getByteTimeDomainData = patchedGetByteTime;
+  // Battery.  The browser's own object, events and errors; only the four values change.
+  //   a claim of the desktop class: what Chrome on Windows says on a PC without a battery (1, charging, 0, Infinity)
+  //   a laptop: one steady state per profile - plugged in and full, plugged in and charging (Windows gives no time for that), or on battery with a time that fits
+  function coverBattery(W) {
+    const P = W.BatteryManager && W.BatteryManager.prototype;
+    if (!P) return;
+    let state = { level: 1, charging: true, chargingTime: 0, dischargingTime: Infinity };
+    const roll = seedHash('batstate') % 100;
+    if (cfg.machineClass === 'laptop' && roll >= 35) {
+      const level = (seedHash('bat') % 85 + 12) / 100;                                    // 12 - 96 %, whole percents as Windows reports them
+      const hours = (3.5 + seedHash('bathours') % 56 / 10) * (0.92 + seedHash('batdrain') % 17 / 100);
+      state = { level, charging: roll < 55, chargingTime: Infinity, dischargingTime: roll < 55 ? Infinity : Math.round(level * hours * 3600) };
     }
-  } catch (e) {}
+    for (const key in state) fixedGetter(P, key, state[key]);
+  }
 
-  // ==========================================
-  // 17. WEB WORKER GLOBAL SCOPE (fallback only)
-  // ==========================================
-  // With the DevTools supervisor every worker (dedicated, shared, service) receives its overrides natively
-  // before it starts, so nothing is done here. Without it, JavaScript workers built from a Blob get the
-  // same shim prepended (workers loaded from a URL cannot be reached this way).
-  try {
-    if (!cfg.cdpWorkers && cfg.workerShim && window.URL && window.URL.createObjectURL) {
-      const origCreateObjectURL = window.URL.createObjectURL;
-      const shimSource = String(cfg.workerShim);
-      const patchedCreateObjectURL = function(obj) {
-        try {
-          if (obj instanceof Blob && obj.type && (obj.type === 'application/javascript' || obj.type === 'text/javascript')) {
-            return Reflect.apply(origCreateObjectURL, this, [new Blob([shimSource, '\n', obj], { type: obj.type })]);
-          }
-        } catch(e) {}
-        return Reflect.apply(origCreateObjectURL, this, arguments);
-      };
-      window.URL.createObjectURL = makeNative(patchedCreateObjectURL, 'createObjectURL');
+  // Time zone and locale: only when DevTools did not set them.
+  function coverTime(W) {
+    const wantZone = (cfg.timezone || '').trim(), wantLocale = (cfg.locale || '').trim();
+    const now = new W.Intl.DateTimeFormat().resolvedOptions(), zone = now.timeZone, locale = now.locale;
+    const old = { 'Asia/Calcutta': 'Asia/Kolkata', 'Asia/Katmandu': 'Asia/Kathmandu', 'Asia/Saigon': 'Asia/Ho_Chi_Minh', 'US/Eastern': 'America/New_York',
+      'US/Central': 'America/Chicago', 'US/Mountain': 'America/Denver', 'US/Pacific': 'America/Los_Angeles' };
+    const zoneIsRight = !wantZone || (old[zone] || zone) === (old[wantZone] || wantZone), localeIsRight = !wantLocale || locale === wantLocale;
+    if (!zoneIsRight || !localeIsRight) {
+      for (const name of ['DateTimeFormat', 'NumberFormat', 'Collator', 'PluralRules', 'RelativeTimeFormat', 'ListFormat', 'Segmenter', 'DisplayNames']) {
+        hook(W.Intl[name] && W.Intl[name].prototype, 'resolvedOptions', (original, self, args) => {
+          const answer = apply(original, self, args);
+          if (!localeIsRight && answer.locale === locale) answer.locale = wantLocale;     // what the page asked for by name is reported as asked
+          if (!zoneIsRight && name === 'DateTimeFormat' && answer.timeZone === zone) answer.timeZone = wantZone;
+          return answer;
+        });
+      }
     }
-  } catch(e) {}
-  // ==========================================
-  // 18. WEBGPU ADAPTER INFO (vendor + architecture only)
-  // ==========================================
-  // The two values come from stealth_engine.py (gpu_strings.webgpu_adapter): lower-case vendor and Dawn's architecture name
-  // for the PCI id inside the claimed WebGL renderer, so WebGL and WebGPU name the same GPU.  Chrome leaves device and
-  // description empty unless the "WebGPU developer features" flag is on, so they are not touched (the old code filled
-  // them with the renderer string, which no real Chrome does).
-  try {
-    if (cfg.webgpuVendor && window.GPUAdapterInfo && window.GPUAdapterInfo.prototype) {
-      const infoProto = window.GPUAdapterInfo.prototype;
-      const claimed = { vendor: cfg.webgpuVendor, architecture: cfg.webgpuArch || '' };
-      ['vendor', 'architecture'].forEach(prop => {
-        const desc = Object.getOwnPropertyDescriptor(infoProto, prop);
-        if (!desc || !desc.get) return;
-        const origGet = desc.get;
-        const patchedGet = makeNative(function() {
-          Reflect.apply(origGet, this, []);          // keeps the native "Illegal invocation" for foreign receivers
-          return claimed[prop];
-        }, `get ${prop}`);
-        Object.defineProperty(infoProto, prop, { get: patchedGet, enumerable: desc.enumerable, configurable: desc.configurable });
+    if (!zoneIsRight) {
+      const inZone = new W.Intl.DateTimeFormat('en-US', { timeZone: wantZone, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' });
+      const timeOf = W.Date.prototype.getTime;
+      hook(W.Date.prototype, 'getTimezoneOffset', (original, self, args) => {
+        const answer = apply(original, self, args), ms = apply(timeOf, self, []);
+        if (isNaN(ms)) return answer;
+        const whole = Math.floor(ms / 1000) * 1000, part = {};
+        for (const p of inZone.formatToParts(whole)) part[p.type] = +p.value;
+        const minutes = Math.round((whole - Date.UTC(part.year, part.month - 1, part.day, part.hour % 24, part.minute, part.second)) / 60000);
+        return isNaN(minutes) ? answer : minutes;
       });
     }
-  } catch(e) {}
+  }
 
-  // ==========================================
-  // 19. WINDOW.CHROME OBJECT INTEGRITY DISGUISE
-  // ==========================================
-  try {
-    if (typeof window !== 'undefined') {
-      if (!window.chrome) {
-        window.chrome = {};
-      }
-      if (!window.chrome.app) {
-        window.chrome.app = {
-          isInstalled: false,
-          InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
-          RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' },
-          getIsInstalled: makeNative(function() { return false; }, 'getIsInstalled'),
-          getDetails: makeNative(function() { return null; }, 'getDetails'),
-          installState: makeNative(function() {}, 'installState')
-        };
-      }
-      if (!window.chrome.csi) {
-        let csiFn = function() {
-          return {
-            startE: Math.floor(performance.timeOrigin || (performance.timing ? performance.timing.navigationStart : Date.now())),
-            onloadT: Math.floor((performance.timing ? performance.timing.loadEventEnd : Date.now())),
-            pageT: (performance.now ? performance.now() : 0),
-            tran: 15
-          };
-        };
-        csiFn = makeNative(csiFn, 'csi');
-        window.chrome.csi = csiFn;
-      }
-      if (!window.chrome.loadTimes) {
-        let loadTimesFn = function() {
-          const t = performance.timing || {};
-          const origin = performance.timeOrigin || t.navigationStart || Date.now();
-          return {
-            requestTime: origin / 1000,
-            startLoadTime: origin / 1000,
-            commitLoadTime: (origin + 45) / 1000,
-            finishDocumentLoadTime: (origin + 120) / 1000,
-            finishLoadTime: (origin + 180) / 1000,
-            firstPaintTime: (origin + 70) / 1000,
-            firstPaintAfterLoadTime: 0,
-            navigationType: 'Other',
-            wasFetchedViaSpdy: true,
-            wasNpnNegotiated: true,
-            npnNegotiatedProtocol: 'h2',
-            wasAlternateProtocolAvailable: false,
-            connectionInfo: 'h2'
-          };
-        };
-        loadTimesFn = makeNative(loadTimesFn, 'loadTimes');
-        window.chrome.loadTimes = loadTimesFn;
-      }
+  // WebRTC mode "Disabled": the names are taken away, as in a browser that was built without it (workers lose theirs in the worker script).  The other modes are
+  // the browser's own setting (profile_rules.webrtc_policy) and need nothing here.
+  function coverWebRtc(W) {
+    if (cfg.webrtc !== 'Disabled') return;
+    for (const name of Object.getOwnPropertyNames(W)) if (/^(webkitRTC|RTC)/.test(name)) { try { delete W[name]; } catch (e) {} }
+  }
+
+  // WebGPU names the same GPU as WebGL.  Chrome leaves device and description empty, so they stay as they are.
+  function coverWebGpu(W) {
+    const P = W.GPUAdapterInfo && W.GPUAdapterInfo.prototype;
+    if (!P || !cfg.webgpuVendor) return;
+    fixedGetter(P, 'vendor', cfg.webgpuVendor);
+    fixedGetter(P, 'architecture', cfg.webgpuArch || '');
+  }
+
+  // Without DevTools nothing reaches a worker from outside; one that is made from a Blob gets the worker script in front of its own code.
+  function coverBlobWorkers(W) {
+    if (cfg.cdpWorkers || !cfg.workerShim) return;
+    const BlobOf = W.Blob, shim = cfg.workerShim.split('/*far*/').join(' '.repeat(65536));
+    hook(W.URL, 'createObjectURL', (original, self, args) => {
+      const given = args[0];
+      if (given instanceof BlobOf && /^(application|text)\/javascript$/.test(given.type)) args[0] = new BlobOf([shim, '\n', given], { type: given.type });
+      return apply(original, self, args);
+    });
+  }
+
+  // Frames that cannot run this script themselves.  The browser puts it into every frame except into one of the page's own origin whose sandbox forbids scripts
+  // (<iframe sandbox="allow-same-origin">).  A page can still reach into such a frame and draw there - BrowserLeaks' canvas test does - so the page's copy covers
+  // the frame as soon as the page touches it.  Nothing is evaluated in the frame: pages with a strict policy forbid that, and the frame then showed this PC.
+  const covered = weakSet();                                    // one entry per realm: a frame that navigates gets a new one
+  function coverFrames(W) {
+    const P = W.HTMLIFrameElement.prototype, windowOf = descriptor(P, 'contentWindow').get;
+    const adopt = frame => {
+      try {
+        if (!frame.hasAttribute('sandbox') || frame.sandbox.contains('allow-scripts')) return;
+        const inside = apply(windowOf, frame, []), key = inside && inside.Function && inside.Function.prototype;
+        if (key && !covered.has(key)) cover(inside);
+      } catch (e) {}                                                   // another site's frame
+    };
+    const hookFrameGetter = name => hookGetter(P, name, (value, frame) => { adopt(frame); return value; });
+    hookFrameGetter('contentWindow');
+    hookFrameGetter('contentDocument');
+    // a frame that navigates: before the page's own load handler can use it
+    W.addEventListener('load', event => { try { if (event.target.nodeName === 'IFRAME') adopt(event.target); } catch (e) {} }, true);
+    // a frame that is added: window.frames[i] reaches it without the two getters
+    new W.MutationObserver(list => {
+      try {
+        for (const change of list) for (const node of change.addedNodes) {
+          if (node.nodeName === 'IFRAME') adopt(node);
+          else if (node.querySelectorAll) for (const frame of node.querySelectorAll('iframe[sandbox]')) adopt(frame);
+        }
+      } catch (e) { fail(e); }
+    }).observe(W.document, { childList: true, subtree: true });
+  }
+
+  function cover(W) {
+    const before = realm;
+    realm = W;
+    covered.add(W.Function.prototype);
+    const noise = cfg.canvasSalt === undefined ? null : { stride: cfg.canvasStride, salt: cfg.canvasSalt, phase: cfg.canvasPhase };
+    const gpu = cfg.webglVendor && cfg.webglRenderer ? { vendor: cfg.webglVendor, renderer: cfg.webglRenderer } : null;
+    for (const part of [coverNavigator, coverClientHints, coverScreen, w => coverGraphics(w, noise, gpu, 1), coverAudio, coverBattery, coverTime,
+      coverWebRtc, coverWebGpu, coverBlobWorkers, coverFrames]) {
+      try { part(W); } catch (e) { fail(e); }                          // one part that does not fit this browser must not take the others with it
     }
-  } catch(e) {}
-
-  // 20. (error stacks are scrubbed inside every wrapper created by makeNative)
-
-  // ==========================================
-  // 21. PERFORMANCE TIMELINE SANITIZER (EXTENSION SHIELD)
-  // ==========================================
-  try {
-    if (typeof Performance !== 'undefined' && Performance.prototype) {
-      function sanitizePerfEntries(entries) {
-        if (!entries || !entries.length) return entries;
-        return entries.filter(e => {
-          const n = (e && e.name) ? String(e.name) : '';
-          return !n.includes('inject.js') && !n.includes('config.js');
-        });
-      }
-
-      if (Performance.prototype.getEntries) {
-        const origGetEntries = Performance.prototype.getEntries;
-        let patchedGetEntries = function() {
-          return sanitizePerfEntries(origGetEntries.apply(this, arguments));
-        };
-        patchedGetEntries = makeNative(patchedGetEntries, 'getEntries');
-        Performance.prototype.getEntries = patchedGetEntries;
-      }
-
-      if (Performance.prototype.getEntriesByType) {
-        const origGetEntriesByType = Performance.prototype.getEntriesByType;
-        let patchedGetEntriesByType = function(type) {
-          return sanitizePerfEntries(origGetEntriesByType.apply(this, arguments));
-        };
-        patchedGetEntriesByType = makeNative(patchedGetEntriesByType, 'getEntriesByType');
-        Performance.prototype.getEntriesByType = patchedGetEntriesByType;
-      }
-
-      if (Performance.prototype.getEntriesByName) {
-        const origGetEntriesByName = Performance.prototype.getEntriesByName;
-        let patchedGetEntriesByName = function(name, type) {
-          if (typeof name === 'string' && (name.includes('inject.js') || name.includes('config.js'))) {
-            return [];
-          }
-          return sanitizePerfEntries(origGetEntriesByName.apply(this, arguments));
-        };
-        patchedGetEntriesByName = makeNative(patchedGetEntriesByName, 'getEntriesByName');
-        Performance.prototype.getEntriesByName = patchedGetEntriesByName;
-      }
-    }
-  } catch(e) {}
-
-  // ==========================================
-  // 22. NETWORK INFORMATION API (NAVIGATOR.CONNECTION)
-  // ==========================================
-  try {
-    {
-      const netInfo = {
-        downlink: 10,
-        effectiveType: '4g',
-        rtt: 50,
-        saveData: false,
-        onchange: null,
-        addEventListener: makeNative(function() {}, 'addEventListener'),
-        removeEventListener: makeNative(function() {}, 'removeEventListener'),
-        dispatchEvent: makeNative(function() { return true; }, 'dispatchEvent'),
-        [Symbol.toStringTag]: 'NetworkInformation'
-      };
-
-      if (window.NetworkInformation && window.NetworkInformation.prototype) {
-        Object.setPrototypeOf(netInfo, window.NetworkInformation.prototype);
-        const defNetGetter = (p, v) => {
-          let g = function() { return v; };
-          g = makeNative(g, `get ${p}`);
-          try {
-            Object.defineProperty(window.NetworkInformation.prototype, p, {
-              get: g,
-              configurable: true,
-              enumerable: true
-            });
-          } catch(e) {}
-        };
-        defNetGetter('downlink', 10);
-        defNetGetter('effectiveType', '4g');
-        defNetGetter('rtt', 50);
-        defNetGetter('saveData', false);
-      }
-
-      if (window.Navigator && window.Navigator.prototype) {
-        let getConn = function() { return netInfo; };
-        getConn = makeNative(getConn, 'get connection');
-        Object.defineProperty(window.Navigator.prototype, 'connection', {
-          get: getConn,
-          configurable: true,
-          enumerable: true
-        });
-      }
-      if (navigator.hasOwnProperty('connection')) {
-        delete navigator.connection;
-      }
-    }
-  } catch(e) {}
-
-  // ==========================================
-  // 23. KEYBOARD LAYOUT MAP ALIGNMENT
-  // ==========================================
-  try {
-    if (userLang.startsWith('en') && navigator.keyboard && navigator.keyboard.getLayoutMap) {
-      const qwertyMap = new Map([
-        ['KeyA', 'a'], ['KeyB', 'b'], ['KeyC', 'c'], ['KeyD', 'd'], ['KeyE', 'e'],
-        ['KeyF', 'f'], ['KeyG', 'g'], ['KeyH', 'h'], ['KeyI', 'i'], ['KeyJ', 'j'],
-        ['KeyK', 'k'], ['KeyL', 'l'], ['KeyM', 'm'], ['KeyN', 'n'], ['KeyO', 'o'],
-        ['KeyP', 'p'], ['KeyQ', 'q'], ['KeyR', 'r'], ['KeyS', 's'], ['KeyT', 't'],
-        ['KeyU', 'u'], ['KeyV', 'v'], ['KeyW', 'w'], ['KeyX', 'x'], ['KeyY', 'y'],
-        ['KeyZ', 'z'], ['Digit1', '1'], ['Digit2', '2'], ['Digit3', '3'],
-        ['Digit4', '4'], ['Digit5', '5'], ['Digit6', '6'], ['Digit7', '7'],
-        ['Digit8', '8'], ['Digit9', '9'], ['Digit0', '0'], ['Minus', '-'],
-        ['Equal', '='], ['BracketLeft', '['], ['BracketRight', ']'],
-        ['Backquote', '`'], ['Semicolon', ';'], ['Quote', "'"], ['Comma', ','],
-        ['Period', '.'], ['Slash', '/'], ['Backslash', '\\']
-      ]);
-      let patchedGetLayoutMap = async function() {
-        return qwertyMap;
-      };
-      patchedGetLayoutMap = makeNative(patchedGetLayoutMap, 'getLayoutMap');
-      if (window.Keyboard && window.Keyboard.prototype) {
-        window.Keyboard.prototype.getLayoutMap = patchedGetLayoutMap;
-      } else {
-        navigator.keyboard.getLayoutMap = patchedGetLayoutMap;
-      }
-    }
-  } catch(e) {}
-
-  normalizeApi();
-
+    realm = before;
+  }
+  cover(window);
 })();
+
+// Not done any more, each because a page could tell or was harmed (wave 4):
+//   * navigator.connection, the keyboard layout and the media devices were made up.  The browser's own answers agree with its workers and with themselves.
+//   * document.hidden / visibilityState / hasFocus always said "visible".  Pages in the background now pause as they do in Chrome.
+//   * performance.getEntries hid every address with config.js or inject.js in it, also the site's own files.  This script is not in that list anyway.
+//   * innerWidth and three others were replaced in frames of width 0 by functions that called themselves without end.
+//   * The bytes of an AnalyserNode and the coordinates of isPointInPath were shifted: silence was not silent, and both can be compared with another source.
+//   * A canvas was left alone when it was called "captcha" or when any picture was drawn on it: copying a canvas once showed the PC's own picture.
+//   * maxTouchPoints, the plugin list and window.chrome are the engine's own; the stand-ins for engines without them are gone.
+//   * Function.prototype.toString was replaced to print "[native code]" for the functions made here.  The browser now does that by itself (see METHOD).

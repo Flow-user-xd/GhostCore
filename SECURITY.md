@@ -10,7 +10,7 @@ Chromium versions. You should get an answer within a few days; fixes are release
 
 ## Scope
 
-In scope: the dashboard server and its API (`server.py`), the local proxy bridge, the DevTools supervisor, secret storage, the Chromium
+In scope: the dashboard server and its API (`server.py`), the local proxy bridge, the private line to the browsers (`cdp_pipe.py`) and the DevTools supervisor, the kill switch (`firewall.py`), secret storage, the Chromium
 download / install path, and the per-profile extension.
 
 Out of scope: bugs in Chromium itself, malware that already runs as your Windows user (it can use DPAPI and read your profile folders), and
@@ -20,24 +20,47 @@ fingerprint *detectability* findings — those are welcome as normal issues (see
 
 | Threat | Mitigation |
 | --- | --- |
-| A web page attacks `localhost:3000` (CSRF, DNS rebinding) | Loopback bind, Host / Origin check, Fetch Metadata check, no CORS |
-| Another program on the PC calls `localhost:3000` or uses a profile's proxy bridge | Dashboard access token (`HttpOnly` cookie / header); per-launch secret on the bridge (`407` without it) |
-| A web page attaches to a profile's DevTools port | `--remote-allow-origins` restricted to the dashboard origins |
+| A web page attacks `localhost:3000` (CSRF, DNS rebinding) | Loopback bind, Host / Origin check, Fetch Metadata check, no CORS, `SameSite=Strict` session |
+| Another program on the PC calls `localhost:3000` | Every call needs the access token (header) or a session. A session starts with a code that works once, or with the token on the lock page |
+| Another program takes the dashboard's port, or the IPv6 side of `localhost`, to receive the login | Exclusive bind on `127.0.0.1` and `::1`; when `::1` is taken the dashboard is opened by address instead |
+| The token leaks through the browser (history, cookies sent to other local programs, sync) or the log | It never goes there: one-time codes in the address, signed sessions that cannot be turned back into it, and a filter in front of the log. Tokens from older versions, which were in cookies and links, are replaced once |
+| Another program on the PC uses a profile's proxy bridge | Per-launch secret on the bridge (`407` without it), exclusive bind |
+| Another program on the PC reads the cookies of an open profile, or drives it, over DevTools | There is no port: GhostCore and the browser talk over a pipe only the two of them have. A port exists only where the person switched on the automation port |
+| A web page attaches to a profile's automation port | `--remote-allow-origins` restricted to the dashboard origins |
+| Two browsers and one automation port: settings or commands reach the wrong profile | Ports are reserved per launch; process id and the browser's random id are checked before anything is sent |
+| A profile goes out from the PC's own address although it is set to use a proxy | Not started without a usable proxy; the bridge has no direct way out; WebRTC policy; the hidden browser for cookie work has no network at all; the kill switch: a rule in the Windows Firewall that allows the browser nothing but this PC, looked at before every start and tried out once after every start of GhostCore |
+| A web page makes this PC look up a name (the address of a call server, WebRTC), so that its own DNS provider shows | The browser of a profile with a proxy gets no answer to any name; the proxy gets the name instead |
+| A web page contacts programs on this PC or devices in the network (router, printer, NAS) | Pages from the bridge are marked as pages from the internet, so Chromium applies its own protection; where the proxy itself runs on this PC or in this network, the bridge refuses private addresses unless the person allows them |
+| The rule of the kill switch needs administrator rights | Only `netsh.exe` from the Windows folder gets them, for one command, after the person's yes; GhostCore does not run with them |
 | Reading private files through the dashboard | Static allow-list; path normalisation; profile-id validation |
-| Stolen / synced / committed `profiles.json`, `proxies.json` | Passwords sealed with Windows DPAPI; secret scan pre-commit hook; both files in `.gitignore` |
-| Tampered Chromium or Python download | URL allow-list, SHA-256 check, archive sanity checks, Authenticode check |
-| Hostile text in a profile name, proxy field or imported backup | Everything is HTML-escaped before it reaches the dashboard; strict CSP |
-| Lost or half-written `profiles.json` / `proxies.json` | Atomic writes, rolling backups, automatic recovery |
-| Command / batch-file injection | No `shell=True`; values placed in `.bat` files are sanitised |
+| Stolen / synced / committed `profiles.json`, `proxies.json` | Passwords sealed with Windows DPAPI; secret scan pre-commit hook; the files and their backups in `.gitignore`; backup files without passwords, or encrypted (AES-256-GCM, PBKDF2 with 600,000 rounds) |
+| Tampered Chromium or Python download | Address built from a checked release tag, SHA-256 check, archive sanity checks, Authenticode check |
+| `activity.json` (traffic, last exit addresses) is read by somebody else | No websites, no passwords, a proxy's user name only as a fingerprint; never served by the dashboard; in `.gitignore` and refused by the secret scan; can be emptied on the Settings page |
+| While a profile is checked, another program or a web page gets at the test pages or hands in a false result | They are served on `127.0.0.1` only while the check runs, a handful of fixed files; a result counts only with a key made for this check, and what a page reports is shown as text |
+| A copied report holds a password, an address or a name | Everything GhostCore has stored is replaced as a whole, patterns catch the rest; the person sees the text first; nothing is sent or stored |
+| Hostile text in a profile name, proxy field or imported backup | HTML-escaped before it reaches the dashboard, strict CSP; start pages must be http / https; user agents, command lines and `.bat` files are built by the server from cleaned values; extension folders on other computers are refused; a restored backup switches on no automation port and no private addresses by itself |
+| Hostile extension archive | Size and file-count limits, safe unpacking |
+| Lost or half-written `profiles.json` / `proxies.json`; a cut-off request | Atomic writes, rolling and daily backups, automatic recovery; incomplete requests change nothing |
+| Command / batch-file injection | No `shell=True`; values placed in `.bat` files and command lines are sanitised and quoted |
 
-The bridge serves exactly one thing as a web server: the extension's check-in (`/ghostcore-ready`), which needs the per-launch secret;
-everything else on that port is either a proxy request or refused. The browser's login to the bridge is answered in two ways, by the
-extension and by the supervisor over DevTools (the supervisor holds the same per-launch secret in memory and gives it only to the bridge's own
-address); neither writes it to the log.
+The bridge serves exactly one thing as a web server: the extension's check-in (`/ghostcore-ready`), which needs the per-launch secret; everything else on that port is either a proxy request or refused.
+The browser's login to the bridge is answered in two ways, by the extension and by the supervisor over DevTools (the supervisor holds the same per-launch secret in memory and gives it only to the bridge's own
+address); neither writes it to the log. GhostCore's own environment variables, which can hold the token, are not passed on to the browser.
 
-Known residual risks: the dashboard token, the per-launch bridge secret (`proxy_auth.js` in the profile's extension folder) and DPAPI
-all live in files your Windows account can read, so none of them protect against code running as you; the local bridge dies with GhostCore; the extension-only fallback (no
-`websockets`) is easier to detect than the native DevTools layer; `GHOSTCORE_ALLOW_LAN=1` exposes the API to your network.
+Known residual risks:
+
+- **Programs running as you.** The dashboard token, the per-launch bridge secret (`proxy_auth.js` in the profile's extension folder) and DPAPI are all readable for your Windows account, so none of them protects
+  against code that runs as you: with the token it can use GhostCore itself. The private line only takes away the easy way, a port every program could simply connect to.
+- **A profile with an automation port** (off by default), and every profile while GhostCore runs "as administrator", has such a port: any local program can read that profile's cookies while the window is open.
+- **The kill switch covers connections, not names.** Windows looks names up in a service of its own. A browser behind a proxy never asks it. A security program that replaces the Windows Firewall can make the rule useless; GhostCore
+  tries the rule and says so.
+- **A copied report** still says what this PC is (graphics card, screen, Windows build) and shows the last warnings of the log. The masking knows what GhostCore has stored and what addresses, mails and long codes look like, not every
+  word you ever typed: read the text before you pass it on.
+- A private address behind a public name (`something.example` that leads to `192.168.1.1`) is not recognised when the proxy runs on this PC, because the proxy looks the name up.
+- The dashboard receives the proxy passwords in clear text, because you can edit them there. They stay on the loopback connection.
+- An open browser keeps running when GhostCore ends, but loads nothing new until GhostCore is started again: it has no proxy connection, and new tabs wait for their settings.
+- The extension-only fallback (`GHOSTCORE_CDP_SUPERVISOR=0`) is easier to detect than the native DevTools layer.
+- `GHOSTCORE_ALLOW_LAN=1` offers the login page to your network, and everything travels unencrypted.
 
 ## Fingerprint-detectability findings
 

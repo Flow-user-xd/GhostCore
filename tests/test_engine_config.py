@@ -1,9 +1,7 @@
 """What the per-profile extension (config.js) is told about the screen: the CSS-pixel screen of this PC (claimed panel divided by its real
 Windows scale) and the taskbar inset.  Both the extension getters and the DevTools emulation read the same numbers.
 Run: python -m unittest discover -s tests -v"""
-import json
 import os
-import re
 import sys
 import tempfile
 import unittest
@@ -12,6 +10,7 @@ from unittest import mock
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 sys.path.insert(0, ROOT)
 import stealth_engine as eng  # noqa: E402
+from tests.page_script import config_of_file  # noqa: E402
 
 HOST_125 = dict(source='browser', threads=20, deviceMemory=32, screen=[2048, 1152], avail=[2048, 1104], dpr=1.25, os='Windows 11', platformVersion='19.0.0')
 HOST_100 = dict(source='browser', threads=12, deviceMemory=16, screen=[1920, 1080], avail=[1920, 1032], dpr=1.0, os='Windows 11', platformVersion='19.0.0')
@@ -22,8 +21,7 @@ def config_of(host, width, height, os_name='Windows 11'):
         ext = eng.prepare_profile_extension('p1', d, 'Google Inc. (NVIDIA)', 'ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 (0x00002786) Direct3D11 vs_5_0 ps_5_0, D3D11)',
                                             8, 16, width=width, height=height, useragent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36',
                                             os_name=os_name, cdp_workers=True)
-        text = open(os.path.join(ext, 'config.js'), encoding='utf-8').read()
-    return {k: int(v) for k, v in re.findall(r'^\s+(width|height|availInsetW|availInsetH): (\d+)', text, re.M)}
+        return config_of_file(ext)
 
 
 class ConfigScreenTests(unittest.TestCase):
@@ -59,10 +57,8 @@ def reported_by_config(host, threads, memory, beyond):
                                             threads, memory, width=1920, height=1080,
                                             useragent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36',
                                             os_name='Windows 11', cdp_workers=True, beyond_pc=beyond)
-        text = open(os.path.join(ext, 'config.js'), encoding='utf-8').read()
-    cores = int(re.search(r'cpuCores: (\d+)', text).group(1))
-    mem = int(re.search(r'memoryGb: (\d+)', text).group(1))
-    return cores, mem
+        cfg = config_of_file(ext)
+    return cfg['cpuCores'], cfg['memoryGb']
 
 
 class BeyondPcTests(unittest.TestCase):
@@ -94,8 +90,7 @@ class BeyondPcTests(unittest.TestCase):
             ext = eng.prepare_profile_extension('p3', d, 'Google Inc. (NVIDIA)', 'ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 (0x00002786) Direct3D11 vs_5_0 ps_5_0, D3D11)',
                                                 8, 16, width=2560, height=1440, useragent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/153.0.0.0',
                                                 os_name='Windows 11', cdp_workers=True, beyond_pc=True)
-            text = open(os.path.join(ext, 'config.js'), encoding='utf-8').read()
-        cfg = {k: int(v) for k, v in re.findall(r'^\s+(width|height|availInsetW|availInsetH): (\d+)', text, re.M)}
+            cfg = config_of_file(ext)
         self.assertEqual((cfg['width'], cfg['height']), (2048, 1152))
 
 

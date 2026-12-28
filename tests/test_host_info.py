@@ -4,9 +4,11 @@ Run: python -m unittest discover -s tests -v"""
 import json
 import os
 import platform
+import socket
 import sys
 import tempfile
 import unittest
+from http.server import BaseHTTPRequestHandler
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 sys.path.insert(0, ROOT)
@@ -18,6 +20,21 @@ REAL_WIN11 = {   # what a real Chromium 152 on the Windows 11 test PC posted (te
     'gl': {'vendor': 'Google Inc. (AMD)', 'renderer': 'ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001681) Direct3D11 vs_5_0 ps_5_0, D3D11)'},
     'webgpu': {'vendor': 'amd', 'architecture': 'rdna-2'},
 }
+
+
+class PageServerTests(unittest.TestCase):
+    def test_nobody_can_share_the_port_of_the_page_our_browser_reads(self):
+        """On Windows any program could take the visitors of a port that was opened with SO_REUSEADDR, Python's usual setting."""
+        server = host_info.PageServer(('127.0.0.1', 0), BaseHTTPRequestHandler)
+        try:
+            other = socket.socket()
+            other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            with other, self.assertRaises(OSError):
+                other.bind(server.server_address[:2])
+                other.listen()
+            self.assertEqual((server.server_name, server.server_port), server.server_address[:2])
+        finally:
+            server.server_close()
 
 
 class ParseTests(unittest.TestCase):

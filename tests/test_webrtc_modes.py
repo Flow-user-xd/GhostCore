@@ -27,6 +27,7 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, 'tests'))
 import profile_rules as pr  # noqa: E402
 import stealth_engine as eng  # noqa: E402
+from page_script import config_of_file, page_script, profile  # noqa: E402
 
 NODE = shutil.which('node')
 
@@ -121,7 +122,7 @@ class LaunchArguments(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, \
                 mock.patch.object(eng, 'PROFILES_DIR', d), \
                 mock.patch.object(eng, '_host', lambda limits=True, wait=15.0: None), \
-                mock.patch.object(eng, '_supervisor_enabled', lambda: False), \
+                mock.patch.object(eng, '_supervisor_enabled', lambda port=None: False), \
                 mock.patch.object(eng, 'CHROME_EXEC', '/nonexistent/chrome'), \
                 mock.patch.object(eng.subprocess, 'Popen', fake_popen), \
                 mock.patch.dict(sys.modules, {'proxy_bridge': mock.Mock(start_local_proxy_tunnel=fake_tunnel)}):
@@ -165,17 +166,14 @@ class ConfigAndLauncherFile(unittest.TestCase):
             ext = eng.prepare_profile_extension('p1', d, 'Google Inc. (NVIDIA)', 'ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 (0x00002786) Direct3D11 vs_5_0 ps_5_0, D3D11)',
                                                 8, 16, useragent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36',
                                                 webrtc=webrtc, cdp_workers=True)
-            with open(os.path.join(ext, 'config.js'), encoding='utf-8') as f:
-                text = f.read()
-        import re
-        return re.search(r'^\s+webrtc: (".*?"),', text, re.M).group(1)
+            return config_of_file(ext)['webrtc']
 
     def test_the_page_is_told_the_canonical_mode(self):
-        self.assertEqual(self._config_webrtc('Disabled'), '"Disabled"')
-        self.assertEqual(self._config_webrtc('Chrome'), '"Chrome"')
-        self.assertEqual(self._config_webrtc('Engine'), '"Engine"')
-        self.assertEqual(self._config_webrtc('Proxy IP'), '"Engine"')          # an old profile
-        self.assertEqual(self._config_webrtc('nonsense'), '"Engine"')
+        self.assertEqual(self._config_webrtc('Disabled'), 'Disabled')
+        self.assertEqual(self._config_webrtc('Chrome'), 'Chrome')
+        self.assertEqual(self._config_webrtc('Engine'), 'Engine')
+        self.assertEqual(self._config_webrtc('Proxy IP'), 'Engine')          # an old profile
+        self.assertEqual(self._config_webrtc('nonsense'), 'Engine')
 
     def test_the_server_writes_the_same_switch_into_the_launcher_file(self):
         src = _read('server.py')
@@ -185,9 +183,11 @@ class ConfigAndLauncherFile(unittest.TestCase):
         self.assertNotIn(OLD_SWITCH, src)
         self.assertNotIn("'Proxy IP'", src)
 
-    def test_the_dashboard_uses_the_shared_rule_for_its_cli_command_and_no_old_switch_or_label(self):
+    def test_the_dashboard_builds_no_command_of_its_own_and_has_no_old_switch_or_label(self):
+        """The text in the command line window comes from the server, the same place that makes the .bat file (tests below)."""
         src = _read('app.js')
-        self.assertIn("gcR().webrtcArgs(prof.proxy && prof.proxy.webrtc, Boolean(hasProxy))", src)
+        for switch in ('--proxy-server', '--user-data-dir', '--remote-debugging-port', '--load-extension'):
+            self.assertNotIn(switch, src)
         self.assertNotIn(OLD_SWITCH, src)
         self.assertNotIn('Proxy IP (Spoofed)', src)
         for label in ('Engine default', 'Public IP only', 'Disable WebRTC'):
@@ -221,6 +221,7 @@ class LauncherFileThroughTheRealServer(unittest.TestCase):
         self.assertEqual(self.call('POST', '/api/profiles/save', {'profiles': [p]})[0], 200)
         status, data = self.call('GET', '/api/profile/prepare-cli?id=' + pid)
         self.assertEqual(status, 200, data)
+        self.shown = data
         with open(data['launcherPath'], encoding='utf-8') as f:
             return f.read()
 
@@ -233,6 +234,9 @@ class LauncherFileThroughTheRealServer(unittest.TestCase):
                 self.assertEqual(found, [want] if want else [], (stored, proxy, bat))
                 self.assertNotIn(OLD_SWITCH, bat)
                 self.assertEqual([w for w in bat.split() if w.startswith('--enable-features=')], ['--enable-features=GlobalPrivacyControlApi'], (stored, proxy, bat))
+                for kind in ('cmd', 'powershell'):              # what the dashboard shows for the Command Prompt and PowerShell
+                    text = self.shown[kind]
+                    self.assertEqual([w.strip("'") for w in text.split() if 'webrtc-ip-handling-policy' in w], [want] if want else [], (stored, proxy, text))
 
 
 class InjectOnlyActsForDisabled(unittest.TestCase):
@@ -247,7 +251,6 @@ class InjectOnlyActsForDisabled(unittest.TestCase):
         chromium = os.environ.get('GHOSTCORE_TEST_CHROMIUM', '/opt/pw-browsers/chromium-1243/chrome-linux64/chrome')
         if not os.path.exists(chromium):
             raise unittest.SkipTest('no Chromium at %s (set GHOSTCORE_TEST_CHROMIUM)' % chromium)
-        inject = _read('ghostcore_extension', 'inject.js')
         script = """async () => {
           const t = (f) => { try { return f(); } catch (e) { return 'ERR:' + e.message; } };
           const family = (g) => Object.getOwnPropertyNames(g).filter(x => /^(webkitRTC|RTC)/.test(x)).sort();
@@ -271,8 +274,7 @@ class InjectOnlyActsForDisabled(unittest.TestCase):
                 for mode in (None, 'Engine', 'Chrome', 'Proxy IP', 'Disabled'):
                     ctx = browser.new_context()
                     if mode is not None:
-                        cfg = {'seed': 'wr', 'webrtc': mode, 'cpuCores': 8, 'memoryGb': 16}
-                        ctx.add_init_script('window.__ghost_tmp_cfg__ = ' + json.dumps(cfg) + ';\n' + inject + '\n//# sourceURL=chrome-extension://ghostcore/inject.js')
+                        ctx.add_init_script(page_script(profile('wr', webrtc=mode, cpuCores=8, memoryGb=16)))
                     page = ctx.new_page()
                     page.goto('about:blank')
                     shim = eng.build_worker_shim(16, 'Google Inc. (NVIDIA)', 'ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Ti (0x00002803) Direct3D11 vs_5_0 ps_5_0, D3D11)',
@@ -316,20 +318,19 @@ class InjectOnlyActsForDisabled(unittest.TestCase):
     def test_the_worker_shim_removes_the_worker_names_only_when_asked(self):
         off = eng.build_worker_shim(16, 'v', 'r', 'Win32', rtc_off=True)
         on = eng.build_worker_shim(16, 'v', 'r', 'Win32')
-        self.assertIn('RTC_OFF = true', off)
-        self.assertIn('RTC_OFF = false', on)
-        self.assertNotIn('__RTC_OFF__', off + on)
+        self.assertIn('if (true) for (const name of', off)
+        self.assertIn('if (false) for (const name of', on)
 
     def test_the_engine_passes_the_mode_to_both_worker_paths(self):
         """with the DevTools supervisor (build_cdp_settings) and without it (the extension's copy in config.js)"""
         self.assertIn("'Disabled'", _read('stealth_engine.py'))
         with_off = eng.build_cdp_settings('ua', 1920, 1080, 'v', 'r', 8, 16, webrtc_off=True)
         without = eng.build_cdp_settings('ua', 1920, 1080, 'v', 'r', 8, 16)
-        self.assertIn('RTC_OFF = true', with_off['worker_shim'])
-        self.assertIn('RTC_OFF = false', without['worker_shim'])
+        self.assertIn('if (true) for (const name of', with_off['worker_shim'])
+        self.assertIn('if (false) for (const name of', without['worker_shim'])
         src = _read('stealth_engine.py')
         self.assertIn("webrtc_off=(webrtc_mode == 'Disabled')", src)
-        self.assertIn("rtc_off=profile_rules.webrtc_mode(webrtc) == 'Disabled'", src)
+        self.assertIn("rtc_off=mode == 'Disabled'", src)
 
     def test_the_dead_block_is_gone(self):
         src = _read('ghostcore_extension', 'inject.js')

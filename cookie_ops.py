@@ -6,7 +6,9 @@ platform and version. Asking the browser through DevTools avoids all three probl
 
   * Profile running  -> talk to that browser.
   * Profile stopped  -> start a temporary headless Chromium on the same profile folder, do the work, close it
-                        politely so everything is flushed to disk, and exit. No proxy, no extensions, no page loads.
+                        politely so everything is flushed to disk, and exit. No extensions, no windows, and no way to the network:
+                        a profile set to "continue where you left off" used to load its old pages here, with its login cookies,
+                        from this PC's own address instead of through its proxy.
 """
 import contextlib
 import json
@@ -16,6 +18,7 @@ import sys
 import time
 
 import cdp_client
+import cdp_pipe
 from cdp_client import CdpConnection, CdpError
 
 SESSION_COOKIE_LIFETIME = 365 * 24 * 3600      # cookies without an expiry are kept for a year (Chromium caps this at 400 days)
@@ -57,7 +60,8 @@ def parse_cookie_input(cookie_input):
             except ValueError:
                 expires = 0
             parsed.append({'domain': parts[0], 'path': parts[2], 'secure': parts[3].upper() == 'TRUE',
-                           'expires': expires, 'name': parts[5], 'value': parts[6], 'httpOnly': http_only})
+                           'expires': expires, 'name': parts[5], 'value': parts[6], 'httpOnly': http_only,
+                           'hostOnly': parts[1].strip().upper() != 'TRUE' and not parts[0].startswith('.')})      # column 2: "also for subdomains"
     return parsed
 
 
@@ -86,6 +90,13 @@ def to_cdp_cookie(c, now=None):
     else:
         param['domain'] = '.' + host
 
+    # A partitioned cookie (CHIPS) belongs to one site it was set inside of.  Without this it came back as an ordinary cookie, sent everywhere.
+    partition = c.get('partitionKey')
+    if isinstance(partition, dict) and isinstance(partition.get('topLevelSite'), str) and partition['topLevelSite']:
+        param['partitionKey'] = {'topLevelSite': partition['topLevelSite'], 'hasCrossSiteAncestor': bool(partition.get('hasCrossSiteAncestor', True))}
+        if not secure:
+            return None, 'a partitioned cookie must be secure'
+
     same_site = _SAMESITE.get(str(c.get('sameSite') or c.get('samesite') or '').strip().lower())
     if same_site == 'None' and not secure:
         same_site = None                      # SameSite=None is only valid together with Secure
@@ -109,28 +120,37 @@ def to_cdp_cookie(c, now=None):
 
 
 # ---------------------------------------------------------------------------------------------- session
+# Every request goes to a proxy that does not exist (also requests to this PC itself), and no name can be looked up.
+NO_NETWORK = ('--proxy-server=http://127.0.0.1:1', '--proxy-bypass-list=<-loopback>', '--host-resolver-rules=MAP * ^NOTFOUND')
+
+
 def _chrome_args_for_cookie_work(chrome_exec, user_data_dir):
-    return [chrome_exec, f'--user-data-dir={user_data_dir}', '--remote-debugging-port=0', '--headless=new',
+    return [chrome_exec, f'--user-data-dir={user_data_dir}', '--headless=new',
+            '--no-startup-window',                                   # nothing is opened, so nothing is restored either
+            '--do-not-de-elevate',                                   # (GhostCore "as administrator": without this it would start itself again and lose its line to us)
             '--no-first-run', '--no-default-browser-check', '--disable-background-networking', '--disable-sync',
-            '--disable-extensions', '--no-proxy-server', '--disable-breakpad', 'about:blank']
+            '--disable-extensions', '--disable-breakpad', '--disable-domain-reliability', '--disable-component-update', '--no-pings',
+            *NO_NETWORK]
 
 
 @contextlib.contextmanager
-def cookie_session(user_data_dir, port=None, chrome_exec=None, log=None, start_timeout=25.0):
+def cookie_session(user_data_dir, where=None, chrome_exec=None, log=None, start_timeout=25.0):
     """Yield a CdpConnection to the browser that owns `user_data_dir`.
 
-    `port` is the DevTools port of a running profile, if known. Without it the folder's DevToolsActivePort file is
-    consulted, and if no browser is running a temporary headless one is started and closed again afterwards."""
+    `where`: how the running profile's browser is reached (its private line or its port), if known. Without it the record in the folder is
+    consulted, and if no browser is running a temporary one without a window is started, on a private line, and closed again afterwards."""
     say = log or (lambda m: None)
     os.makedirs(user_data_dir, exist_ok=True)
 
-    if port is None:
+    if where is None:
         found = cdp_client.find_running_browser(user_data_dir)
+        if found and found['where'] is None:
+            raise CookieError(f"The profile is open, but its window cannot be reached ({found['lost']}). Stop the profile first.")
         if found:
-            port = found['port']
-    if port is not None:
+            where = found['where']
+    if where is not None:
         try:
-            conn = CdpConnection(port, timeout=20)
+            conn = CdpConnection(where, timeout=20)
         except CdpError as exc:
             raise CookieError(str(exc)) from exc
         try:
@@ -146,42 +166,30 @@ def cookie_session(user_data_dir, port=None, chrome_exec=None, log=None, start_t
     kwargs = {}
     if sys.platform == 'win32':
         kwargs['creationflags'] = 0x08000000                      # CREATE_NO_WINDOW
-    proc = subprocess.Popen(_chrome_args_for_cookie_work(chrome_exec, user_data_dir),
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
-    conn = None
     try:
-        deadline = time.time() + start_timeout
-        temp_port = None
-        while time.time() < deadline:
-            if proc.poll() is not None:
+        proc, line = cdp_pipe.start(_chrome_args_for_cookie_work(chrome_exec, user_data_dir), keep=False,      # (it ends with us, whatever happens to us)
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
+    except OSError as exc:
+        raise CookieError(f'The browser could not be started ({exc.strerror or exc}).') from exc
+    try:
+        try:
+            cdp_client.wait_for_browser(line, proc, user_data_dir, start_timeout)
+        except CdpError as exc:
+            if line.closed.is_set():
                 raise CookieError('The profile is open in a browser that GhostCore does not control. Close that window first, '
-                                  'or launch the profile from GhostCore and try again.')
-            file_port, ws_path = cdp_client.read_devtools_active_port(user_data_dir)
-            if file_port and cdp_client.same_browser_instance(file_port, ws_path):
-                temp_port = file_port
-                break
-            time.sleep(0.15)
-        if temp_port is None:
-            raise CookieError('The browser did not start in time. Is the profile folder locked by another program?')
-        say(f'[Cookies] temporary headless browser on port {temp_port}')
-        conn = CdpConnection(temp_port, timeout=20)
-        yield conn
+                                  'or launch the profile from GhostCore and try again.') from exc
+            raise CookieError('The browser did not start in time. Is the profile folder locked by another program?') from exc
+        say('[Cookies] temporary browser without a window')
+        yield CdpConnection(line, timeout=20)
     finally:
-        if conn is not None:
-            conn.close()
-        stopped = False
         if proc.poll() is None:
-            try:
-                p = cdp_client.read_devtools_active_port(user_data_dir)[0]
-                stopped = cdp_client.close_browser(p, pid=proc.pid, timeout=12) if p else False
-            except Exception:
-                stopped = False
+            cdp_client.close_browser(line, pid=proc.pid, timeout=12)
+        line.close()
         if proc.poll() is None:
             try:
                 proc.wait(timeout=3)
             except Exception:
                 cdp_client.kill_process_tree(proc.pid)
-        cdp_client.remove_devtools_active_port(user_data_dir)
 
 
 # ---------------------------------------------------------------------------------------------- operations
@@ -231,6 +239,8 @@ def export_cookies(conn):
             item['expirationDate'] = int(c['expires'])
         if c.get('sameSite'):
             item['sameSite'] = c['sameSite']
+        if c.get('partitionKey'):
+            item['partitionKey'] = c['partitionKey']
         out.append(item)
     return out
 

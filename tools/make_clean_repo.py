@@ -20,13 +20,15 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 import secret_scan  # noqa: E402
 
-NEVER_COPY_DIRS = {'.git', 'browser_core', 'extract_tmp', '_pre_fix_backup', '__pycache__', 'node_modules', 'profiles', 'profiles_data', 'scratch'}
+NEVER_COPY_DIRS = {'.git', 'browser_core', 'browser_core_new', 'browser_core_previous', 'browser_core_previous_old', 'browser_core_swap', 'extract_tmp', '_pre_fix_backup', '__pycache__', 'node_modules',
+                   'profiles', 'profiles_data', 'backups', 'scratch'}
 
 
 def tracked_or_new_files():
-    out = subprocess.run(['git', 'ls-files', '--cached', '--others', '--exclude-standard'], cwd=ROOT, capture_output=True, text=True)
-    if out.returncode == 0 and out.stdout.strip():
-        return [n for n in out.stdout.splitlines() if n]
+    # -z: without it git writes a name with an accent in quotes and with numbers, and the file would be left out
+    out = subprocess.run(['git', 'ls-files', '--cached', '--others', '--exclude-standard', '-z'], cwd=ROOT, capture_output=True)
+    if out.returncode == 0 and out.stdout:
+        return [os.fsdecode(n) for n in out.stdout.split(b'\0') if n]
     files = []
     for root, dirs, names in os.walk(ROOT):
         dirs[:] = [d for d in dirs if d not in NEVER_COPY_DIRS]

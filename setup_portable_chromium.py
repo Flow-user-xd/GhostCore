@@ -1,12 +1,19 @@
+"""Installs the browser engine GhostCore uses: a portable ungoogled-chromium for Windows from the project's own releases on GitHub.
+
+The new engine is unpacked NEXT TO the old one and only takes its place when it is complete; the old one stays in browser_core_previous, so
+one click (or --rollback) brings it back.  Nothing is ever copied over a browser that is in use.
+"""
+import hashlib
+import http.client
+import json
 import os
 import re
-import sys
-import hashlib
-import zipfile
-import urllib.request
-import json
 import shutil
+import sys
 import time
+import urllib.error
+import urllib.request
+import zipfile
 
 if sys.platform == 'win32':
     try:
@@ -15,33 +22,45 @@ if sys.platform == 'win32':
     except Exception:
         pass
 
-CURATED_VERSIONS = [
-    {
-        "label": "Chromium 154 (Latest Stable - 154.0.8037.57) [Recommended]",
-        "version": "154.0.8037.57",
-        "tag": "154.0.8037.57-1.1",
-        "major": "154",
-        "url": "https://github.com/ungoogled-software/ungoogled-chromium-windows/releases/download/154.0.8037.57-1.1/ungoogled-chromium_154.0.8037.57-1.1_windows_x64.zip"
-    },
-    {
-        "label": "Chromium 153 (Calibrated Stable - 153.0.8010.36) [Calibrated]",
-        "version": "153.0.8010.36",
-        "tag": "153.0.8010.36-1.1",
-        "major": "153",
-        "url": "https://github.com/ungoogled-software/ungoogled-chromium-windows/releases/download/153.0.8010.36-1.1/ungoogled-chromium_153.0.8010.36-1.1_windows_x64.zip"
-    },
-    {
-        "label": "Chromium 151 (LTS Baseline - 151.0.7922.173)",
-        "version": "151.0.7922.173",
-        "tag": "151.0.7922.173-1.1",
-        "major": "151",
-        "url": "https://github.com/ungoogled-software/ungoogled-chromium-windows/releases/download/151.0.7922.173-1.1/ungoogled-chromium_151.0.7922.173-1.1_windows_x64.zip"
-    }
-]
+HERE = os.path.dirname(os.path.abspath(__file__))
+ENGINE_DIR = os.path.join(HERE, 'browser_core')
+NEW_DIR = os.path.join(HERE, 'browser_core_new')
+PREVIOUS_DIR = os.path.join(HERE, 'browser_core_previous')
+ZIP_PATH = os.path.join(HERE, 'chromium_portable.zip')
 
 ALLOWED_DOWNLOAD_PREFIX = 'https://github.com/ungoogled-software/ungoogled-chromium-windows/releases/download/'
 MAX_UNPACKED_BYTES = 6 * 1024 ** 3
+MAX_DOWNLOAD_BYTES = 1024 ** 3
 MAX_ENTRIES = 60000
+VERSION_RE = re.compile(r'^v?\d{1,3}(\.\d{1,6}){0,3}(-\d{1,3}(\.\d{1,3})?)?$')          # 158 / 158.0.8127.88 / 158.0.8127.88-1.1
+TAG_RE = re.compile(r'^\d{2,3}(\.\d{1,6}){3}-\d{1,3}(\.\d{1,3})?$')
+
+
+def asset_url(tag):
+    """The one address a release is downloaded from.  Built here from a checked tag, never taken from a request."""
+    if not TAG_RE.match(str(tag or '')):
+        raise ValueError(f'not a release tag: {str(tag)[:60]!r}')
+    return f'{ALLOWED_DOWNLOAD_PREFIX}{tag}/ungoogled-chromium_{tag}_windows_x64.zip'
+
+
+def _release(tag, sha256='', label=''):
+    version = tag.split('-')[0]
+    return {'label': label or f'Chromium {version} ({tag})', 'version': version, 'tag': tag, 'major': version.split('.')[0], 'url': asset_url(tag), 'sha256': sha256}
+
+
+# Only used when GitHub's list cannot be read and no earlier list is stored.  With the checksums GitHub publishes for these files.
+CURATED_VERSIONS = [
+    _release('158.0.8127.107-1.1', '962185d5444fd0fa852b0d4ccbf1773a55c1797394621c087c85464cfc7b3cb4'),
+    _release('157.0.8103.78-1.1', '2b1d113b055f827b573cd1fa2bc46511691c0aa427802397cfc05e52350ef212'),
+    _release('156.0.8078.79-1.1', 'a97c5378e16075967660f85cc34150444a9cfbc79733f048b9c6b42a851e4eb9'),
+]
+TESTED_MAJOR = 158               # the newest engine series this version of GhostCore was tested with (the dashboard says so before it offers a newer one)
+_source = {'name': 'built-in'}
+
+
+def release_source():
+    """Where the last list came from: 'github' (now), 'cache' (an earlier list) or 'built-in' (GitHub could not be reached)."""
+    return _source['name']
 
 
 def _sha256_file(path):
@@ -64,69 +83,74 @@ def _check_zip_is_sane(zip_ref):
 
 
 def get_cache_path():
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    return os.path.join(base_dir, 'browser_core', 'releases_cache.json')
+    return os.path.join(ENGINE_DIR, 'releases_cache.json')
+
+
+def _read_cache():
+    try:
+        with open(get_cache_path(), 'r', encoding='utf-8') as f:
+            cached = json.load(f)
+        good = [r for r in cached.get('releases') or [] if isinstance(r, dict) and TAG_RE.match(str(r.get('tag') or ''))]
+        return float(cached.get('timestamp') or 0), [_release(r['tag'], str(r.get('sha256') or '').lower()) for r in good]
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0.0, []
+
 
 def fetch_all_releases(force_refresh=False):
     """
     Fetch up to 100 releases from GitHub API with local caching (12 hours).
-    Returns a list of dicts: {'label', 'version', 'tag', 'major', 'url'}.
+    Returns a list of dicts: {'label', 'version', 'tag', 'major', 'url', 'sha256'}, newest first.
     """
-    cache_path = get_cache_path()
-    if not force_refresh and os.path.exists(cache_path):
-        try:
-            with open(cache_path, 'r', encoding='utf-8') as f:
-                cached = json.load(f)
-                if time.time() - cached.get('timestamp', 0) < 43200 and cached.get('releases'):
-                    return cached['releases']
-        except Exception:
-            pass
-
+    stored_at, cached = _read_cache()
+    if cached and not force_refresh and time.time() - stored_at < 43200:
+        _source['name'] = 'cache'
+        return cached
     try:
         req = urllib.request.Request(
             'https://api.github.com/repos/ungoogled-software/ungoogled-chromium-windows/releases?per_page=100',
-            headers={'User-Agent': 'GhostCore-Installer/2.0'}
+            headers={'User-Agent': 'Mozilla/5.0', 'Accept': 'application/vnd.github+json'}
         )
         with urllib.request.urlopen(req, timeout=8) as resp:
-            data = json.loads(resp.read().decode('utf-8'))
-            results = []
-            for rel in data:
-                tag = rel.get('tag_name', '')
-                for asset in rel.get('assets', []):
-                    name = asset.get('name', '')
-                    if 'windows_x64.zip' in name and 'installer' not in name:
-                        clean_ver = tag.split('-')[0]
-                        major = clean_ver.split('.')[0] if '.' in clean_ver else ''
-                        digest = str(asset.get('digest') or '')
-                        results.append({
-                            "label": f"Chromium {clean_ver} ({tag})",
-                            "version": clean_ver,
-                            "tag": tag,
-                            "major": major,
-                            "url": asset.get('browser_download_url'),
-                            # GitHub reports a SHA-256 for release assets; used to verify the download.
-                            "sha256": digest.split(':', 1)[1].lower() if digest.lower().startswith('sha256:') else ''
-                        })
-                        break
-            if results:
-                try:
-                    os.makedirs(os.path.dirname(cache_path), exist_ok=True)
-                    with open(cache_path, 'w', encoding='utf-8') as f:
-                        json.dump({'timestamp': time.time(), 'releases': results}, f, indent=2)
-                except Exception:
-                    pass
-                return results
-    except Exception:
-        if os.path.exists(cache_path):
+            data = json.loads(resp.read(32 * 1024 * 1024).decode('utf-8'))
+        results = []
+        for rel in data:
+            tag = str(rel.get('tag_name') or '')
+            if not TAG_RE.match(tag):
+                continue
+            wanted = asset_url(tag).rsplit('/', 1)[1]
+            asset = next((a for a in rel.get('assets') or [] if a.get('name') == wanted), None)
+            if asset:
+                # GitHub reports a SHA-256 for release assets; used to verify the download.
+                digest = str(asset.get('digest') or '').lower()
+                results.append(_release(tag, digest.split(':', 1)[1] if digest.startswith('sha256:') else ''))
+        if results:
+            _source['name'] = 'github'
             try:
-                with open(cache_path, 'r', encoding='utf-8') as f:
-                    cached = json.load(f)
-                    if cached.get('releases'):
-                        return cached['releases']
-            except Exception:
+                os.makedirs(ENGINE_DIR, exist_ok=True)
+                with open(get_cache_path(), 'w', encoding='utf-8') as f:
+                    json.dump({'timestamp': time.time(), 'releases': results}, f, indent=2)
+            except OSError:
                 pass
+            return results
+    except Exception:
+        pass
+    if cached:
+        _source['name'] = 'cache'
+        return cached
+    _source['name'] = 'built-in'
+    return list(CURATED_VERSIONS)
 
-    return CURATED_VERSIONS
+
+def version_key(version):
+    """'158.0.8127.88' -> (158, 0, 8127, 88), so that versions can be compared; () when it is none."""
+    parts = str(version or '').split('.')
+    return tuple(map(int, parts)) if all(p.isdigit() for p in parts) else ()
+
+
+def newest_release(releases):
+    """The release with the highest version.  (GitHub's list goes by date: a repair of an old series can stand in front.)"""
+    return max(releases, key=lambda r: (version_key(r['version']), r['tag']), default=None)
+
 
 def fetch_latest_releases(limit=3):
     """Return top distinct major curated or newest releases."""
@@ -171,9 +195,9 @@ def fetch_series_releases(series_str):
 
 def probe_direct_url(tag):
     """Verify if a direct GitHub release asset URL exists via HTTP HEAD."""
-    url = f"https://github.com/ungoogled-software/ungoogled-chromium-windows/releases/download/{tag}/ungoogled-chromium_{tag}_windows_x64.zip"
     try:
-        req = urllib.request.Request(url, headers={'User-Agent': 'GhostCore-Installer/2.0'}, method='HEAD')
+        url = asset_url(tag)
+        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'}, method='HEAD')
         with urllib.request.urlopen(req, timeout=6) as resp:
             if resp.status in (200, 302):
                 return url
@@ -181,90 +205,49 @@ def probe_direct_url(tag):
         pass
     return None
 
+
+def _probe(query):
+    """A release that is not in the list (GitHub's list ends after 100): ask for the file itself."""
+    tags = [query] if '-' in query else [f"{query}-1.1", f"{query}-1", f"{query}-1.2", f"{query}-2.1"]
+    return next((_release(tag) for tag in tags if TAG_RE.match(tag) and probe_direct_url(tag)), None)
+
+
+def _clean_query(ver_input):
+    query = str(ver_input or '').strip().lower().lstrip('v')
+    return query if VERSION_RE.match(query) else ''
+
+
 def fetch_specific_version(ver_input):
     """
-    Search for a specific version or tag across releases, or probe direct GitHub release tags.
-    Handles inputs like '150.0.7871.186', '150.0.7871.186-1.1', or '148.0.7778.215'.
+    The release for a version or tag ('158.0.8127.88', '150.0.7871.186-1.1') or the newest one of a series ('158'), or None when there is none.
     """
-    if not ver_input:
+    query = _clean_query(ver_input)
+    if not query:
         return None
-    query = str(ver_input).strip().lstrip('v')
     all_rels = fetch_all_releases()
-
-    # 1. Exact match in release list
     for r in all_rels:
-        if r.get('version') == query or r.get('tag') == query:
+        if query in (r.get('version'), r.get('tag')):
             return r
-
-    # 2. Prefix / partial match in release list
-    for r in all_rels:
-        if r.get('version', '').startswith(query) or query in r.get('tag', ''):
+    for r in all_rels:                               # the list is newest first
+        if r.get('version', '').startswith(query + '.') or r.get('tag', '').startswith(query + '-') or r.get('tag', '').startswith(query + '.'):
             return r
+    return _probe(query)
 
-    # 3. Direct HEAD probe with candidate tag suffixes
-    candidates = []
-    if '-' in query:
-        candidates.append(query)
-    else:
-        candidates.extend([f"{query}-1.1", f"{query}-1", f"{query}-1.2", f"{query}-2.1", query])
-
-    for tag in candidates:
-        live_url = probe_direct_url(tag)
-        if live_url:
-            clean_ver = tag.split('-')[0]
-            major = clean_ver.split('.')[0] if '.' in clean_ver else ''
-            return {
-                "label": f"Chromium {clean_ver} ({tag}) [Direct Verified]",
-                "version": clean_ver,
-                "tag": tag,
-                "major": major,
-                "url": live_url
-            }
-
-    return None
 
 def search_all_specific_versions(ver_input):
     """
     Returns a list of all matching versions for a specific string.
     Useful for frontend queries that expect multiple results.
     """
-    if not ver_input:
+    query = _clean_query(ver_input)
+    if not query:
         return []
-    query = str(ver_input).strip().lstrip('v')
-    all_rels = fetch_all_releases()
-    
-    matches = []
-    
-    # Prefix / partial match in release list
-    for r in all_rels:
-        if r.get('version', '').startswith(query) or query in r.get('tag', ''):
-            matches.append(r)
-            
+    matches = [r for r in fetch_all_releases() if r.get('version', '').startswith(query) or query in r.get('tag', '')]
     if matches:
         return matches
+    found = _probe(query)
+    return [found] if found else []
 
-    # If no matches found in known releases, fallback to direct HEAD probe
-    candidates = []
-    if '-' in query:
-        candidates.append(query)
-    else:
-        candidates.extend([f"{query}-1.1", f"{query}-1", f"{query}-1.2", f"{query}-2.1", query])
-
-    for tag in candidates:
-        live_url = probe_direct_url(tag)
-        if live_url:
-            clean_ver = tag.split('-')[0]
-            major = clean_ver.split('.')[0] if '.' in clean_ver else ''
-            matches.append({
-                "label": f"Chromium {clean_ver} ({tag}) [Direct Verified]",
-                "version": clean_ver,
-                "tag": tag,
-                "url": live_url,
-                "major": major
-            })
-            break # Just return the first valid direct probe to save time
-
-    return matches
 
 def prompt_version_choice(top_versions):
     while True:
@@ -277,7 +260,7 @@ def prompt_version_choice(top_versions):
             print(f"  [{i}] {v['label']}")
         
         print("  [4] Filter by Major Series (e.g. 150, 149, 148...) -> List & Pick")
-        print("  [5] Custom Specific Version (e.g. 150.0.7871.186, 148.0.7778.215)")
+        print("  [5] Custom Specific Version (e.g. 158.0.8127.107, 150.0.7871.186)")
         print("\n" + "-" * 65)
         
         choice = input("Enter choice [1-5] (Press Enter for [1]): ").strip()
@@ -341,7 +324,7 @@ def prompt_version_choice(top_versions):
                 print("\n" + "=" * 65)
                 print("   [Option 5] Install Specific Chromium Version")
                 print("=" * 65)
-                ver_input = input("Enter specific version or tag (e.g. 150.0.7871.186, 148.0.7778.215) [or '0' to back]: ").strip()
+                ver_input = input("Enter specific version or tag (e.g. 158.0.8127.107, 150.0.7871.186) [or '0' to back]: ").strip()
                 
                 if ver_input in ('0', 'b', 'back', 'exit', 'q'):
                     break
@@ -351,7 +334,7 @@ def prompt_version_choice(top_versions):
                 print(f"\n[*] Searching releases and verifying asset for version '{ver_input}'...")
                 specific = fetch_specific_version(ver_input)
                 if specific:
-                    print(f"\n[+] Successfully verified release package:")
+                    print("\n[+] Successfully verified release package:")
                     print(f"    Label:   {specific['label']}")
                     print(f"    Version: {specific['version']}")
                     print(f"    URL:     {specific['url']}\n")
@@ -360,189 +343,244 @@ def prompt_version_choice(top_versions):
                         return specific
                 else:
                     print(f"\n[!] Could not locate a verified Windows x64 release for '{ver_input}'.")
-                    print("    Examples of valid versions: 154.0.8037.57, 150.0.7871.186, 148.0.7778.215")
+                    print("    Examples of valid versions: 158.0.8127.107, 150.0.7871.186, 148.0.7778.215")
                     print("    Please verify the version and try again.\n")
         else:
             print("[!] Invalid selection. Please enter a number between 1 and 5.")
 
-def download_and_setup_portable_chromium(force_interactive=False, chosen_version=None, progress_callback=None):
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    target_dir = os.path.join(base_dir, 'browser_core')
-    chrome_exec = os.path.join(target_dir, 'chrome.exe')
+# ---------------------------------------------------------------------------------------------- download
+def _download(url, zip_path, say):
+    """Fetch the package, going on where an interrupted attempt stopped.  Raises RuntimeError with a sentence for the person."""
+    total, problem = 0, ''
+    for attempt in range(10):
+        have = os.path.getsize(zip_path) if os.path.exists(zip_path) else 0
+        if total and have == total:
+            return
+        if have > MAX_DOWNLOAD_BYTES or (total and have > total):
+            os.remove(zip_path)
+            have = 0
+        headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
+        if have:
+            headers['Range'] = f'bytes={have}-'
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as resp:
+                if have and resp.status != 206:
+                    have = 0                         # the server sends the whole file again: start over instead of appending it
+                length = int(resp.headers.get('Content-Length') or 0)
+                total = have + length if length else 0
+                last = 0.0
+                with open(zip_path, 'ab' if have else 'wb') as out:
+                    while True:
+                        block = resp.read(1024 * 256)
+                        if not block:
+                            break
+                        out.write(block)
+                        have += len(block)
+                        if have > MAX_DOWNLOAD_BYTES:
+                            raise RuntimeError('The download is far larger than a browser package; it was stopped.')
+                        if time.time() - last > 0.5:
+                            last = time.time()
+                            say(have, total)
+            say(have, total)
+            if not total or have == total:
+                return
+            problem = 'the connection ended early'
+        except urllib.error.HTTPError as e:
+            if e.code == 416 and have:               # "nothing after that": the stored part does not fit this file
+                os.remove(zip_path)
+                continue
+            if e.code in (401, 403, 404, 410, 451):
+                raise RuntimeError(f'GitHub does not have this package (answer {e.code}). Choose another version.') from e
+            problem = f'answer {e.code}'
+        except (OSError, http.client.HTTPException) as e:
+            problem = str(getattr(e, 'reason', None) or e)
+        print(f"\n[Portable Engine] Download interrupted ({problem}). Attempt {attempt + 2} of 10 in 2 s...", flush=True)
+        time.sleep(2)
+    raise RuntimeError(f'The download did not finish ({problem}). Check the internet connection and try again.')
 
+
+# ---------------------------------------------------------------------------------------------- install
+def _unpack(zip_path):
+    """Unpack the package beside the installed engine; returns the folder that holds chrome.exe."""
+    shutil.rmtree(NEW_DIR, ignore_errors=True)
+    with zipfile.ZipFile(zip_path, 'r') as zf:
+        _check_zip_is_sane(zf)
+        inside = [i.filename.replace('\\', '/') for i in zf.infolist()]
+        homes = sorted((n.rsplit('/', 1)[0] if '/' in n else '' for n in inside if n.rsplit('/', 1)[-1].lower() == 'chrome.exe'), key=len)
+        if not homes:
+            raise RuntimeError('This package contains no chrome.exe, so it was not installed.')
+        zf.extractall(NEW_DIR)
+    folder = os.path.join(NEW_DIR, *homes[0].split('/')) if homes[0] else NEW_DIR
+    if os.path.getsize(os.path.join(folder, 'chrome.exe')) < 100 * 1024:
+        raise RuntimeError('The chrome.exe in this package is not complete, so it was not installed.')
+    return folder
+
+
+IN_USE = 'The browser engine is still in use, so it was not replaced. Close every GhostCore browser window (and GhostCore itself, when this was started from a .bat file), then try again.'
+
+
+def _has_engine(folder):
+    return os.path.isfile(os.path.join(folder, 'chrome.exe'))
+
+
+def _move(src, dst):
+    for attempt in range(10):
+        try:
+            os.rename(src, dst)
+            return
+        except OSError:
+            if attempt == 9:
+                raise
+            time.sleep(0.5)                          # virus scanners look at new files for a moment
+
+
+def _put_in_place(new_folder):
+    """The new engine takes the place of the old one, which stays in browser_core_previous.  All or nothing: when Windows refuses because a
+    file is in use, everything is as it was before."""
+    older = PREVIOUS_DIR + '_old'
+    shutil.rmtree(older, ignore_errors=True)
+    if os.path.isfile(get_cache_path()):
+        shutil.copy2(get_cache_path(), os.path.join(new_folder, 'releases_cache.json'))
+    keep = _has_engine(ENGINE_DIR)
+    if os.path.isdir(PREVIOUS_DIR):
+        _move(PREVIOUS_DIR, older)
+    try:
+        if os.path.isdir(ENGINE_DIR):
+            _move(ENGINE_DIR, PREVIOUS_DIR)
+    except OSError as e:
+        if os.path.isdir(older):
+            _move(older, PREVIOUS_DIR)
+        raise RuntimeError(IN_USE) from e
+    try:
+        _move(new_folder, ENGINE_DIR)
+    except OSError as e:
+        if os.path.isdir(PREVIOUS_DIR):
+            _move(PREVIOUS_DIR, ENGINE_DIR)
+        if os.path.isdir(older):
+            _move(older, PREVIOUS_DIR)
+        raise RuntimeError(f'The new engine could not be put in place ({e.strerror or e}); the old one is still there.') from e
+    if not keep:                                     # there was no engine before, only the stored release list
+        shutil.rmtree(PREVIOUS_DIR, ignore_errors=True)
+    shutil.rmtree(older, ignore_errors=True)
+    shutil.rmtree(NEW_DIR, ignore_errors=True)
+
+
+def has_previous_engine():
+    return _has_engine(PREVIOUS_DIR)
+
+
+def rollback_engine():
+    """Swap the engine with the one before it (and back again).  Raises RuntimeError when there is none or a browser is open."""
+    if not _has_engine(PREVIOUS_DIR):
+        raise RuntimeError('There is no earlier engine to go back to.')
+    aside = ENGINE_DIR + '_swap'
+    shutil.rmtree(aside, ignore_errors=True)
+    there = os.path.isdir(ENGINE_DIR)                # (not there: an installation was cut off between its two renames)
+    try:
+        if there:
+            _move(ENGINE_DIR, aside)
+    except OSError as e:
+        raise RuntimeError(IN_USE) from e
+    try:
+        _move(PREVIOUS_DIR, ENGINE_DIR)
+    except OSError as e:
+        if there:
+            _move(aside, ENGINE_DIR)
+        raise RuntimeError(f'The earlier engine could not be put in place ({e.strerror or e}); nothing was changed.') from e
+    if there:
+        _move(aside, PREVIOUS_DIR)
+    return os.path.join(ENGINE_DIR, 'chrome.exe')
+
+
+def choose_release(chosen_version):
+    """The release for what a person typed: a version, a tag, a series, or 1-3 for the entries of the short list.  Raises RuntimeError when there is
+    none: it used to install the newest version instead, without a word."""
+    text = str(chosen_version).strip()
+    if text in ('1', '2', '3'):
+        versions = fetch_latest_releases(3)
+        if int(text) <= len(versions):
+            return versions[int(text) - 1]
+    found = fetch_specific_version(text)
+    if not found:
+        raise RuntimeError(f'There is no Windows package for version "{text[:40]}".')
+    return found
+
+
+def download_and_setup_portable_chromium(force_interactive=False, chosen_version=None, progress_callback=None, may_replace=None):
+    """Download, check and install an engine; returns the path of chrome.exe, or None (the reason was printed and given to progress_callback).
+    `may_replace`: asked right before the swap; False when a browser was started in the meantime."""
+    tell = progress_callback or (lambda info: None)
+    chrome_exec = os.path.join(ENGINE_DIR, 'chrome.exe')
     if os.path.exists(chrome_exec) and not force_interactive and not chosen_version:
         print(f"[Portable Engine] Portable Chromium already installed at: {chrome_exec}")
+        tell({"status": "ready", "percent": 100, "chromePath": chrome_exec})
         return chrome_exec
-
-    versions = fetch_latest_releases(3)
-    if chosen_version:
-        if isinstance(chosen_version, dict):
-            selected = chosen_version
-        else:
-            ver_str = str(chosen_version).strip()
-            selected = fetch_specific_version(ver_str)
-            if not selected and ver_str.isdigit() and len(ver_str) <= 3:
-                series_rels = fetch_series_releases(ver_str)
-                if series_rels:
-                    selected = series_rels[0]
-            if not selected:
-                try:
-                    idx = int(ver_str) - 1
-                    if 0 <= idx < len(versions):
-                        selected = versions[idx]
-                except Exception:
-                    pass
-            if not selected:
-                selected = next((v for v in versions if ver_str in v.get('version', '') or ver_str in v.get('label', '')), None)
-            if not selected:
-                selected = versions[0]
-    elif force_interactive:
-        selected = prompt_version_choice(versions)
-    else:
-        selected = versions[0]
-
-    url = selected['url']
-    if not str(url).startswith(ALLOWED_DOWNLOAD_PREFIX):
-        msg = 'Refusing to download from an unexpected address (only the official ungoogled-chromium-windows releases are allowed).'
-        print(f"\n[Portable Engine Error] {msg}")
-        if progress_callback:
-            progress_callback({"status": "error", "error": msg})
-        return None
-
-    print(f"\n[Portable Engine] Selected: {selected['label']}")
-    print(f"[Portable Engine] Downloading from: {url}")
-    if progress_callback:
-        progress_callback({"status": "starting", "percent": 0, "label": selected['label'], "version": selected.get('version', '')})
-
-    os.makedirs(target_dir, exist_ok=True)
-    zip_path = os.path.join(base_dir, 'chromium_portable.zip')
-    if os.path.exists(zip_path):
-        try:
-            os.remove(zip_path)
-        except Exception:
-            pass
-
     try:
-        total_size = 0
-        try:
-            head_req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'}, method='HEAD')
-            with urllib.request.urlopen(head_req, timeout=10) as h_resp:
-                total_size = int(h_resp.headers.get('content-length', 0))
-        except Exception:
-            pass
+        if chosen_version:
+            selected = choose_release(chosen_version)
+        elif force_interactive:
+            selected = prompt_version_choice(fetch_latest_releases(3))
+        else:
+            selected = fetch_latest_releases(3)[0]
+        url = asset_url(selected['tag'])
+        print(f"\n[Portable Engine] Selected: {selected['label']}")
+        print(f"[Portable Engine] Downloading from: {url}")
+        tell({"status": "downloading", "percent": 0, "label": selected['label'], "version": selected['version']})
+        if shutil.disk_usage(HERE).free < 1.5 * 1024 ** 3:
+            raise RuntimeError('There is not enough free space on this drive (1.5 GB are needed while the engine is unpacked).')
 
-        max_retries = 10
-        for attempt in range(max_retries):
-            downloaded = os.path.getsize(zip_path) if os.path.exists(zip_path) else 0
-            if total_size > 0 and downloaded >= total_size:
-                print("\n[Portable Engine] Download complete!")
-                break
+        def progress(have, total):
+            percent = int(have * 100 / total) if total else 0
+            sys.stdout.write(f"\r[Portable Engine] Downloading: {percent}% [{have / 1048576:.1f} MB / {total / 1048576:.1f} MB]")
+            sys.stdout.flush()
+            tell({"status": "downloading", "percent": percent, "mb_done": round(have / 1048576, 1), "mb_total": round(total / 1048576, 1), "label": selected['label']})
 
-            headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
-            if downloaded > 0:
-                headers['Range'] = f"bytes={downloaded}-"
-
-            try:
-                req = urllib.request.Request(url, headers=headers)
-                mode = 'ab' if downloaded > 0 else 'wb'
-                with urllib.request.urlopen(req, timeout=30) as resp, open(zip_path, mode) as out:
-                    if total_size == 0 and resp.headers.get('content-length'):
-                        total_size = downloaded + int(resp.headers.get('content-length'))
-
-                    block_size = 1024 * 128
-                    last_cb_time = 0
-                    while True:
-                        buffer = resp.read(block_size)
-                        if not buffer:
-                            break
-                        downloaded += len(buffer)
-                        out.write(buffer)
-                        percent = int(downloaded * 100 / total_size) if total_size > 0 else 0
-                        mb_done = downloaded / (1024 * 1024)
-                        mb_total = total_size / (1024 * 1024) if total_size > 0 else 0
-                        sys.stdout.write(f"\r[Portable Engine] Downloading: {percent}% [{mb_done:.1f} MB / {mb_total:.1f} MB]")
-                        sys.stdout.flush()
-
-                        cur_time = time.time()
-                        if progress_callback and (cur_time - last_cb_time > 0.5 or downloaded >= total_size):
-                            last_cb_time = cur_time
-                            progress_callback({
-                                "status": "downloading",
-                                "percent": percent,
-                                "mb_done": round(mb_done, 1),
-                                "mb_total": round(mb_total, 1),
-                                "label": selected['label']
-                            })
-
-                if total_size > 0 and downloaded >= total_size:
-                    break
-            except Exception as retry_err:
-                print(f"\n[Portable Engine] Download interrupted ({retry_err}). Retrying attempt {attempt + 1}/{max_retries} in 2s...")
-                time.sleep(2)
-
-        if total_size > 0 and os.path.getsize(zip_path) != total_size:
-            raise RuntimeError('Download was incomplete. Please try again.')
+        if os.path.exists(ZIP_PATH):
+            os.remove(ZIP_PATH)
+        _download(url, ZIP_PATH, progress)
 
         # Integrity check: GitHub's published SHA-256 for the asset, or one you pin yourself.
         expected_sha = (os.environ.get('GHOSTCORE_CHROMIUM_SHA256') or selected.get('sha256') or '').strip().lower()
-        actual_sha = _sha256_file(zip_path)
+        actual_sha = _sha256_file(ZIP_PATH)
+        if expected_sha and actual_sha != expected_sha:
+            os.remove(ZIP_PATH)
+            raise RuntimeError(f'The checksum does not match, so the download was deleted (expected {expected_sha}, got {actual_sha}).')
         if expected_sha:
-            if actual_sha != expected_sha:
-                try:
-                    os.remove(zip_path)
-                except Exception:
-                    pass
-                raise RuntimeError(f'Checksum mismatch - the download was deleted. expected {expected_sha}, got {actual_sha}')
             print(f"\n[Portable Engine] SHA-256 verified: {actual_sha}")
         else:
             print(f"\n[Portable Engine] No published checksum for this release. SHA-256 of the download: {actual_sha}")
             print("[Portable Engine] You can compare it with the release page, or pin it with GHOSTCORE_CHROMIUM_SHA256.")
 
-        print("\n[Portable Engine] Download finished! Extracting packages...")
-        if progress_callback:
-            progress_callback({"status": "extracting", "percent": 100, "label": selected['label']})
-
-        extract_tmp = os.path.join(base_dir, 'extract_tmp')
-        if os.path.exists(extract_tmp):
-            shutil.rmtree(extract_tmp, ignore_errors=True)
-
-        with zipfile.ZipFile(zip_path, 'r') as zip_ref:
-            _check_zip_is_sane(zip_ref)
-            zip_ref.extractall(extract_tmp)
-
-            found_dir = None
-            for root, dirs, files in os.walk(extract_tmp):
-                if 'chrome.exe' in files:
-                    found_dir = root
-                    break
-
-            if found_dir:
-                shutil.copytree(found_dir, target_dir, dirs_exist_ok=True)
-                shutil.rmtree(extract_tmp, ignore_errors=True)
-                print(f"[Portable Engine] Portable Chromium successfully installed to:\n  {chrome_exec}")
-
-        if os.path.exists(zip_path):
-            os.remove(zip_path)
-
-        if progress_callback:
-            progress_callback({"status": "ready", "percent": 100, "chromePath": chrome_exec})
-
+        print("[Portable Engine] Unpacking...")
+        tell({"status": "extracting", "percent": 100, "label": selected['label']})
+        folder = _unpack(ZIP_PATH)
+        if may_replace is not None and not may_replace():
+            raise RuntimeError(IN_USE)
+        _put_in_place(folder)
+        os.remove(ZIP_PATH)
+        print(f"[Portable Engine] Portable Chromium successfully installed to:\n  {chrome_exec}")
+        tell({"status": "ready", "percent": 100, "chromePath": chrome_exec, "version": selected['version'], "checksum": bool(expected_sha)})
         return chrome_exec
-
-    except Exception as e:
-        print(f"\n[Portable Engine Error] Failed to setup portable Chromium: {e}")
-        if progress_callback:
-            progress_callback({"status": "error", "error": str(e)})
+    except (Exception, KeyboardInterrupt) as e:
+        text = 'stopped' if isinstance(e, KeyboardInterrupt) else str(e)
+        print(f"\n[Portable Engine Error] Failed to setup portable Chromium: {text}")
+        shutil.rmtree(NEW_DIR, ignore_errors=True)
+        tell({"status": "error", "error": text})
         return None
 
+
 if __name__ == '__main__':
+    if '--rollback' in sys.argv:
+        try:
+            print(f"[Portable Engine] The earlier engine is back: {rollback_engine()}")
+            sys.exit(0)
+        except RuntimeError as e:
+            print(f"[Portable Engine Error] {e}")
+            sys.exit(1)
     force = '--choose' in sys.argv or '--interactive' in sys.argv
     chosen = None
     for arg_idx, arg in enumerate(sys.argv):
-        if arg in ('--choice', '-c', '--version', '-v') and arg_idx + 1 < len(sys.argv):
+        if arg in ('--choice', '-c', '--version', '-v', '--series', '-s') and arg_idx + 1 < len(sys.argv):
             chosen = sys.argv[arg_idx + 1]
             break
-        elif arg in ('--series', '-s') and arg_idx + 1 < len(sys.argv):
-            chosen = sys.argv[arg_idx + 1]
-            break
-    download_and_setup_portable_chromium(force_interactive=force, chosen_version=chosen)
+    sys.exit(0 if download_and_setup_portable_chromium(force_interactive=force, chosen_version=chosen) else 1)

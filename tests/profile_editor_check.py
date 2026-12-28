@@ -30,9 +30,7 @@ HOSTS = {
     'qhd-125': {'threads': 20, 'deviceMemory': 32, 'screen': [2048, 1152], 'avail': [2048, 1104], 'dpr': 1.25, 'uad': {'platformVersion': '15.0.0'}, 'uadPlatform': 'Windows'},
     'win10-small': {'threads': 8, 'deviceMemory': 8, 'screen': [1366, 768], 'avail': [1366, 728], 'dpr': 1, 'uad': {'platformVersion': '10.0.0'}, 'uadPlatform': 'Windows'},
 }
-COPY = ['server.py', 'secure_store.py', 'client_hints.py', 'gpu_strings.py', 'os_support.py', 'stealth_engine.py', 'cdp_supervisor.py', 'proxy_bridge.py',
-        'store.py', 'cdp_client.py', 'cookie_ops.py', 'geo_lookup.py', 'host_info.py', 'profile_rules.py', 'index.html', 'index.css', 'app.js', 'boot.js',
-        'matrix_bg.js', 'rabbit.js', 'favicon.ico']
+COPY = sorted(n for n in os.listdir(ROOT) if n.endswith('.py')) + ['index.html', 'index.css', 'app.js', 'boot.js', 'matrix_bg.js', 'rabbit.js', 'favicon.ico']
 
 failures = []
 
@@ -68,7 +66,7 @@ def start_server(tmp, host_raw):
     host_info._write_file(host_info._from_browser(host_raw, key), key)
     host_info.SNAPSHOT_FILE = old
     port = free_port()
-    env = dict(os.environ, HOME=tmp, USERPROFILE=tmp, GHOSTCORE_PORT=str(port), GHOSTCORE_GEO_LOOKUP='0', GHOSTCORE_API_TOKEN=TOKEN,
+    env = dict(os.environ, HOME=tmp, USERPROFILE=tmp, GHOSTCORE_PORT=str(port), GHOSTCORE_GEO_LOOKUP='0', GHOSTCORE_ENGINE_CHECK='0', GHOSTCORE_API_TOKEN=TOKEN,
                GHOSTCORE_HOST_SNAPSHOT_FILE=snap, GHOSTCORE_HOST_SNAPSHOT='0', PYTHONIOENCODING='utf-8')
     proc = subprocess.Popen([sys.executable, 'server.py', '--no-browser'], cwd=app, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(100):

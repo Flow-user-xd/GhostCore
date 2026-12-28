@@ -2,6 +2,7 @@
 
 The server is started from a throw-away copy of the project with HOME pointed at a temp folder, on a random
 port, so nothing in your real profiles.json / proxies.json / profile folders is touched."""
+import errno
 import http.client
 import json
 import os
@@ -12,10 +13,10 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-COPY = ['server.py', 'secure_store.py', 'client_hints.py', 'gpu_strings.py', 'os_support.py', 'stealth_engine.py', 'cdp_supervisor.py', 'proxy_bridge.py', 'store.py', 'cdp_client.py',
-        'cookie_ops.py', 'geo_lookup.py', 'host_info.py', 'profile_rules.py', 'index.html', 'index.css', 'app.js', 'boot.js', 'matrix_bg.js', 'rabbit.js', 'favicon.ico']
+COPY = sorted(n for n in os.listdir(ROOT) if n.endswith('.py')) + ['index.html', 'index.css', 'app.js', 'boot.js', 'matrix_bg.js', 'rabbit.js', 'favicon.ico']
 TOKEN = 'unit-test-token-0123456789abcdef0123456789'
 
 
@@ -43,7 +44,7 @@ class ServerSecurityTests(unittest.TestCase):
         with open(os.path.join(cls.app, 'proxies.json'), 'w') as f:
             f.write('{"SECRET_MARKER": "must never be served"}')
         cls.port = free_port()
-        env = dict(os.environ, HOME=cls.tmp, USERPROFILE=cls.tmp, GHOSTCORE_PORT=str(cls.port), GHOSTCORE_GEO_LOOKUP='0',
+        env = dict(os.environ, HOME=cls.tmp, USERPROFILE=cls.tmp, GHOSTCORE_PORT=str(cls.port), GHOSTCORE_GEO_LOOKUP='0', GHOSTCORE_ENGINE_CHECK='0',
                    GHOSTCORE_API_TOKEN=TOKEN, PYTHONIOENCODING='utf-8')
         cls.proc = subprocess.Popen([sys.executable, 'server.py', '--no-browser'], cwd=cls.app, env=env,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -226,6 +227,42 @@ class ServerSecurityTests(unittest.TestCase):
         self.assertEqual(self.req('GET', '/api/profiles', host='evil.example')[0], 403)
 
 
+class PortTests(unittest.TestCase):
+    """The port of a GhostCore that has just ended can stay closed for some seconds on Windows."""
+    def setUp(self):
+        sys.path.insert(0, ROOT)
+        import server
+        self.server = server
+        with socket.socket() as s:
+            s.bind(('127.0.0.1', 0))
+            self.port = s.getsockname()[1]
+
+    def kind(self, refusals):
+        self.tries = 0
+
+        def make(address, handler):
+            self.tries += 1
+            if self.tries <= refusals:
+                raise OSError(errno.EADDRINUSE, 'in use')
+            return address
+        return make
+
+    def test_a_blocked_port_without_an_owner_is_tried_again(self):
+        with mock.patch.object(self.server, 'PORT', self.port):
+            self.assertEqual(self.server._listen(self.kind(2), '127.0.0.1', 10), ('127.0.0.1', self.port))
+            self.assertEqual(self.tries, 3)
+            with self.assertRaises(OSError):
+                self.server._listen(self.kind(99), '127.0.0.1', 0.1)
+
+    def test_a_port_with_an_owner_is_not_waited_for(self):
+        with socket.socket() as other:
+            other.bind(('127.0.0.1', self.port))
+            other.listen()
+            with mock.patch.object(self.server, 'PORT', self.port), self.assertRaises(OSError):
+                self.server._listen(self.kind(99), '0.0.0.0', 30)
+        self.assertEqual(self.tries, 1)
+
+
 class TokenFileTests(unittest.TestCase):
     """Without GHOSTCORE_API_TOKEN the server creates ghostcore.token once and keeps using it."""
 
@@ -245,7 +282,7 @@ class TokenFileTests(unittest.TestCase):
             for _ in range(2):
                 port = free_port()
                 env = {k: v for k, v in os.environ.items() if k != 'GHOSTCORE_API_TOKEN'}
-                env.update(HOME=tmp, USERPROFILE=tmp, GHOSTCORE_PORT=str(port), GHOSTCORE_GEO_LOOKUP='0', PYTHONIOENCODING='utf-8')
+                env.update(HOME=tmp, USERPROFILE=tmp, GHOSTCORE_PORT=str(port), GHOSTCORE_GEO_LOOKUP='0', GHOSTCORE_ENGINE_CHECK='0', PYTHONIOENCODING='utf-8')
                 proc = subprocess.Popen([sys.executable, 'server.py', '--no-browser'], cwd=app, env=env,
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 try:

@@ -10,54 +10,17 @@ functions, so a noise that differs between those functions looks like tampering:
   * CNT: a flat fill covering the whole canvas must read the same whatever was drawn below it.
   * NATIVE: canvas.toDataURL.toString() must still contain "native".
 
-Two faults broke this (found on 2026-12-05 with BrowserScan's own code, decoded from dist/YCmE8la_.js): the noise changed colour values of
-semi-transparent pixels, which a canvas stores premultiplied by alpha, so they did not survive the write-back that toDataURL does; and
-OffscreenCanvas.convertToBlob in the page script skipped the noise altogether (the context type is only recorded for canvas
-elements) while its getImageData had it.  The noise now changes fully opaque pixels only, and every OffscreenCanvas gets it once.
+Two faults broke this (found on 2026-12-05 with BrowserScan's own code, decoded from dist/YCmE8la_.js): the noise changed colour values of semi-transparent
+pixels, which a canvas stores premultiplied by alpha, so they did not survive the write-back that toDataURL does; and OffscreenCanvas.convertToBlob in the page
+script skipped the noise altogether while its getImageData had it.  Since wave 4 one function decides for every way of reading (test_canvas_rules.py has
+the general rules); this file keeps the scanner's own checks and the comparison of a page with its workers.
 
-The browser tests run when Playwright and a Chromium are available (GHOSTCORE_TEST_CHROMIUM); the source guards always run.
+The browser tests run when Playwright and a Chromium are available (GHOSTCORE_TEST_CHROMIUM).
 """
 import hashlib
-import json
-import os
-import re
-import sys
 import unittest
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, ROOT)
-import stealth_engine as se
-
-CHROMIUM = os.environ.get('GHOSTCORE_TEST_CHROMIUM', '/opt/pw-browsers/chromium-1243/chrome-linux64/chrome')
-
-
-def _read(*parts):
-    with open(os.path.join(ROOT, *parts), encoding='utf-8') as f:
-        return f.read()
-
-
-class SourceGuards(unittest.TestCase):
-    def test_page_noise_changes_only_opaque_pixels(self):
-        js = _read('ghostcore_extension', 'inject.js')
-        body = js[js.index('function noiseRegion('):]
-        body = body[:body.index('return true;')]
-        self.assertIn('d[o + 3] !== 255', body)
-        self.assertNotIn('d[o + 3] === 0', body)
-
-    def test_worker_shim_noise_changes_only_opaque_pixels(self):
-        py = _read('stealth_engine.py')
-        body = py[py.index('var region = function'):]
-        body = body[:body.index('var origin = function')]
-        self.assertIn('d[o + 3] !== 255', body)
-        self.assertNotIn('d[o + 3] === 0', body)
-
-    def test_convert_to_blob_uses_the_browsers_own_get_image_data_and_every_offscreen_canvas(self):
-        js = _read('ghostcore_extension', 'inject.js')
-        i = js.index('const patchedConvertToBlob')
-        body = js[i:js.index("targetWin.OffscreenCanvas.prototype.convertToBlob = makeNative", i)]
-        self.assertIn('origOffGetImageData', body)          # not the patched getImageData: that would add the noise twice
-        self.assertNotIn('canvasContextMap', body)          # context types are only tracked for canvas elements
-        self.assertNotIn('offCtx.getImageData(0, 0, this.width, this.height)', body.replace('origOffGetImageData ? Reflect.apply(origOffGetImageData, offCtx, [0, 0, this.width, this.height]) : offCtx.getImageData(0, 0, this.width, this.height)', ''))
+from tests.page_script import launch, need_browser, page_of, profile, worker_script
 
 
 # BrowserScan's canvas rules, ported from its bundle (2026-12-05).  D is FingerprintJS' text scene; J / F are the CNT pair.
@@ -99,23 +62,10 @@ RULES = r"""async () => {
 }"""
 
 
-def _cfg(seed):
-    s = se.compute_profile_fingerprint_seeds(seed)
-    return {'canvasR': s['canvasR'], 'canvasG': s['canvasG'], 'canvasB': s['canvasB'], 'canvasStride': s['canvasStride'],
-            'canvasSalt': s['canvasSalt'], 'canvasPhase': s['canvasPhase'], 'audioNoise': s['audioNoise']}
-
-
 def _run(playwright, cfg):
-    inject = _read('ghostcore_extension', 'inject.js')
-    browser = playwright.chromium.launch(executable_path=CHROMIUM, headless=True,
-                                         args=['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'])
+    browser = launch(playwright)
     try:
-        ctx = browser.new_context()
-        if cfg is not None:
-            ctx.add_init_script('window.__ghost_tmp_cfg__ = ' + json.dumps(cfg) + ';\n' + inject)
-        page = ctx.new_page()
-        page.goto('about:blank')
-        return page.evaluate(RULES)
+        return page_of(browser, cfg).evaluate(RULES)
     finally:
         browser.close()
 
@@ -123,16 +73,10 @@ def _run(playwright, cfg):
 class ReadPathsAgree(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        try:
-            from playwright.sync_api import sync_playwright
-        except ImportError:
-            raise unittest.SkipTest('Playwright is not installed')
-        if not os.path.exists(CHROMIUM):
-            raise unittest.SkipTest('no Chromium at %s (set GHOSTCORE_TEST_CHROMIUM)' % CHROMIUM)
-        with sync_playwright() as pw:
+        with need_browser()() as pw:
             cls.plain = _run(pw, None)
-            cls.a = _run(pw, _cfg('profile-A'))
-            cls.b = _run(pw, _cfg('profile-B'))
+            cls.a = _run(pw, profile('profile-A'))
+            cls.b = _run(pw, profile('profile-B'))
 
     def test_browserscan_rules_hold_in_a_profile(self):
         for name, r in (('A', self.a), ('B', self.b)):
@@ -154,33 +98,16 @@ class ReadPathsAgree(unittest.TestCase):
             self.assertNotEqual(hb, hp, scene + ': profile B equals the untouched browser')
             self.assertNotEqual(ha, hb, scene + ': two profiles give the same picture')
 
-    def test_only_opaque_pixels_change(self):
-        p, a = self.plain['pixels'], self.a['pixels']
-        changed = 0
-        for i in range(0, len(p), 4):
-            if p[i:i + 4] != a[i:i + 4]:
-                changed += 1
-                self.assertEqual(p[i + 3], 255, 'a semi-transparent pixel was changed at index %d' % (i // 4))
-                self.assertEqual(a[i + 3], 255)
-        self.assertGreater(changed, 40, 'the noise changed almost nothing')
-
 
 class WorkerMatchesPage(unittest.TestCase):
-    """The worker shim must draw the same noise as the page for the same scene (same pixel function, same opaque-only rule)."""
+    """A worker must draw the same noise as its page for the same scene (both run the same lines)."""
     SCENE = """const D = (x) => { x.textBaseline = 'alphabetic'; x.fillStyle = '#f60'; x.fillRect(100, 1, 62, 20); x.fillStyle = '#069'; x.font = '11pt Arial';
       x.fillText('Cwm fjordbank gly', 2, 15); x.fillStyle = 'rgba(102, 204, 0, 0.2)'; x.font = '18pt Arial'; x.fillText('Cwm fjordbank gly', 4, 45); };"""
 
     @classmethod
     def setUpClass(cls):
-        try:
-            from playwright.sync_api import sync_playwright
-        except ImportError:
-            raise unittest.SkipTest('Playwright is not installed')
-        if not os.path.exists(CHROMIUM):
-            raise unittest.SkipTest('no Chromium at %s (set GHOSTCORE_TEST_CHROMIUM)' % CHROMIUM)
+        sync_playwright = need_browser()
         seed = 'profile-A'
-        shim = se.build_worker_shim(8, 'Google Inc. (NVIDIA)', 'ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Ti (0x00002803) Direct3D11 vs_5_0 ps_5_0, D3D11)',
-                                    'Windows', canvas=se._canvas_seed_dict(seed))
         body = cls.SCENE + """
         onmessage = async () => { const o = new OffscreenCanvas(240, 60), x = o.getContext('2d'); D(x);
           const gid = Array.from(x.getImageData(0, 0, 240, 60).data); const b = await o.convertToBlob(); const u = new Uint8Array(await b.arrayBuffer());
@@ -194,15 +121,10 @@ class WorkerMatchesPage(unittest.TestCase):
           const fromWorker = await new Promise((res, rej) => { w.onmessage = e => res(e.data); w.onerror = e => rej(e.message); w.postMessage(1); });
           return {page: {gid, pngHash: h, pngLen: u.length}, worker: fromWorker};
         }""" % cls.SCENE
-        inject = _read('ghostcore_extension', 'inject.js')
         with sync_playwright() as pw:
-            browser = pw.chromium.launch(executable_path=CHROMIUM, headless=True, args=['--no-sandbox'])
+            browser = launch(pw)
             try:
-                ctx = browser.new_context()
-                ctx.add_init_script('window.__ghost_tmp_cfg__ = ' + json.dumps(_cfg(seed)) + ';\n' + inject)
-                page = ctx.new_page()
-                page.goto('about:blank')
-                cls.res = page.evaluate(page_js, shim + '\n' + body)
+                cls.res = page_of(browser, profile(seed)).evaluate(page_js, worker_script(seed) + '\n' + body)
             finally:
                 browser.close()
 

@@ -3,25 +3,18 @@
 BrowserLeaks' canvas test draws in a hidden <iframe sandbox="allow-same-origin"> (iframe.contentDocument.createElement('canvas')).
 Scripts are forbidden in that frame, so the script the browser injects into every frame never runs there, and for a long time that
 test saw the machine's own canvas (the same signature in every profile and in an untouched browser) and its real GPU and core count.
-The page script now runs itself inside such a frame as soon as the page reaches it (iframe.contentWindow / contentDocument,
-window.frames[i], a frame that navigated, a frame nested in another).
+The page's own copy of the script covers such a frame as soon as the page reaches it (iframe.contentWindow / contentDocument,
+window.frames[i], a frame that navigated, a frame nested in another).  It used to do that by evaluating itself in the frame, which a page with a strict policy forbids:
+there the frame showed this PC's own graphics card and core count.  Now nothing is evaluated.
 
 The Playwright harness below injects the script into every frame over the debugging protocol, which would hide the very problem.
 So it skips frames that forbid scripts, the way the browser's own content-script injection does, and the page-side hook has to do the
 work.  Runs when Playwright and a Chromium are available; the source checks always run.
 """
 import hashlib
-import json
-import os
-import sys
 import unittest
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, ROOT)
-import stealth_engine as se
-
-CHROMIUM = os.environ.get('GHOSTCORE_TEST_CHROMIUM', '/opt/pw-browsers/chromium-1243/chrome-linux64/chrome')
-GL_RENDERER = 'ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Ti (0x00002803) Direct3D11 vs_5_0 ps_5_0, D3D11)'
+from tests.page_script import RENDERER as GL_RENDERER, launch, need_browser, page_script, profile, read
 
 # What the browser does: inject everywhere except into a frame whose sandbox forbids scripts.
 GUARD_HEAD = ("(function(){ try { var fe = window.frameElement; "
@@ -55,31 +48,32 @@ PAGE_JS = """async () => {
   const d = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'contentWindow');
   out.getter = [Function.prototype.toString.call(d.get), d.get.name, d.get.length];
   try { d.get.call({}); out.misuse = 'no error'; } catch (e) { out.misuse = e.constructor.name + ': ' + e.message; }
+  const W = f1.contentWindow, fn = W.HTMLCanvasElement.prototype.toDataURL;
+  out.belongs = [fn instanceof W.Function, Object.getPrototypeOf(fn) === W.Function.prototype, fn !== HTMLCanvasElement.prototype.toDataURL, W.Function.prototype.toString.call(fn), Function.prototype.toString.call(fn)];
+  await new Promise(r => setTimeout(r, 50));
+  out.reports = window.__policy || []; out.policyWorks = await (async () => { try { eval('1'); return false; } catch (e) { return true; } })();
   return out;
 }"""
 HASHED = ('main', 'frame', 'viaFramesIndex', 'srcdoc', 'secondRealm', 'nested')
 
 
-def _cfg(seed):
-    s = se.compute_profile_fingerprint_seeds(seed)
-    c = {k: s[k] for k in ('canvasR', 'canvasG', 'canvasB', 'canvasStride', 'canvasSalt', 'canvasPhase', 'audioNoise')}
-    c.update(webglVendor='Google Inc. (NVIDIA)', webglRenderer=GL_RENDERER, cpuCores=8, memoryGb=8, width=1920, height=1080)
-    return c
+POLICY = "default-src 'none'; script-src 'self'; img-src data:; style-src 'unsafe-inline'"
+WATCH = "window.__policy = []; addEventListener('securitypolicyviolation', e => { window.__policy.push([e.violatedDirective, e.blockedURI, e.sourceFile].join(' ')); });\n"
 
 
-def _run(playwright, cfg):
-    with open(os.path.join(ROOT, 'ghostcore_extension', 'inject.js'), encoding='utf-8') as f:
-        inject = f.read()
-    browser = playwright.chromium.launch(executable_path=CHROMIUM, headless=True, args=[
-        '--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'])
+def _run(playwright, cfg, policy=None):
+    browser = launch(playwright)
     try:
         ctx = browser.new_context()
+        if policy:
+            ctx.add_init_script(WATCH)
+            ctx.route('**/*', lambda route: route.fulfill(status=200, content_type='text/html', headers={'Content-Security-Policy': policy}, body='<!doctype html><title>t</title><body>'))
         if cfg is not None:
-            ctx.add_init_script('window.__ghost_tmp_cfg__ = ' + json.dumps(cfg) + ';\n' + GUARD_HEAD + inject + GUARD_TAIL)
+            ctx.add_init_script(GUARD_HEAD + page_script(cfg).replace('\n//# sourceURL=', '\n// ') + GUARD_TAIL)
         page = ctx.new_page()
         errors = []
         page.on('pageerror', lambda e: errors.append(str(e)))
-        page.goto('about:blank')
+        page.goto('http://strict.test/' if policy else 'about:blank')
         out = page.evaluate(PAGE_JS)
         out['_errors'] = errors
         for k in HASHED:
@@ -89,28 +83,31 @@ def _run(playwright, cfg):
         browser.close()
 
 
-class FrameHookInSource(unittest.TestCase):
-    def test_script_hooks_the_frame_getters(self):
-        with open(os.path.join(ROOT, 'ghostcore_extension', 'inject.js'), encoding='utf-8') as f:
-            js = f.read()
-        self.assertIn("hookFrameGetter('contentWindow'", js)
-        self.assertIn("hookFrameGetter('contentDocument'", js)
-        self.assertNotIn('no parent-side hooks are needed', js)
-
-
 class ScriptlessFramesGetTheProfile(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        try:
-            from playwright.sync_api import sync_playwright
-        except ImportError:
-            raise unittest.SkipTest('Playwright is not installed')
-        if not os.path.exists(CHROMIUM):
-            raise unittest.SkipTest('no Chromium at %s (set GHOSTCORE_TEST_CHROMIUM)' % CHROMIUM)
-        with sync_playwright() as pw:
+        more = dict(cpuCores=8, memoryGb=8, width=1920, height=1080)
+        with need_browser()() as pw:
             cls.plain = _run(pw, None)
-            cls.a = _run(pw, _cfg('frame-profile-A'))
-            cls.b = _run(pw, _cfg('frame-profile-B'))
+            cls.a = _run(pw, profile('frame-profile-A', **more))
+            cls.b = _run(pw, profile('frame-profile-B', **more))
+            cls.strict_plain = _run(pw, None, POLICY)
+            cls.strict = _run(pw, profile('frame-profile-A', **more), POLICY)
+
+    def test_a_strict_page_policy_changes_nothing_and_has_nothing_to_report(self):
+        self.assertTrue(self.strict['policyWorks'], 'the policy of this test does not forbid eval')
+        for key in (*HASHED, 'frameGpu', 'frameCores'):
+            self.assertEqual(self.strict[key], self.a[key], key)
+        self.assertEqual(self.strict['reports'], self.strict_plain['reports'], 'the site was told about the script')
+
+    def test_the_functions_in_the_frame_belong_to_the_frame(self):
+        self.assertEqual(self.a['belongs'], self.plain['belongs'])
+        self.assertEqual(self.a['belongs'][:3], [True] * 3)
+
+    def test_nothing_is_evaluated_in_a_frame(self):
+        js = read('ghostcore_extension', 'inject.js')
+        self.assertNotIn('.eval', js)
+        self.assertNotIn('new Function', js)
 
     def test_no_page_errors(self):
         self.assertEqual(self.a['_errors'], [])

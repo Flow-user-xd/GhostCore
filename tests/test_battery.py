@@ -10,31 +10,20 @@ Now the browser's own BatteryManager stays and only its four state getters repor
 
 The browser tests drive Chromium through Playwright (skipped without it) and compare with the same page in an untouched Chromium.
 """
-import json
 import os
-import sys
+import tempfile
 import unittest
 from unittest import mock
 
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-sys.path.insert(0, ROOT)
-import profile_rules  # noqa: E402
-import stealth_engine as se  # noqa: E402
+from tests.page_script import ROOT, config_of_file, launch, need_browser, page_script, profile, read, se
+import profile_rules
 
-CHROMIUM = os.environ.get('GHOSTCORE_TEST_CHROMIUM', '/opt/pw-browsers/chromium-1243/chrome-linux64/chrome')
 PROPS = ('level', 'charging', 'chargingTime', 'dischargingTime')
 PAGE = '<!doctype html><title>battery</title><body></body>'
 
 
-def _inject():
-    with open(os.path.join(ROOT, 'ghostcore_extension', 'inject.js'), encoding='utf-8') as f:
-        return f.read()
-
-
 def _cfg(profile_id, machine_class):
-    s = se.compute_profile_fingerprint_seeds(profile_id)
-    return {'profileId': profile_id, 'machineClass': machine_class, 'canvasR': s['canvasR'], 'canvasG': s['canvasG'], 'canvasB': s['canvasB'],
-            'canvasStride': s['canvasStride'], 'canvasSalt': s['canvasSalt'], 'canvasPhase': s['canvasPhase'], 'audioNoise': s['audioNoise']}
+    return profile(profile_id, machineClass=machine_class)
 
 
 READ = """async () => {
@@ -68,15 +57,11 @@ READ = """async () => {
 }"""
 
 
-def _browser(pw):
-    return pw.chromium.launch(executable_path=CHROMIUM, headless=True, args=['--no-sandbox'])
-
-
 def _read(browser, cfg, script=READ):
     ctx = browser.new_context()
     try:
         if cfg is not None:
-            ctx.add_init_script('window.__ghost_tmp_cfg__ = ' + json.dumps(cfg) + ';\n' + _inject() + '\n//# sourceURL=chrome-extension://ghostcore/inject.js')
+            ctx.add_init_script(page_script(cfg))
         # http://localhost is a secure context, so navigator.getBattery exists; the page is answered here, no server is needed
         ctx.route('**/*', lambda route: route.fulfill(status=200, content_type='text/html', body=PAGE))
         page = ctx.new_page()
@@ -97,23 +82,12 @@ def _valid_windows_state(v):
 
 
 class SourceGuards(unittest.TestCase):
-    def test_the_stand_in_object_is_gone(self):
-        js = _inject()
-        i = js.index('// 10. BATTERY STATUS API')
-        block = js[i:js.index('// 11. NAVIGATOR PLUGINS', i)]
-        for gone in ('mockBattery', 'Promise.resolve', '14400', 'batcharge'):
-            self.assertFalse(gone in block, 'the battery block still has %r' % gone)
-        self.assertFalse('mockBattery' in js)
-
-    def test_the_getters_are_wrapped_like_the_navigator_ones(self):
-        js = _inject()
-        self.assertIn('BRAND.add(BatteryManager.prototype)', js, 'a getter on BatteryManager.prototype must refuse foreign receivers like the native one')
-
-    def test_getBattery_itself_is_not_replaced(self):
-        js = _inject()
-        i = js.index('// 10. BATTERY STATUS API')
-        block = js[i:js.index('// 11. NAVIGATOR PLUGINS', i)]
-        self.assertNotIn("'getBattery'", block.replace("`getBattery()`", ''))
+    def test_only_the_four_values_change(self):
+        js = read('ghostcore_extension', 'inject.js')
+        block = js[js.index('  function coverBattery(W) {'):js.index('  function coverTime(W) {')]
+        self.assertIn('for (const key in state) fixedGetter(P, key, state[key]);', block)
+        for gone in ('getBattery', 'Promise', '14400'):
+            self.assertNotIn(gone, block)
 
 
 class MachineClassTests(unittest.TestCase):
@@ -136,8 +110,6 @@ class MachineClassTests(unittest.TestCase):
             self.assertEqual(se.machine_class('x', 'y'), 'desktop')
 
     def test_config_js_carries_the_class_of_the_claimed_gpu(self):
-        import re
-        import tempfile
         host = dict(source='browser', threads=12, deviceMemory=16, screen=[1920, 1080], avail=[1920, 1032], dpr=1.0, os='Windows 11', platformVersion='19.0.0')
         ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36'
         for kind_prefix, want in (('laptop', 'laptop'), ('desktop', 'desktop')):
@@ -145,22 +117,14 @@ class MachineClassTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as d, mock.patch.object(se, '_host', lambda limits=True, wait=15.0: host):
                 ext = se.prepare_profile_extension('p-%s' % want, d, g['vendor'], g['renderer'], 8, 16, width=1920, height=1080, useragent=ua,
                                                    os_name='Windows 11', cdp_workers=True)
-                with open(os.path.join(ext, 'config.js'), encoding='utf-8') as f:
-                    text = f.read()
-            self.assertEqual(re.search(r"machineClass: \"(\w+)\"", text).group(1), want, g['name'])
+                self.assertEqual(config_of_file(ext)['machineClass'], want, g['name'])
 
 
 class BatteryInTheBrowser(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        try:
-            from playwright.sync_api import sync_playwright
-        except ImportError:
-            raise unittest.SkipTest('Playwright is not installed')
-        if not os.path.exists(CHROMIUM):
-            raise unittest.SkipTest('no Chromium at %s (set GHOSTCORE_TEST_CHROMIUM)' % CHROMIUM)
-        cls.pw = sync_playwright().start()
-        cls.browser = _browser(cls.pw)
+        cls.pw = need_browser()().start()
+        cls.browser = launch(cls.pw)
         cls.native = _read(cls.browser, None)
         cls.desktop = _read(cls.browser, _cfg('desktop-profile', 'desktop'))
         cls.laptops = {}
@@ -274,8 +238,7 @@ LAPTOP_GPU = next(g for g in profile_rules.GPUS if g['kind'].startswith('laptop'
 
 
 def _judge(ghost_battery, gpu, native_battery=NATIVE_BATTERY):
-    sys.path.insert(0, os.path.join(ROOT, 'tests', 'mismatch_probe'))
-    import check
+    import check_rules as check
     exp = _Exp(vendor=gpu['vendor'], renderer=gpu['renderer'])
     rows = check.evaluate({'main': {}, 'battery': native_battery}, {'main': {}, 'battery': ghost_battery}, exp)
     return [(status, name) for status, name, _ in rows if 'attery' in name]
@@ -331,7 +294,7 @@ class ProbeChecks(unittest.TestCase):
         self.assertEqual([st for st, _ in rows], ['INFO'])
 
     def test_the_probe_page_reads_the_battery(self):
-        with open(os.path.join(ROOT, 'tests', 'mismatch_probe', 'probe.js'), encoding='utf-8') as f:
+        with open(os.path.join(ROOT, 'check_page', 'probe.js'), encoding='utf-8') as f:
             js = f.read()
         self.assertIn('out.battery = await TA(', js)
         self.assertIn('b instanceof BatteryManager', js)

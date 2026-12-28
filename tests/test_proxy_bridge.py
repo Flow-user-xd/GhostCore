@@ -492,7 +492,7 @@ class BridgeProtocolEdgeTests(unittest.TestCase):
 
     def test_all_digit_host_name_is_sent_as_a_name_not_an_address(self):
         up = FakeSocks5Upstream()
-        bridge = proxy_bridge.ProxyBridge('SOCKS5', '127.0.0.1', up.port, UP_USER, UP_PASS)
+        bridge = proxy_bridge.ProxyBridge('SOCKS5', '127.0.0.1', up.port, UP_USER, UP_PASS, private_network=True)
         port = bridge.start()
         try:
             talk(port, b'CONNECT 123:443 HTTP/1.1\r\n\r\n', read_all=False)

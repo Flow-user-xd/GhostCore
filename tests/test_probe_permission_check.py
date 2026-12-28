@@ -6,8 +6,7 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
-sys.path.insert(0, os.path.join(ROOT, 'tests', 'mismatch_probe'))
-import check  # noqa: E402
+import check_rules as check  # noqa: E402
 
 GOOD = {'permission': 'default', 'state': 'prompt', 'own': '', 'real': True, 'getter': 'prompt', 'order': 'geolocation,midi,notifications,persistent-storage'}
 OLD = {'permission': 'default', 'state': 'prompt', 'own': 'state,name,onchange', 'real': True, 'getter': 'ERR:Illegal invocation', 'order': 'notifications,geolocation,midi,persistent-storage'}

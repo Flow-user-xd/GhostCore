@@ -1,27 +1,50 @@
-import os
-import sys
+"""GhostCore's local server: the dashboard, its API, and everything that starts and stops browsers.
+
+It listens on this PC only (127.0.0.1 and ::1) unless GHOSTCORE_ALLOW_LAN=1, answers nobody without a login, and never serves a file
+that is not part of the dashboard.  README.md has the list of API calls; SECURITY.md says what is protected against what.
+"""
+import concurrent.futures
+import errno
+import hashlib
+import hmac
+import http.client
+import ipaddress
 import json
-import time
-import socket
-import subprocess
-import signal
-import threading
-import urllib.request
 import logging
+import os
 import posixpath
 import re
-from logging.handlers import RotatingFileHandler
-from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
-from urllib.parse import parse_qs, urlparse, unquote
-import secure_store
-import copy
-import hmac
 import secrets
-import store as store_mod
+import shutil
+import socket
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+import uuid
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from logging.handlers import RotatingFileHandler
+from urllib.parse import parse_qs, unquote, urlparse
+
+import activity as activity_mod
+import app_settings
 import cdp_client
+import check_rules
 import cookie_ops
+import firewall
+import geo_lookup
 import host_info
+import profile_check
 import profile_rules
+import report as report_mod
+import secure_store
+import setup_portable_chromium as setup
+import stealth_engine
+import store as store_mod
+from proxy_bridge import is_local_address, split_host_port
 
 if sys.platform == 'win32':
     try:
@@ -30,86 +53,94 @@ if sys.platform == 'win32':
     except Exception:
         pass
 
-# Rotating Logger configuration
-LOG_FILE = os.path.join(os.path.dirname(__file__), 'ghostcore.log')
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# ---------------------------------------------------------------------------------------------- log
+API_TOKEN = ''            # set further down; known here so that nothing can ever write it into the log
+_SECRET_IN_TEXT = re.compile(r'(gc_token=|gc_login=|X-GhostCore-Token:\s*)[^&\s"\']+', re.I)
+
+
+def mask_secrets(text):
+    """Access codes never reach the log or the console, whatever the line was about."""
+    text = _SECRET_IN_TEXT.sub(r'\1***', str(text))
+    return text.replace(API_TOKEN, '***') if API_TOKEN else text
+
+
+class _MaskSecrets(logging.Filter):
+    def filter(self, record):
+        message = record.getMessage()
+        masked = mask_secrets(message)
+        if masked != message:
+            record.msg, record.args = masked, ()
+        return True
+
+
+LOG_FILE = os.path.join(BASE_DIR, 'ghostcore.log')
 logger = logging.getLogger("GhostCore")
 logger.setLevel(logging.INFO)
 
-if not logger.handlers:
-    rfh = RotatingFileHandler(LOG_FILE, maxBytes=5*1024*1024, backupCount=3, encoding='utf-8')
-    rfh.setFormatter(logging.Formatter('%(asctime)s [%(levelname)s] %(message)s'))
-    sh = logging.StreamHandler(sys.stdout)
-    sh.setFormatter(logging.Formatter('%(asctime)s [%(levelname)s] %(message)s'))
-    logger.addHandler(rfh)
-    logger.addHandler(sh)
 
-# Path configuration
+def _log_to(handler):
+    handler.setFormatter(logging.Formatter('%(asctime)s [%(levelname)s] %(message)s'))
+    handler.addFilter(_MaskSecrets())
+    logger.addHandler(handler)
+
+
+def log_to_file():
+    """ghostcore.log, for a GhostCore that really runs.  Whoever only imports this module (the tests) must not leave a trace in the person's log."""
+    if not any(isinstance(h, RotatingFileHandler) for h in logger.handlers):
+        _log_to(RotatingFileHandler(LOG_FILE, maxBytes=5*1024*1024, backupCount=3, encoding='utf-8', delay=True))
+
+
+if not logger.handlers:
+    _log_to(logging.StreamHandler(sys.stdout))
+
+# ---------------------------------------------------------------------------------------------- settings
 try:
     PORT = int(os.environ.get('GHOSTCORE_PORT', '3000'))
 except ValueError:
     PORT = 3000
 if not (1024 <= PORT <= 65535):
     PORT = 3000
-PROFILES_FILE = os.path.join(os.path.dirname(__file__), 'profiles.json')
-PROXIES_FILE = os.path.join(os.path.dirname(__file__), 'proxies.json')
+PROFILES_FILE = os.path.join(BASE_DIR, 'profiles.json')
+PROXIES_FILE = os.path.join(BASE_DIR, 'proxies.json')
+PROFILES_BASE_DIR = stealth_engine.PROFILES_DIR            # one folder per profile: <id>_<name>
+settings = app_settings.Settings(os.path.join(BASE_DIR, 'settings.json'), logger)
+activity = activity_mod.Activity(os.path.join(BASE_DIR, 'activity.json'), logger)             # traffic, and where each profile came out the last time
+GEO_LOOKUP_ENABLED = os.environ.get('GHOSTCORE_GEO_LOOKUP', '1').strip() != '0'
 
-OLD_PROFILES_DIR = os.path.join(os.path.expanduser('~'), 'GhostCoreProfiles')
-NEW_PROFILES_DIR = os.path.join(os.path.expanduser('~'), 'GhostCoreProfiles')
-PROFILES_BASE_DIR = NEW_PROFILES_DIR if (os.path.exists(NEW_PROFILES_DIR) or not os.path.exists(OLD_PROFILES_DIR)) else OLD_PROFILES_DIR
-
-PORTABLE_CHROMIUM = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'browser_core', 'chrome.exe')
-
-# Locate Chrome/Brave/Chromium/Edge executable on Windows
-CHROME_PATHS = ([os.environ['GHOSTCORE_CHROMIUM_PATH'].strip()] if os.environ.get('GHOSTCORE_CHROMIUM_PATH', '').strip() else []) + [
-    PORTABLE_CHROMIUM,
-    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-    os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
-    r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
-    os.path.expandvars(r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application\brave.exe"),
-    r"C:\Program Files\Chromium\Application\chrome.exe",
-    os.path.expandvars(r"%LOCALAPPDATA%\Chromium\Application\chrome.exe"),
-    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
-]
 
 def get_chrome_executable():
+    """The browser engine to use: the portable one first, then an installed Chrome / Brave / Chromium / Edge."""
     global CHROME_EXEC
-    for path in CHROME_PATHS:
-        if os.path.exists(path):
-            CHROME_EXEC = path
-            return path
-    CHROME_EXEC = None
-    return None
+    CHROME_EXEC = next((p for p in stealth_engine.BROWSER_CANDIDATES if os.path.exists(p)), None)
+    if CHROME_EXEC:
+        stealth_engine.CHROME_EXEC = CHROME_EXEC
+    return CHROME_EXEC
+
 
 CHROME_EXEC = get_chrome_executable()
 
-chromium_install_state = {
-    "status": "idle",
-    "percent": 0,
-    "mb_done": 0,
-    "mb_total": 0,
-    "label": "",
-    "error": None
-}
-
-# In-memory process tracker for launched Chrome profiles
-# Key: profileId -> { "pid": int, "port": int, "bridge": ProxyBridge|None, "user_data_dir": str, "name": str }
+# ---------------------------------------------------------------------------------------------- open browsers
+# profile id -> { id, pid, line (the private line to the browser) or port (its DevTools port: only with the automation port switched on), bridge (ProxyBridge or None),
+#                 user_data_dir, name, ws_path, started_at, notes, warnings, exit (the address websites see, if known), engine (the browser program) }
 running_processes = {}
+launch_errors = {}             # profile id -> { text, at }: why the last start failed, for the dashboard
 
-# Ensure base profile storage directory exists
-if not os.path.exists(PROFILES_BASE_DIR):
-    os.makedirs(PROFILES_BASE_DIR, exist_ok=True)
+
+def way_to(info):
+    """How the browser of this entry is reached: its private line or its port; None when it cannot be reached."""
+    return info.get('line') or info.get('port')
+
 
 def is_port_open(port):
     """Check if a local TCP port is currently open and listening."""
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(0.5)
-        result = s.connect_ex(('127.0.0.1', int(port)))
-        s.close()
-        return result == 0
-    except Exception:
+        with socket.create_connection(('127.0.0.1', int(port)), timeout=0.5):
+            return True
+    except (OSError, ValueError, TypeError):
         return False
+
 
 STARTUP_GRACE_SECONDS = 45
 
@@ -122,54 +153,77 @@ def _process_entry_dead(info):
     pid = info.get('pid')
     if isinstance(pid, int) and not cdp_client.pid_alive(pid):
         return True
+    if info.get('line') is not None:
+        return not isinstance(pid, int) and info['line'].closed.is_set()          # (the line ends a moment before the process does)
     port = info.get('port')
     if port and not is_port_open(port):
         return (time.time() - info.get('started_at', 0)) > STARTUP_GRACE_SECONDS
     return False
 
 
+def count_traffic(bridge, profile_id, proxy):
+    """What goes through this proxy connection is added to the counters of the profile and of the proxy."""
+    if bridge is not None and hasattr(bridge, 'set_meter'):
+        key = activity_mod.proxy_key(proxy)
+        bridge.set_meter(lambda down, up: activity.add(profile_id, key, down, up))
+
+
+geo_lookup.on_traffic = lambda proxy, down, up: activity.add('', activity_mod.proxy_key(proxy), down, up)        # tests and lookups are paid for too
+
+
 def _forget_process(profile_id):
+    """The browser is gone (closed by the person, crashed, stopped): end everything that only existed for it."""
     info = running_processes.pop(profile_id, None)
-    if isinstance(info, dict) and info.get('user_data_dir'):
+    if not isinstance(info, dict):
+        return
+    stealth_engine.stop_supervisor(way_to(info))
+    if info.get('bridge') is not None:
+        try:
+            info['bridge'].stop()                    # its local port would stay open, with the proxy login behind it, until GhostCore ends
+        except Exception as e:
+            logger.warning(f"[Stop] The proxy connection could not be closed: {e}")
+    if info.get('user_data_dir'):
         cdp_client.remove_runtime_marker(info['user_data_dir'])
 
 
-def get_free_cdp_port():
-    """Returns an unused CDP port, prioritizing standard port 9222 for Puppeteer and Playwright."""
-    used_ports = {info.get('port') for info in running_processes.values() if isinstance(info, dict) and info.get('port')}
-    preferred_ports = [9222] + list(range(9223, 9500))
-    for port in preferred_ports:
-        if port in used_ports:
-            continue
-        try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.bind(('127.0.0.1', port))
-            s.close()
-            return port
-        except Exception:
-            continue
-    import random
-    return random.randint(9200, 9500)
+def sweep_closed_browsers():
+    for pid, info in list(running_processes.items()):
+        if _process_entry_dead(info):
+            _forget_process(pid)
+
+
+# ---------------------------------------------------------------------------------------------- checks
+def proxy_address_problem(ip, port):
+    """Why this proxy address cannot be used, in words, or '' when it is fine."""
+    ip, port = str(ip or '').strip(), str(port or '').strip()
+    if not ip:
+        return 'The proxy address is missing.'
+    if not _LOOKUP_NAME_RE.match(ip.strip('[]')):
+        return f'"{ip[:60]}" is not a proxy address (an IP address or a host name without spaces, slashes or login).'
+    if not (port.isdigit() and 1 <= int(port) <= 65535):
+        return f'The proxy port "{port[:20]}" is not valid. It must be a number from 1 to 65535.' if port else 'The proxy port is missing.'
+    return ''
+
 
 def validate_launch_inputs(profile_dict):
     """Validates inputs before launching Chrome."""
-    res = profile_dict.get('resolution', {})
-    width = res.get('width', 1920)
-    height = res.get('height', 1080)
+    res = profile_dict.get('resolution') or {}
     try:
-        w = int(width)
-        h = int(height)
+        w = int(res.get('width', 1920))
+        h = int(res.get('height', 1080))
         if w < 100 or w > 7680 or h < 100 or h > 4320:
             return False, "Resolution dimensions must be between 100x100 and 7680x4320."
-    except Exception:
+    except (TypeError, ValueError, AttributeError):
         return False, "Resolution width/height must be integers."
 
-    proxy = profile_dict.get('proxy', {})
-    if proxy.get('enabled') and proxy.get('ip'):
-        port_val = str(proxy.get('port', '')).strip()
-        if not port_val.isdigit() or int(port_val) < 1 or int(port_val) > 65535:
-            return False, f"Invalid proxy port '{port_val}'. Must be between 1 and 65535."
+    proxy = profile_dict.get('proxy') or {}
+    if proxy.get('enabled'):
+        # The switch is on, so the person expects a proxy.  An empty address used to start the browser WITHOUT one, from the real address.
+        problem = proxy_address_problem(proxy.get('ip'), proxy.get('port'))
+        if problem:
+            return False, problem + ' This profile is set to use a proxy, so it was not started without one.'
     return True, None
+
 
 def _default_profiles(host=None):
     """The two profiles a fresh install starts with: a laptop and a desktop that THIS PC can honestly claim to be (built from the
@@ -181,12 +235,7 @@ def _default_profiles(host=None):
         found = next((p for p in fits if p.category in cats), None) or fits[0]
         if found not in picks:
             picks.append(found)
-    major = '153'
-    try:
-        import stealth_engine
-        major = str(stealth_engine.get_installed_chromium_version()[0] or major)
-    except Exception:
-        pass
+    major = str(stealth_engine.get_installed_chromium_version()[0])
     for i, preset in enumerate(picks, 1):
         hw = profile_rules.profile_from_preset(preset, host)
         gpu = profile_rules.GPU_BY_KEY[preset.gpu]
@@ -201,7 +250,7 @@ def _default_profiles(host=None):
             "useragent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/%s.0.0.0 Safari/537.36" % major,
             "resolution": hw['resolution'],
             "hardware": hw['hardware'],
-            "proxy": {"enabled": False, "type": "SOCKS5", "ip": "", "port": "", "location": "Direct Network (India)", "timezone": "Asia/Kolkata", "webrtc": profile_rules.WEBRTC_DEFAULT},
+            "proxy": {"enabled": False, "type": "SOCKS5", "ip": "", "port": "", "location": "Direct Network", "timezone": "", "webrtc": profile_rules.WEBRTC_DEFAULT},
             "storage": {"cookiesCount": 0, "hasSession": False}
         })
     return out
@@ -219,7 +268,6 @@ def _sync_profile_browser_version(data):
     """Keep every profile's UA and browser label in step with the installed Chromium. In memory only:
     reading never rewrites the file (the next normal save stores the update)."""
     try:
-        import stealth_engine
         major_v, full_v = stealth_engine.get_installed_chromium_version()
         if not (major_v and full_v):
             return
@@ -313,12 +361,15 @@ def update_profile_record(profile_id, fn):
             return False
         fn(target)
         _profiles_store.write(secure_store.protect_all(profiles))
+        _changed()
     return True
 
-import urllib.request
 
-proxy_health_cache = {}  # proxy_id -> { online: bool, latency: int, lastChecked: timestamp, location: str, timezone: str }
-geo_cache = {}           # ip_address -> geolocation dict
+proxy_health_cache = {}  # proxy_id -> { online: bool, latency: int, lastChecked: timestamp, location: str, timezone: str, error: str }
+geo_cache = {}           # ip_address -> (time, geolocation dict); 'known' says whether it is a real answer
+GEO_KEEP_SECONDS = 24 * 3600
+GEO_RETRY_SECONDS = 120
+_LOOKUP_NAME_RE = re.compile(r'^[0-9A-Za-z.:_-]{1,253}$')      # an IP address or a host name, nothing that could change the lookup URL
 
 def country_code_to_flag(code):
     """Converts 2-letter ISO country code into Unicode flag emoji."""
@@ -361,22 +412,10 @@ def _sanitize_geo(result):
     return out
 
 
-_LOCALE_MAP = {
-    'US': ('en-US', 'en-US,en;q=0.9'),
-    'GB': ('en-GB', 'en-GB,en;q=0.9,en-US;q=0.8'),
-    'CA': ('en-CA', 'en-CA,en-US;q=0.9,en;q=0.8'),
-    'AU': ('en-AU', 'en-AU,en-US;q=0.9,en;q=0.8'),
-    'DE': ('de-DE', 'de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7'),
-    'FR': ('fr-FR', 'fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7'),
-    'JP': ('ja-JP', 'ja-JP,ja;q=0.9,en-US;q=0.8,en;q=0.7'),
-    'ES': ('es-ES', 'es-ES,es;q=0.9,en-US;q=0.8,en;q=0.7'),
-    'BR': ('pt-BR', 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7'),
-    'IN': ('en-IN', 'en-IN,en;q=0.9,hi;q=0.8,en-US;q=0.7'),
-    'RU': ('ru-RU', 'ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7'),
-    'CN': ('zh-CN', 'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7'),
-    'IT': ('it-IT', 'it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7'),
-    'NL': ('nl-NL', 'nl-NL,nl;q=0.9,en-US;q=0.8,en;q=0.7'),
-}
+def _languages(country_code):
+    """(locale, Accept-Language header) a browser in that country usually has."""
+    locale, langs = geo_lookup.languages_for(country_code)
+    return locale, profile_rules.accept_language_header(langs)
 
 
 def _geo_from_ipwho(data):
@@ -389,7 +428,7 @@ def _geo_from_ipwho(data):
     country = data.get('country', code)
     loc_str = f"{flag} {city}, {country}".strip() if city else f"{flag} {country}".strip()
     tz = (data.get('timezone') or {}).get('id') or ('Asia/Kolkata' if code == 'IN' else 'UTC')
-    loc, lang = _LOCALE_MAP.get(code, ('en-US', 'en-US,en;q=0.9'))
+    loc, lang = _languages(code)
     return {
         'timezone': tz, 'location': loc_str, 'country': country, 'countryCode': code, 'city': city, 'flag': flag,
         'lat': data.get('latitude', 0.0), 'lng': data.get('longitude', 0.0), 'locale': loc, 'acceptLanguage': lang,
@@ -413,7 +452,7 @@ def _geo_from_ipinfo(data):
             lat, lng = float(parts[0]), float(parts[1])
     except (TypeError, ValueError):
         return None
-    loc, lang = _LOCALE_MAP.get(code, ('en-US', 'en-US,en;q=0.9'))
+    loc, lang = _languages(code)
     tz = data.get('timezone') or ('Asia/Kolkata' if code == 'IN' else 'UTC')
     return {
         'timezone': tz, 'location': loc_str, 'country': code, 'countryCode': code, 'city': city, 'flag': flag,
@@ -426,7 +465,6 @@ def resolve_exit_geo(proxy):
     (geo_lookup.py).  Returns the same dict as resolve_ip_geolocation plus 'exitIp', or None when lookups are
     switched off (GHOSTCORE_GEO_LOOKUP=0), the proxy cannot be reached or the lookup service did not answer."""
     try:
-        import geo_lookup
         ip = str(proxy.get('ip', '')).strip()
         port = str(proxy.get('port', '')).strip()
         if not ip or not port.isdigit():
@@ -438,7 +476,6 @@ def resolve_exit_geo(proxy):
             return None
         geo = _sanitize_geo(geo)
         try:
-            import ipaddress
             geo['exitIp'] = str(ipaddress.ip_address(str(raw.get('ip') or '').strip()))
         except ValueError:
             pass
@@ -511,10 +548,21 @@ def geo_for_launch(proxy, stored_locale='', stored_accept=''):
         return (exit_geo.get('timezone') or 'UTC', exit_geo.get('locale') or stored_locale or 'en-US',
                 exit_geo.get('acceptLanguage') or stored_accept or 'en-US,en;q=0.9', 'exit')
     geo = resolve_ip_geolocation(str(proxy.get('ip', '')).strip())
-    tz = geo['timezone'] if geo and geo.get('timezone') else proxy.get('timezone', 'America/New_York')
-    loc = stored_locale or (geo.get('locale') if geo else '') or ''
-    accept = stored_accept or (geo.get('acceptLanguage') if geo else '') or ''
-    return tz, loc, accept, 'entry'
+    if geo and geo.get('known', True) and geo.get('timezone'):
+        return geo['timezone'], stored_locale or geo.get('locale') or '', stored_accept or geo.get('acceptLanguage') or '', 'entry'
+    # Nobody could say where this proxy is right now (service down, a gateway name, lookups switched off): what was found out before is
+    # far better than UTC, which fits no proxy at all.
+    stored_tz = str(proxy.get('timezone') or '') if _geo_belongs_to(proxy) else ''
+    return stored_tz or 'UTC', stored_locale or 'en-US', stored_accept or 'en-US,en;q=0.9', 'stored' if stored_tz else 'unknown'
+
+
+def _proxy_address(proxy):
+    return f"{str(proxy.get('ip') or '').strip()}:{str(proxy.get('port') or '').strip()}"
+
+
+def _geo_belongs_to(proxy):
+    """Were the location values in this profile looked up for the proxy it uses now?  (Profiles from before 'geoFor' existed: yes.)"""
+    return proxy.get('geoFor') in (None, '', _proxy_address(proxy))
 
 
 def resolve_ip_geolocation(ip_address):
@@ -522,103 +570,137 @@ def resolve_ip_geolocation(ip_address):
     Accurately query IP geolocation APIs with priority given to real-time datacenter/residential
     APNIC/RIPE/ARIN registries (ipwho.is, ipinfo.io) over stale cached records.
     """
-    ip_clean = str(ip_address).strip()
-    if not ip_clean or ip_clean in ['127.0.0.1', 'localhost', '0.0.0.0', '::1']:
+    ip_clean = str(ip_address or '').strip().strip('[]')
+    if not ip_clean or is_local_address(ip_clean):                # (never sent to a lookup service)
+        # A proxy program on this PC or in the home network (Tor, a VPN client ...): its own address says nothing about where it comes out.
         return {
             'timezone': 'UTC',
-            'location': '🌐 Direct Network',
-            'country': 'Direct',
+            'location': '🌐 Proxy on this network' if ip_clean else '🌐 Direct Network',
+            'country': 'Local' if ip_clean else 'Direct',
             'countryCode': 'LOCAL',
-            'city': 'Direct Network',
+            'city': '',
             'flag': '🌐',
             'lat': 0.0,
             'lng': 0.0,
             'locale': 'en-US',
-            'acceptLanguage': 'en-US,en;q=0.9'
+            'acceptLanguage': 'en-US,en;q=0.9',
+            'known': False
         }
 
-    # Return cached IP geolocation if already resolved
-    if ip_clean in geo_cache:
-        return geo_cache[ip_clean]
+    # Return cached IP geolocation if already resolved.  An answer is kept for a day, a failure for two minutes only: one bad moment
+    # used to turn every profile of that proxy into "UTC, en-US, United States" until GhostCore was restarted.
+    hit = geo_cache.get(ip_clean)
+    if hit and time.time() - hit[0] < (GEO_KEEP_SECONDS if hit[1].get('known') else GEO_RETRY_SECONDS):
+        return dict(hit[1])
 
-    # Privacy opt-out: never send proxy IPs to a third-party lookup service.
-    if not GEO_LOOKUP_ENABLED:
-        return {
-            'timezone': 'UTC', 'location': f"🌐 Proxy ({ip_clean})", 'country': 'Proxy Host',
-            'countryCode': 'US', 'city': 'Proxy', 'flag': '🌐', 'lat': 0.0, 'lng': 0.0,
-            'locale': 'en-US', 'acceptLanguage': 'en-US,en;q=0.9'
-        }
-
-    # Tier 1: ipwho.is (Highest accuracy for datacenter & cloud IP reassignments, returns country, city, flag emoji & timezone)
-    try:
-        url = f"https://ipwho.is/{ip_clean}"
-        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) GhostCore/1.0'})
-        with urllib.request.urlopen(req, timeout=3.5) as response:
-            result = _geo_from_ipwho(json.loads(response.read().decode('utf-8')))
-            if result:
-                result = _sanitize_geo(result)
-                geo_cache[ip_clean] = result
-                return result
-    except Exception:
-        pass
-
-    # Tier 2: ipinfo.io (Real-time autonomous system & BGP router geolocation)
-    try:
-        url = f"https://ipinfo.io/{ip_clean}/json"
-        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-        with urllib.request.urlopen(req, timeout=3.5) as response:
-            result = _geo_from_ipinfo(json.loads(response.read().decode('utf-8')))
-            if result:
-                result = _sanitize_geo(result)
-                geo_cache[ip_clean] = result
-                return result
-    except Exception:
-        pass
-
-    fallback_result = {
-        'timezone': 'UTC',
-        'location': f"🌐 Proxy ({ip_clean})",
-        'country': 'Proxy Host',
-        'countryCode': 'US',
-        'city': 'Proxy',
-        'flag': '🌐',
-        'lat': 0.0,
-        'lng': 0.0,
-        'locale': 'en-US',
-        'acceptLanguage': 'en-US,en;q=0.9'
+    unknown = {
+        'timezone': 'UTC', 'location': f"🌐 Proxy ({_clean_geo_text(ip_clean)})", 'country': 'Proxy Host',
+        'countryCode': 'US', 'city': 'Proxy', 'flag': '🌐', 'lat': 0.0, 'lng': 0.0,
+        'locale': 'en-US', 'acceptLanguage': 'en-US,en;q=0.9', 'known': False
     }
-    geo_cache[ip_clean] = fallback_result
-    return fallback_result
+    # Privacy opt-out: never send proxy addresses to a third-party lookup service.  Only a plain address goes into the lookup URL.
+    if not GEO_LOOKUP_ENABLED or not _LOOKUP_NAME_RE.match(ip_clean):
+        return unknown
 
-def save_profiles(profiles_data):
+    for url, read in ((f"https://ipwho.is/{ip_clean}", _geo_from_ipwho), (f"https://ipinfo.io/{ip_clean}/json", _geo_from_ipinfo)):
+        try:
+            req = urllib.request.Request(url, headers={'User-Agent': geo_lookup.NEUTRAL_USER_AGENT})
+            with urllib.request.urlopen(req, timeout=3.5) as response:
+                result = read(json.loads(response.read(65536).decode('utf-8')))
+            if result:
+                result = dict(_sanitize_geo(result), known=True)
+                geo_cache[ip_clean] = (time.time(), result)
+                return dict(result)
+        except Exception:
+            continue
+    geo_cache[ip_clean] = (time.time(), unknown)
+    return dict(unknown)
+
+def prepare_profiles(profiles_data):
+    """Everything a profile needs before it is stored: Windows only, one believable machine, the place of its proxy looked up."""
     # Windows only: a profile coming from an older dashboard tab may still carry a macOS / Linux claim
     _convert_to_windows(profiles_data)
     # One believable machine per profile: real GPU string (vendor derived from it), threads / memory / screen / system that fit the
     # GPU class and never exceed this PC.  The dashboard applies the same rules; this is the one that cannot be skipped.
     _repair_profiles(profiles_data, _host(wait=5.0))
-    # Auto-derive accurate geolocation, timezone, locale & acceptLanguage for enabled proxies
-    for p in profiles_data:
-        proxy = p.get('proxy', {})
-        if proxy.get('enabled') and proxy.get('ip'):
-            ip = proxy.get('ip', '').strip()
-            geo = resolve_ip_geolocation(ip)
-            if geo:
-                proxy['timezone'] = geo.get('timezone') or proxy.get('timezone') or 'UTC'
-                typed = '' if auto_match_on(proxy) else clean_accept_language(proxy.get('acceptLanguage'))
-                proxy['locale'] = locale_for_languages(typed) or geo.get('locale') or proxy.get('locale') or 'en-US'
-                proxy['acceptLanguage'] = typed or geo.get('acceptLanguage') or proxy.get('acceptLanguage') or 'en-US,en;q=0.9'
-                proxy['countryCode'] = geo.get('countryCode', 'US')
-                proxy['country'] = geo.get('country', '')
-                proxy['city'] = geo.get('city', '')
-                proxy['location'] = geo.get('location') or f"🌐 {ip}:{proxy.get('port', '')}"
-                if auto_match_on(proxy):        # typed coordinates are never overwritten; looked-up ones never outlive their proxy
-                    for key in ('lat', 'lng'):
-                        proxy.pop(key, None)
-                    if geo.get('lat') or geo.get('lng'):
-                        proxy['lat'], proxy['lng'] = geo['lat'], geo['lng']
+    # Location, time zone and languages of profiles with a proxy, looked up side by side (each lookup can take seconds)
+    proxied = [p['proxy'] for p in profiles_data if isinstance(p.get('proxy'), dict) and p['proxy'].get('enabled') and p['proxy'].get('ip')]
+    _look_up_locations({str(px.get('ip')).strip() for px in proxied})
+    for proxy in proxied:
+        _fill_in_location(proxy)
 
+
+# Counts up with every change of the profile list or the proxy pool.  An open dashboard compares it at every poll, so a second tab shows the
+# change instead of writing its old list over it.
+_revision = {'n': int(time.time())}
+_revision_lock = threading.Lock()
+
+
+def _changed():
+    with _revision_lock:
+        _revision['n'] += 1
+        return _revision['n']
+
+
+def save_profiles(profiles_data):
+    """Replace the whole list."""
+    prepare_profiles(profiles_data)
     with _profiles_lock:
         _profiles_store.write(secure_store.protect_all(profiles_data))
+        _changed()
+
+
+def merge_records(current, upsert, remove=(), position='start'):
+    """`current` with the records of `upsert` put in place of the ones with the same id (new ones at the start or the end) and `remove` left out."""
+    changed = {r['id']: r for r in upsert}
+    known = {r.get('id') for r in current}
+    kept = [changed.get(r.get('id'), r) for r in current if r.get('id') not in remove]
+    new = [r for r in changed.values() if r['id'] not in known and r['id'] not in remove]
+    return new + kept if position == 'start' else kept + new
+
+
+def update_profiles(upsert=(), remove=(), position='start'):
+    """Change some profiles and leave every other one exactly as it is stored now (also what another tab saved a second ago)."""
+    prepare_profiles(upsert)
+    with _profiles_lock:
+        merged = merge_records(load_profiles(), upsert, set(remove), position)
+        _profiles_store.write(secure_store.protect_all(merged))
+        _changed()
+    return merged
+
+
+def _look_up_locations(addresses):
+    """Warm the cache for several addresses at once, so saving 20 new proxies does not wait 20 times."""
+    missing = [a for a in addresses if a not in geo_cache]
+    if len(missing) < 2:
+        return
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(resolve_ip_geolocation, missing))
+
+
+def _fill_in_location(proxy):
+    """Write what is known about the proxy's place into the profile.  A lookup that failed never replaces what an earlier one found."""
+    geo = resolve_ip_geolocation(str(proxy.get('ip')).strip()) or {'known': False}
+    auto, address = auto_match_on(proxy), _proxy_address(proxy)
+    typed = '' if auto else clean_accept_language(proxy.get('acceptLanguage'))
+    known = geo.get('known', True)
+    if not known and not _geo_belongs_to(proxy):                # another proxy than the one these values were found for
+        for key in ('timezone', 'locale', 'countryCode', 'country', 'city', 'location') + (('acceptLanguage', 'lat', 'lng') if auto else ()):
+            proxy.pop(key, None)
+    pick = lambda key, default='': (geo.get(key) if known else '') or proxy.get(key) or default
+    proxy['timezone'] = pick('timezone')
+    proxy['locale'] = locale_for_languages(typed) or pick('locale')
+    proxy['acceptLanguage'] = typed or pick('acceptLanguage')
+    proxy['countryCode'], proxy['country'], proxy['city'] = pick('countryCode'), pick('country'), pick('city')
+    proxy['location'] = pick('location', f"🌐 {address}")
+    if known:
+        proxy['geoFor'] = address
+        if auto:        # typed coordinates are never overwritten; looked-up ones never outlive their proxy
+            for key in ('lat', 'lng'):
+                proxy.pop(key, None)
+            if geo.get('lat') or geo.get('lng'):
+                proxy['lat'], proxy['lng'] = geo['lat'], geo['lng']
+
 
 def load_proxies():
     data = _proxies_store.read(default=[])
@@ -627,11 +709,12 @@ def load_proxies():
 def save_proxies(proxies_data):
     with _proxies_store.lock:
         _proxies_store.write(secure_store.protect_all(proxies_data))
+        _changed()
+
 
 # Per-profile locks: launch, stop and cookie work on the same profile never overlap.
 _profile_locks = {}
 _profile_locks_guard = threading.Lock()
-_launching = set()
 
 
 def profile_lock(profile_id):
@@ -653,7 +736,6 @@ def get_profile_user_data_dir(profile_id):
         name = prof.get('name') if prof else None
     except Exception:
         pass
-    import stealth_engine
     path = stealth_engine.resolve_user_data_dir(PROFILES_BASE_DIR, profile_id, name)
     base = os.path.realpath(PROFILES_BASE_DIR)
     if os.path.commonpath([os.path.realpath(path), base]) != base:
@@ -674,13 +756,10 @@ def get_profile_cookies_db(profile_id):
     return os.path.join(ud, 'Default', 'Network', 'Cookies')
 
 
-def _live_debug_port(profile_id):
-    """DevTools port of this profile's running browser, or None."""
-    info = running_processes.get(profile_id) or {}
-    port = info.get('port')
-    if port and cdp_client.browser_version_info(port, 1.0):
-        return port
-    return None
+def _open_browser(profile_id):
+    """How this profile's open browser is reached (its private line or its port), or None."""
+    where = way_to(running_processes.get(profile_id) or {})
+    return where if where and cdp_client.is_there(where) else None
 
 
 def _set_cookie_count(profile_id, count):
@@ -706,8 +785,7 @@ def import_profile_cookies(profile_id, cookie_input):
     if not parsed:
         return {'count': 0, 'failed': 0, 'errors': [], 'persistedSession': 0, 'total': None}
     with profile_lock(profile_id):
-        port = _live_debug_port(profile_id)
-        with cookie_ops.cookie_session(ud, port, get_chrome_executable(), log=logger.info) as conn:
+        with cookie_ops.cookie_session(ud, _open_browser(profile_id), get_chrome_executable(), log=logger.info) as conn:
             result = cookie_ops.import_cookies(conn, parsed)
     _set_cookie_count(profile_id, result.get('total'))
     return result
@@ -718,10 +796,10 @@ def export_profile_cookies(profile_id):
     if not ud:
         raise cookie_ops.CookieError('Invalid profile id.')
     with profile_lock(profile_id):
-        port = _live_debug_port(profile_id)
-        if port is None and not os.path.isdir(os.path.join(ud, 'Default')):
+        where = _open_browser(profile_id)
+        if where is None and not os.path.isdir(os.path.join(ud, 'Default')):
             return []                              # never launched: nothing to export, no browser needed
-        with cookie_ops.cookie_session(ud, port, get_chrome_executable(), log=logger.info) as conn:
+        with cookie_ops.cookie_session(ud, where, get_chrome_executable(), log=logger.info) as conn:
             return cookie_ops.export_cookies(conn)
 
 
@@ -733,9 +811,9 @@ def clear_profile_cookies(profile_id):
         if not any(p.get('id') == profile_id for p in load_profiles()):
             return False, 'Unknown profile.'
         with profile_lock(profile_id):
-            port = _live_debug_port(profile_id)
-            if port is not None or os.path.isdir(os.path.join(ud, 'Default')):
-                with cookie_ops.cookie_session(ud, port, get_chrome_executable(), log=logger.info) as conn:
+            where = _open_browser(profile_id)
+            if where is not None or os.path.isdir(os.path.join(ud, 'Default')):
+                with cookie_ops.cookie_session(ud, where, get_chrome_executable(), log=logger.info) as conn:
                     cookie_ops.clear_cookies(conn)
     except (cookie_ops.CookieError, cdp_client.CdpError) as e:
         return False, str(e)
@@ -745,187 +823,907 @@ def clear_profile_cookies(profile_id):
     _set_cookie_count(profile_id, 0)
     return True, None
 
-def test_single_proxy(px):
-    ip = px.get('ip', '').strip()
-    port = px.get('port', '').strip()
-    current_type = px.get('type', 'SOCKS5').upper()
-    if not ip or not port:
-        return { "ip": ip, "port": port, "status": "offline", "latency": None, "error": "Missing IP or port" }
 
-    detected_type = current_type
-    lat = None
-    is_online = False
+# ---------------------------------------------------------------------------------------------- proxies: test and watch
+def test_single_proxy(px, look_up=True):
+    """Does this proxy really work (reached, logged in, a connection to a website opened through it), and where does it come out?"""
+    ip, port = str(px.get('ip') or '').strip(), str(px.get('port') or '').strip()
+    current_type = str(px.get('type') or 'SOCKS5').strip().upper()
+    base = {"id": px.get('id'), "ip": ip, "port": port, "type": current_type, "detectedType": current_type, "typeChanged": False}
+    problem = proxy_address_problem(ip, port)
+    password = str(px.get('password') or '')
+    if not problem and secure_store.is_protected(password):
+        problem = 'The saved password was encrypted by another Windows user and cannot be read here. Type it in again.'
+    if problem:
+        return dict(base, status="offline", latency=None, error=problem, kind="address")
 
-    # Probe protocols: try current type first, then alternate
-    types_to_try = [current_type]
-    alt_type = 'HTTP' if current_type.startswith('SOCKS') else 'SOCKS5'
-    types_to_try.append(alt_type)
+    found = geo_lookup.check_proxy(current_type, ip.strip('[]'), int(port), str(px.get('username') or ''), password)
+    if not found['online']:
+        return dict(base, status="offline", latency=None, error=f"It does not work: {found['error']}.", kind=found['kind'])
+    detected = found['type']
+    exit_geo = resolve_exit_geo(dict(px, type=detected)) if look_up else None
+    geo = exit_geo or resolve_ip_geolocation(ip)
+    return dict(base, status="online", latency=found['latency'], type=detected, detectedType=detected,
+                typeChanged=geo_lookup.bridge_type(current_type) != detected, notice=found['notice'],
+                exitIp=(exit_geo or {}).get('exitIp', ''), placeOf='exit' if exit_geo else 'entry' if geo.get('known', True) else 'unknown',
+                location=geo.get('location') or 'Online', country=geo.get('country', ''), countryCode=geo.get('countryCode', ''),
+                city=geo.get('city', ''), timezone=geo.get('timezone', 'UTC'))
 
-    for candidate in types_to_try:
-        t0 = time.time()
-        try:
-            s = socket.create_connection((ip, int(port)), timeout=2.5)
-            s.settimeout(2.5)
-            if candidate.startswith('SOCKS'):
-                # SOCKS5 Handshake greeting
-                s.sendall(b"\x05\x02\x00\x02")
-                resp = s.recv(2)
-                if len(resp) >= 2 and resp[0] == 5:
-                    lat = int((time.time() - t0) * 1000)
-                    detected_type = 'SOCKS5'
-                    is_online = True
-                    s.close()
-                    break
-            else:
-                # HTTP Proxy CONNECT probe
-                s.sendall(b"CONNECT www.google.com:443 HTTP/1.1\r\nHost: www.google.com:443\r\n\r\n")
-                resp = s.recv(16)
-                if resp.startswith(b"HTTP/"):
-                    lat = int((time.time() - t0) * 1000)
-                    detected_type = 'HTTP'
-                    is_online = True
-                    s.close()
-                    break
-            s.close()
-        except Exception:
-            pass
 
-    # If handshakes timed out but raw TCP port connects:
-    if not is_online:
-        t0 = time.time()
-        try:
-            s = socket.create_connection((ip, int(port)), timeout=2.5)
-            s.close()
-            lat = int((time.time() - t0) * 1000)
-            is_online = True
-            port_num = int(port)
-            if port_num in [80, 8080, 3128, 8000, 8888, 8081, 8085, 8443]:
-                detected_type = 'HTTP'
-            elif port_num in [1080, 1081, 9050, 9150, 1085]:
-                detected_type = 'SOCKS5'
-            else:
-                detected_type = current_type
-        except Exception as err:
-            return {
-                "id": px.get('id'),
-                "ip": ip,
-                "port": port,
-                "type": current_type,
-                "detectedType": current_type,
-                "status": "offline",
-                "latency": None,
-                "error": str(err)
-            }
+def _remember_test_results(results):
+    """Write what a test found out into the saved proxies: the real type, the place, the speed."""
+    found = {(r['ip'], r['port']): r for r in results if r.get('status') == 'online'}
+    if not found:
+        return
+    try:
+        with _proxies_store.lock:
+            saved = load_proxies()
+            changed = False
+            for sp in saved:
+                r = found.get((str(sp.get('ip') or '').strip(), str(sp.get('port') or '').strip()))
+                if not r:
+                    continue
+                news = {'latency': r['latency'], 'type': r['detectedType'] if r.get('typeChanged') else sp.get('type')}
+                if r.get('placeOf') != 'unknown':          # a lookup that failed does not wipe out a place that was known
+                    news.update({k: r.get(k, '') for k in ('location', 'country', 'countryCode', 'city', 'timezone', 'exitIp')})
+                if any(sp.get(k) != v for k, v in news.items()):
+                    sp.update(news)
+                    changed = True
+            if changed:
+                save_proxies(saved)
+    except (OSError, store_mod.StoreError) as e:
+        logger.warning(f"[Proxies] The test results could not be stored: {e}")
 
-    geo = resolve_ip_geolocation(ip)
-    flag = geo.get('flag') or country_code_to_flag(geo.get('countryCode', ''))
-    city = geo.get('city', '')
-    country = geo.get('country', geo.get('countryCode', 'Online'))
-    loc_display = geo.get('location') or f"{flag} {city + ', ' if city else ''}{country}".strip()
 
-    return {
-        "id": px.get('id'),
-        "ip": ip,
-        "port": port,
-        "type": detected_type,
-        "detectedType": detected_type,
-        "typeChanged": detected_type != current_type,
-        "status": "online",
-        "latency": lat or 45,
-        "location": loc_display,
-        "country": country,
-        "countryCode": geo.get('countryCode', 'US'),
-        "city": city,
-        "timezone": geo.get('timezone', 'UTC')
+def _health_of(px, result):
+    online = result.get('status') == 'online'
+    proxy_health_cache[px.get('id')] = {
+        'online': online, 'latency': result.get('latency') if online else -1, 'lastChecked': int(time.time()),
+        'type': result.get('detectedType') or px.get('type', 'SOCKS5'), 'error': '' if online else result.get('error', ''),
+        'location': (px.get('location') or result.get('location') or 'Online') if online else 'Offline',
+        'countryCode': (px.get('countryCode') or result.get('countryCode') or '') if online else 'UNKNOWN',
+        'timezone': (px.get('timezone') or result.get('timezone') or '') if online else 'UTC',
     }
 
-def test_all_proxies_concurrent(proxies_list):
-    import concurrent.futures
-    with concurrent.futures.ThreadPoolExecutor(max_workers=20) as executor:
-        results = list(executor.map(test_single_proxy, proxies_list))
 
-    # Auto-update saved proxies pool if protocol or location was corrected/updated
-    try:
-        saved = load_proxies()
-        changed = False
-        res_map = {f"{r.get('ip')}:{r.get('port')}": r for r in results if r.get('status') == 'online'}
-        for sp in saved:
-            key = f"{sp.get('ip')}:{sp.get('port')}"
-            if key in res_map:
-                r = res_map[key]
-                if r.get('detectedType') and r['detectedType'] != sp.get('type'):
-                    sp['type'] = r['detectedType']
-                    changed = True
-                if r.get('location'):
-                    sp['location'] = r['location']
-                    changed = True
-                if r.get('latency'):
-                    sp['latency'] = r['latency']
-                    changed = True
-        if changed:
-            save_proxies(saved)
-    except Exception:
-        pass
-
+def test_all_proxies_concurrent(proxies_list, look_up=True):
+    if not proxies_list:
+        return []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as executor:
+        results = list(executor.map(lambda px: test_single_proxy(px, look_up), proxies_list))
+    for px, result in zip(proxies_list, results):
+        if px.get('id'):
+            _health_of(px, result)
+    if look_up:
+        _remember_test_results(results)
     return results
 
-def _proxy_health_check_loop():
+
+# The saved proxies are looked at in the background, but only while a dashboard is open: contacting every proxy from this PC's own address all
+# day long, also when nobody looks, helps nobody.  GHOSTCORE_PROXY_CHECK_SECONDS sets the pause (default 300; 0 = never).
+try:
+    PROXY_CHECK_SECONDS = int(os.environ.get('GHOSTCORE_PROXY_CHECK_SECONDS', '300') or 0)
+except ValueError:
+    PROXY_CHECK_SECONDS = 300
+if PROXY_CHECK_SECONDS > 0:
+    PROXY_CHECK_SECONDS = max(60, PROXY_CHECK_SECONDS)
+_dashboard = {'last_seen': 0.0}
+_checking = threading.Event()
+
+
+def check_saved_proxies():
+    if _checking.is_set():
+        return
+    _checking.set()
+    try:
+        proxies = load_proxies()
+        test_all_proxies_concurrent(proxies, look_up=False)
+        ids = {px.get('id') for px in proxies}
+        for gone in [k for k in proxy_health_cache if k not in ids]:
+            proxy_health_cache.pop(gone, None)
+    except Exception as ex:
+        logger.warning(f"[Proxies] Background check: {ex}")
+    finally:
+        _checking.clear()
+
+
+def housekeeping_loop():
+    """Runs as long as the server: closes what belonged to browsers the person closed, stores the traffic counters, looks after the proxies and for a newer engine."""
+    next_check = next_engine = 0.0
     while True:
+        time.sleep(3)
         try:
-            proxies = load_proxies()
-            for px in proxies:
-                px_id = px.get('id')
-                ip = px.get('ip', '').strip()
-                port = px.get('port', '').strip()
-                if not ip or not port:
-                    continue
-
-                res = test_single_proxy(px)
-                if res.get('status') == 'online':
-                    proxy_health_cache[px_id] = {
-                        'online': True,
-                        'latency': res.get('latency', 50),
-                        'lastChecked': int(time.time()),
-                        'type': res.get('detectedType', px.get('type', 'SOCKS5')),
-                        'location': res.get('location', 'Online'),
-                        'countryCode': res.get('countryCode', 'US'),
-                        'timezone': res.get('timezone', 'America/New_York')
-                    }
-                else:
-                    proxy_health_cache[px_id] = {
-                        'online': False,
-                        'latency': -1,
-                        'lastChecked': int(time.time()),
-                        'type': px.get('type', 'SOCKS5'),
-                        'location': 'Offline',
-                        'countryCode': 'UNKNOWN',
-                        'timezone': 'UTC'
-                    }
+            sweep_closed_browsers()
+            activity.save(force=False)
+            if settings.get('killSwitch') and _shield['tested'] is None and not _shield['busy'] and not host_info.pending() and not kill_switch_problem():
+                _shield['tested'] = {'at': int(time.time()), 'result': 'unknown'}                      # (once, also when the test itself fails)
+                _in_the_background('testing', _test_kill_switch)
+            if time.time() - _dashboard['last_seen'] > 90:              # nobody looks: ask nobody
+                continue
+            if PROXY_CHECK_SECONDS and time.time() >= next_check:
+                next_check = time.time() + PROXY_CHECK_SECONDS
+                threading.Thread(target=check_saved_proxies, daemon=True).start()
+            if ENGINE_CHECK_ENABLED and time.time() >= next_engine:
+                next_engine = time.time() + 3600                       # (GitHub itself is asked twice a day at most: the installer keeps its list for twelve hours)
+                if settings.get('engineCheck'):
+                    threading.Thread(target=look_for_engine, daemon=True).start()
         except Exception as ex:
-            print(f"[Proxy Health Check Loop Error] {ex}", flush=True)
+            logger.warning(f"[Housekeeping] {ex}")
 
-        time.sleep(30)
 
-# Start background health checker thread
-health_thread = threading.Thread(target=_proxy_health_check_loop, daemon=True)
-health_thread.start()
+# ---------------------------------------------------------------------------------------------- starting a profile
+_launching = {}                # profile id -> DevTools port it will get (None: a private line, the rule)
 
-# ---------------------------------------------------------------------------
-# Access control
-# The dashboard is served by this same server, so cross-origin (CORS) access is
-# never needed. The API exposes proxy logins and session cookies, so by default
-# it listens on loopback only and rejects requests whose Host/Origin header does
-# not point at this server (blocks DNS-rebinding and cross-site POSTs).
-# Set GHOSTCORE_ALLOW_LAN=1 to opt in to listening on all interfaces.
-# ---------------------------------------------------------------------------
+
+QUESTIONS = {'country', 'killswitch'}
+
+
+class AskFirst(stealth_engine.LaunchError):
+    """The start waits for the person's yes.  `ask`: what for (one of QUESTIONS); the dashboard then offers "Start anyway"."""
+
+    def __init__(self, text, ask):
+        super().__init__(text)
+        self.ask = ask
+
+
+def accepted(value):
+    """The questions the person has already said yes to: one name, or a list of them."""
+    return frozenset(v for v in (value if isinstance(value, list) else [value]) if isinstance(v, str)) & QUESTIONS
+
+
+def launch_arguments(profile):
+    """What stealth_engine.launch_stealth_profile gets for a stored profile, without its place (place_for_launch): (arguments, notes)."""
+    notes = []
+    res, hardware, proxy = profile.get('resolution') or {}, profile.get('hardware') or {}, profile.get('proxy') or {}
+    beyond_pc = hardware.get('beyondPc') is True
+    if beyond_pc:
+        for _code, _text in profile_rules.host_differences(profile, _host()):
+            logger.warning(f"Profile '{profile.get('name')}' is set to claim more than this PC has: {_text}")
+    webrtc_mode = profile_rules.webrtc_mode(proxy.get('webrtc'))
+    password = str(proxy.get('password') or '')
+    if secure_store.is_protected(password):
+        # Sealed with DPAPI but not readable here (another Windows user, or DPAPI is not working in this process):
+        # sending the sealed text to the proxy as a password can only fail, so say so and use an empty one.
+        password = ''
+        if proxy.get('enabled'):
+            notes.append('The saved proxy password was encrypted by another Windows user and cannot be read, so it was not used. Type it in again in the profile.')
+            logger.warning(f"[Secrets] The proxy password of '{profile.get('name')}' cannot be decrypted in this session, so it was NOT used.")
+    proxy_str = ''
+    if proxy.get('enabled'):
+        ip, port = str(proxy.get('ip') or '').strip().strip('[]'), str(proxy.get('port') or '').strip()
+        proxy_str = f"{str(proxy.get('type') or 'socks5').strip().lower()}://{'[' + ip + ']' if ':' in ip else ip}:{port}"
+    return dict(
+        profile_id=profile['id'], name=str(profile.get('name') or 'profile'),
+        width=int(res.get('width', 1920)), height=int(res.get('height', 1080)),
+        useragent=str(profile.get('useragent') or ''), proxy_str=proxy_str,
+        webgl_vendor=hardware.get('webGlVendor', 'Google Inc. (NVIDIA)'),
+        webgl_renderer=hardware.get('webGlRenderer', 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 (0x00002206) Direct3D11 vs_5_0 ps_5_0, D3D11)'),
+        cpu_cores=int(hardware.get('cpuCores', 8)), memory_gb=int(hardware.get('memoryGb', 16)),
+        proxy_user=str(proxy.get('username') or ''), proxy_pass=password,
+        custom_extensions=profile.get('customExtensions') or [],
+        fingerprint_seed=profile.get('fingerprintSeed') or profile.get('canvasSeed') or profile['id'],
+        webrtc=webrtc_mode, os_name=profile.get('os'), beyond_pc=beyond_pc, keep_cache=profile.get('keepCache') is not False,
+        private_network=proxy.get('privateNetwork') is True,
+    ), notes
+
+
+def place_for_launch(profile):
+    """Time zone, languages and position for this start: (arguments, notes, where the proxy comes out or None).  Asking the proxy takes a moment."""
+    proxy = profile.get('proxy') or {}
+    locale = proxy.get('locale', '') or profile.get('locale', '')
+    accept = proxy.get('acceptLanguage', '') or profile.get('acceptLanguage', '')
+    notes, source, tz, seen = [], 'direct', '', None
+    if proxy.get('enabled'):
+        tz, locale, accept, source = geo_for_launch(proxy, locale, accept)
+        said = {'exit': 'exit address', 'entry': 'entry address (exit lookup unavailable)', 'stored': 'last known place (no lookup possible right now)'}
+        logger.info(f"Profile '{profile.get('name')}': time zone / language from the proxy's {said.get(source, 'nothing: its place is unknown')} -> {tz}, {locale}")
+        if source == 'unknown':
+            notes.append('Nobody could say where this proxy is, so the time zone is UTC. Test the proxy, or type the place into the profile.')
+        elif source == 'exit':
+            seen = resolve_exit_geo(proxy)                    # (the answer from a moment ago: geo_lookup keeps it)
+    else:
+        # Direct network: do NOT override timezone — preserve native system timezone.
+        # A typed language list without a locale left Intl and Date in the PC's own language while the page said another one.
+        typed_locale = locale_for_languages(clean_accept_language(accept))
+        if not locale and typed_locale and typed_locale.lower() != 'en-us':
+            locale = typed_locale
+    geolocation = geolocation_for_launch(proxy, exit_known=source in ('direct', 'exit'))
+    return dict(timezone_id=tz, locale=locale, accept_language=accept, geolocation=geolocation), notes, seen
+
+
+def exit_warnings(profile, now, accept=frozenset()):
+    """What the person should know about the place this start comes out at, compared with the last one.  Raises AskFirst when the country is another one and the
+    person wants to be asked."""
+    wanted, before = settings.all(), activity.last_exit(profile['id'])
+    kind, sentence = activity_mod.exit_change(before, now)
+    if kind == 'country' and wanted['askCountryChange'] and 'country' not in accept:
+        raise AskFirst(activity_mod.country_question(before, now), 'country')
+    return [sentence] if kind and wanted['warnExitChange'] and not activity_mod.changes_all_the_time(before, kind) else []
+
+
+_names = {'revision': None, 'names': {}}
+
+
+def _profile_names():
+    """{id: name} of the stored profiles, read again only after a change (this is asked every second)."""
+    if _names['revision'] != _revision['n']:
+        now, stored = _revision['n'], _profiles_store.read(default=[])
+        _names.update(revision=now, names={p['id']: str(p.get('name') or p['id']) for p in stored if isinstance(p, dict) and p.get('id')} if isinstance(stored, list) else {})
+    return _names['names']
+
+
+def shared_exit_warning(info):
+    """The sentence about other profiles that come out at the address of this open one, or ''."""
+    if not info.get('exit') or not settings.get('warnSharedExit'):
+        return ''
+    names = _profile_names()
+    others = [(names[pid], at, pid in running_processes) for pid, at in activity.same_exit(info['id'], info['exit']) if pid in names]
+    return activity_mod.shared_exit(info['exit'], sorted(others, key=lambda o: not o[2])) if others else ''
+
+
+def engine_for(profile, accept=frozenset()):
+    """The browser program for this profile.  With the kill switch in place the usual one cannot leave this PC: right for a profile with a proxy, while one without gets the copy
+    that may.  Raises AskFirst when the person wants the kill switch and it is not there for a profile that counts on it."""
+    if (profile.get('proxy') or {}).get('enabled'):
+        problem = kill_switch_problem() if settings.get('killSwitch') and 'killswitch' not in accept else ''
+        if problem:
+            raise AskFirst(f'{problem} Nothing would stop this browser from going around its proxy. Put it right on the Settings page, or start the profile anyway.', 'killswitch')
+        return CHROME_EXEC
+    return _direct_engine(CHROME_EXEC) if firewall.in_the_way(CHROME_EXEC) else CHROME_EXEC
+
+
+def _direct_engine(engine):
+    try:
+        return firewall.direct_engine(engine)
+    except OSError as e:
+        raise stealth_engine.LaunchError('The kill switch is on, so a browser that connects by itself needs a copy of the browser program which the rule does not name. '
+                                         f'That copy could not be made ({e.strerror or e}).') from e
+
+
+def open_profile(profile, port=None, url=None, accept=frozenset()):
+    """Start the browser of a stored profile and wait until it answers; returns its entry for running_processes.  `port`: for other programs (the automation port), or None.
+    Raises stealth_engine.LaunchError with a sentence for the person when it does not start (nothing stays behind then).
+    `accept`: what the person said yes to already (see AskFirst)."""
+    engine = engine_for(profile, accept)
+    arguments, notes = launch_arguments(profile)
+    place, more, seen = place_for_launch(profile)
+    now, warnings = None, []
+    if seen and seen.get('exitIp'):
+        now = {'ip': seen['exitIp'], 'countryCode': seen.get('countryCode'), 'country': seen.get('country'), 'city': seen.get('city'), 'proxy': activity_mod.proxy_key(profile['proxy'])}
+        warnings = exit_warnings(profile, now, accept)
+    details = {'notes': notes + more}
+    pid, port, bridge = stealth_engine.launch_stealth_profile(
+        port=port, port_reserved=port is not None, wait=True, details=details, url=url or _safe_start_url(profile.get('startUrl')), engine=engine, **arguments, **place)
+    count_traffic(bridge, profile['id'], profile.get('proxy') or {})
+    if now:
+        activity.came_out(profile['id'], now)
+    info = {"id": profile['id'], "pid": pid, "port": port, "line": details.get('where') if port is None else None, "bridge": bridge, "user_data_dir": details['user_data_dir'],
+            "name": profile.get('name'), "ws_path": details.get('ws_path'), "started_at": time.time(), "notes": details['notes'], "warnings": warnings, "exit": now['ip'] if now else '', "engine": engine}
+    cdp_client.write_runtime_marker(info['user_data_dir'], way_to(info), pid, info['ws_path'], dict({k: details.get(k) for k in ('bridge_port', 'proxy', 'settings')}, engine=engine))
+    return info
+
+
+def _how(info):
+    return f"CDP port {info['port']}" if info.get('port') else 'private line'
+
+
+def _launch_in_background(profile, port, accept=frozenset()):
+    profile_id = profile['id']
+    try:
+        with profile_lock(profile_id):
+            if not any(p.get('id') == profile_id for p in load_profiles()):
+                raise stealth_engine.LaunchError('The profile was deleted in the meantime.')
+            info = open_profile(profile, port, accept=accept)
+            running_processes[profile_id] = info
+        logger.info(f"Profile '{profile.get('name')}' launched successfully (PID={info['pid']}, {_how(info)}).")
+        for note in info['notes'] + info['warnings']:
+            logger.warning(f"Profile '{profile.get('name')}': {note}")
+    except stealth_engine.LaunchError as ex:
+        launch_errors[profile_id] = {'text': str(ex), 'at': int(time.time()), **({'ask': ex.ask, 'accept': sorted(accept | {ex.ask})} if isinstance(ex, AskFirst) else {})}
+        logger.error(f"[Launch] '{profile.get('name')}' was not started: {ex}")
+    except Exception as ex:
+        launch_errors[profile_id] = {'text': f'The profile could not be started ({ex}). ghostcore.log has the details.', 'at': int(time.time())}
+        logger.exception(f"[Launch] '{profile.get('name')}' was not started")
+    finally:
+        if port is not None:
+            cdp_client.release_port(port)
+        with _profile_locks_guard:
+            _launching.pop(profile_id, None)
+
+
+def adopt_running(profile):
+    """A browser of this profile that is open but not in our list (GhostCore was restarted): take it over.  Returns its entry or None."""
+    user_data_dir = get_profile_user_data_dir(profile.get('id'))
+    if not user_data_dir or not os.path.isdir(user_data_dir):
+        return None
+    found = cdp_client.find_running_browser(user_data_dir)
+    if not found:
+        return None
+    record, notes, bridge = cdp_client.read_runtime_marker(user_data_dir), [], None
+    if found['where'] is None:
+        logger.warning(f"[Reconcile] '{profile.get('name')}' is open, but cannot be taken over: {found['lost']}")
+        notes = ['This window is still open from before GhostCore was started again, but it could not be taken over: it has no proxy connection and opens no new pages. '
+                 'Stop the profile and start it again.']
+    else:
+        try:
+            arguments, notes = launch_arguments(profile)
+            bridge, more = stealth_engine.reattach_profile(found['where'], found['pid'], user_data_dir, record, arguments['proxy_str'], arguments['proxy_user'],
+                                                           arguments['proxy_pass'], arguments['private_network'])
+            notes = notes + more
+        except Exception as e:
+            logger.warning(f"[Reconcile] '{profile.get('name')}': {e}")
+            notes = ['This window was open while GhostCore was restarted. Stop the profile and start it again.']
+    count_traffic(bridge, profile['id'], profile.get('proxy') or {})
+    info = {"id": profile['id'], "pid": found['pid'], "port": found['port'], "line": found['where'] if found['port'] is None else None, "bridge": bridge,
+            "user_data_dir": user_data_dir, "name": profile.get('name'), "ws_path": record.get('browser'), "started_at": time.time(), "notes": notes,
+            "exit": (activity.last_exit(profile['id']) or {}).get('ip', '') if bridge is not None else '', "engine": record.get('engine')}
+    running_processes[profile['id']] = info
+    if info['line'] is not None:                       # it is ours now: the next GhostCore after this one asks for us
+        cdp_client.write_runtime_marker(user_data_dir, info['line'], info['pid'], None, {k: record.get(k) for k in ('bridge_port', 'proxy', 'settings', 'engine')})
+    if found['where'] is not None:
+        logger.info(f"[Reconcile] '{profile.get('name')}' is still open ({_how(info)}, PID {found['pid'] or 'unknown'}); taken over."
+                    + (' ' + ' '.join(notes) if notes else ''))
+    return info
+
+
+def reconcile_running_processes():
+    """After a GhostCore restart: browsers that stayed open get back what ended with the old GhostCore (proxy connection, time zone, location ...).
+    A profile counts as running when the record in its folder names a port whose browser really is the recorded one, so a stale
+    file or a reused port is never mistaken for it."""
+    try:
+        for p in load_profiles():
+            if is_valid_profile_id(p.get('id')) and p['id'] not in running_processes:
+                adopt_running(p)
+    except Exception as e:
+        logger.warning(f"[Reconcile Warning] Could not reconcile processes: {e}")
+
+
+# ---------------------------------------------------------------------------------------------- stopping a profile
+def _listening_pids(port):
+    """Windows: which processes listen on this port.  Goes by the shape of the line, because netstat translates "LISTENING"."""
+    if sys.platform != 'win32':
+        return []
+    try:
+        lines = subprocess.run(['netstat', '-ano', '-p', 'TCP'], capture_output=True, text=True, timeout=5, errors='replace').stdout.splitlines()
+        lines += subprocess.run(['netstat', '-ano', '-p', 'TCPv6'], capture_output=True, text=True, timeout=5, errors='replace').stdout.splitlines()
+    except Exception as e:
+        logger.warning(f"[Port] netstat did not work: {e}")
+        return []
+    pids = set()
+    for parts in (line.split() for line in lines):
+        if len(parts) >= 5 and parts[1].rsplit(':', 1)[-1] == str(port) and parts[2] in ('0.0.0.0:0', '[::]:0') and parts[-1].isdigit():
+            pids.add(int(parts[-1]))
+    return sorted(pids - {0, os.getpid()})
+
+
+def _process_image_name(pid):
+    """Lower-cased executable name for a PID on Windows, or '' if unknown."""
+    try:
+        out = subprocess.run(['tasklist', '/FI', f'PID eq {int(pid)}', '/FO', 'CSV', '/NH'], capture_output=True, text=True, timeout=5, errors='replace').stdout.strip()
+        if out.startswith('"'):
+            return out.split('","')[0].strip('"').lower()
+    except Exception:
+        pass
+    return ''
+
+
+def stop_profile(profile_id):
+    """Close a profile's browser. Asks it to shut down itself first (so cookies and sessions are flushed to disk),
+    waits up to 10 s, and only then force-ends the process. Returns 'graceful', 'forced' or 'not-running'."""
+    with profile_lock(profile_id):
+        info = running_processes.get(profile_id) or {}
+        user_data_dir = info.get('user_data_dir') or get_profile_user_data_dir(profile_id)
+        where, ws_path = way_to(info), info.get('ws_path')
+        pid = info.get('pid') if isinstance(info.get('pid'), int) else None
+
+        if not where and not pid and user_data_dir:
+            found = cdp_client.find_running_browser(user_data_dir)
+            if found:
+                where, pid = found['where'], found['pid'] if isinstance(found.get('pid'), int) else pid
+
+        # a port may have a new owner by now: only the browser we started is asked to close
+        mine = lambda: cdp_client.is_there(where, ws_path)
+        answering = mine()
+        if answering and pid is None:
+            pid = cdp_client.browser_pid(where)
+
+        stealth_engine.stop_supervisor(where)              # no reconnect attempts while the browser shuts down
+
+        outcome = 'not-running'
+        if answering:
+            outcome = 'graceful' if cdp_client.close_browser(where, pid, timeout=10.0, log=logger.info) else 'forced'
+        elif pid and cdp_client.pid_alive(pid):
+            # its line could not be taken over after a restart (see adopt_running): a click on the X, so to speak
+            cdp_client.close_politely(pid)
+            outcome = 'graceful' if cdp_client.wait_until_gone(None, pid, 10.0) else 'forced'
+        if outcome == 'graceful':
+            logger.info(f"[Stop] '{profile_id}' closed itself cleanly.")
+
+        if outcome == 'forced':
+            logger.warning(f"[Stop] '{profile_id}' did not close in time; ending the process.")
+            if pid:
+                cdp_client.kill_process_tree(pid)
+            if isinstance(where, int) and mine():
+                for other in _listening_pids(where):
+                    cdp_client.kill_process_tree(other)
+            time.sleep(0.3)
+
+        _forget_process(profile_id)
+        if user_data_dir and os.path.isdir(user_data_dir):
+            stealth_engine.clear_stale_locks(user_data_dir)
+            if outcome != 'not-running' or not mine():
+                cdp_client.remove_devtools_active_port(user_data_dir)
+                cdp_client.remove_runtime_marker(user_data_dir)
+        return outcome
+
+
+# ---------------------------------------------------------------------------------------------- browser data on disk
+def _looks_like_browser_data(path):
+    return os.path.isdir(path) and not os.path.islink(path) and any(os.path.exists(os.path.join(path, n)) for n in ('Default', 'Local State', 'ghostcore_ext'))
+
+
+def erase_browser_data(path):
+    """Delete one profile's browser folder (cookies, logins, history ...) for good.  Raises OSError / ValueError when it does not."""
+    base = os.path.realpath(PROFILES_BASE_DIR)
+    if not path or os.path.dirname(os.path.realpath(path)) != base:
+        raise ValueError('not a profile folder')
+    if not os.path.isdir(path):
+        return
+    if not _looks_like_browser_data(path):
+        raise ValueError('this folder does not look like browser data')
+    if cdp_client.find_running_browser(path):
+        raise ValueError('its browser is still open')
+    # renaming first is all or nothing: when a file is still in use Windows refuses, and the folder stays complete
+    doomed = os.path.join(base, f'_erasing_{uuid.uuid4().hex[:12]}')
+    for attempt in range(12):
+        try:
+            os.rename(path, doomed)
+            break
+        except OSError:
+            if attempt == 11:
+                raise
+            time.sleep(0.5)                          # a browser that has just closed holds its files a moment longer
+    shutil.rmtree(doomed, ignore_errors=True)
+    if os.path.isdir(doomed):
+        time.sleep(1.0)
+        shutil.rmtree(doomed)
+
+
+def _folder_size(path, deadline):
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(root, name)).st_size
+            except OSError:
+                pass
+        if time.time() > deadline:
+            break
+    return total
+
+
+def leftover_folders():
+    """Browser folders no profile uses any more: deleting a profile left its cookies, logins and history on the disk without a word."""
+    ids = [p['id'] for p in load_profiles() if is_valid_profile_id(p.get('id'))]
+    used = {os.path.normcase(os.path.abspath(get_profile_user_data_dir(i) or '')) for i in ids}
+    out, deadline = [], time.time() + 8
+    for name in sorted(os.listdir(PROFILES_BASE_DIR)):
+        path = os.path.join(PROFILES_BASE_DIR, name)
+        owner = stealth_engine.folder_owner(path)
+        if os.path.normcase(os.path.abspath(path)) in used or owner in ids or not _looks_like_browser_data(path):
+            continue
+        if name.startswith('_erasing_') or (owner is None and any(name.startswith(i + '_') for i in ids)):
+            continue
+        out.append({'folder': name, 'megabytes': round(_folder_size(path, deadline) / 1048576, 1), 'lastUsed': int(os.path.getmtime(path))})
+    return out
+
+
+def delete_profiles(ids, erase):
+    """Remove profiles: a running browser is closed first; `erase` also deletes what the browser stored.  Returns the answer for the dashboard."""
+    folders, problems = {}, []
+    # All locks at once and until the end: a profile that is just starting is waited for and closed, and nothing can start one in between.
+    locks = [profile_lock(pid) for pid in sorted(set(ids))]
+    for lock in locks:
+        lock.acquire()
+    try:
+        for pid in ids:
+            folders[pid] = get_profile_user_data_dir(pid)
+            stop_profile(pid)
+        profiles = update_profiles(remove=ids)
+        activity.forget(ids)
+        for pid in ids:
+            launch_errors.pop(pid, None)
+            if erase:
+                try:
+                    erase_browser_data(folders[pid])
+                except (OSError, ValueError) as e:
+                    problems.append({'id': pid, 'folder': os.path.basename(folders[pid] or ''), 'error': str(getattr(e, 'strerror', None) or e)})
+    finally:
+        for lock in locks:
+            lock.release()
+    return {"success": True, "profiles": with_status(profiles), "revision": _revision['n'], "notErased": problems}
+
+
+# ---------------------------------------------------------------------------------------------- start without GhostCore (.bat and command line)
+def _one_line(value):
+    """Text for a command line: no line breaks, no quotes (nothing in a browser switch needs one)."""
+    return re.sub(r'[\x00-\x1f\x7f"\u201c\u201d]', '', '' if value is None else str(value)).strip()
+
+
+def _bat_safe(value, default=''):
+    """Strip characters that cmd.exe would treat as syntax from text placed in a .bat file."""
+    text = re.sub(r'[&|<>^%`!]', '', _one_line(value)).strip()
+    return text or default
+
+
+def _safe_start_url(value):
+    url = _one_line(value)
+    return url if re.match(r'^(https?://\S+|about:blank)$', url, re.I) else 'about:blank'
+
+
+def build_launcher(prof):
+    """How to start this profile without GhostCore: the .bat file, and the same line for the Command Prompt and PowerShell.
+    One place makes all three, from cleaned values and the profile's real folder.  Returns a dict with 'notes': what is missing this way."""
+    px_cfg = prof.get('proxy') or {}
+    hardware, res = prof.get('hardware') or {}, prof.get('resolution') or {}
+    user_data_dir = get_profile_user_data_dir(prof['id'])
+    os.makedirs(user_data_dir, exist_ok=True)
+    stealth_engine.remember_folder_owner(user_data_dir, prof['id'])
+    has_proxy = bool(px_cfg.get('enabled'))
+    if has_proxy and proxy_address_problem(px_cfg.get('ip'), px_cfg.get('port')):
+        raise ApiError(400, proxy_address_problem(px_cfg.get('ip'), px_cfg.get('port')))
+    px_locale = _one_line(px_cfg.get('locale') or prof.get('locale') or '')
+    px_webrtc = profile_rules.webrtc_mode(px_cfg.get('webrtc'))
+    px_tz = str(px_cfg.get('timezone') or '') if has_proxy else ''
+    px_tz = px_tz if _TZ_RE.match(px_tz) else ''
+    useragent = _one_line(stealth_engine.sanitize_user_agent(str(prof.get('useragent') or '')))
+    if prof['id'] in running_processes:
+        ext_dir = os.path.join(user_data_dir, 'ghostcore_ext')          # in use right now: leave its files alone
+    else:
+        ext_dir = stealth_engine.prepare_profile_extension(
+            profile_id=prof['id'], user_data_dir=user_data_dir,
+            webgl_vendor=hardware.get('webGlVendor', 'Google Inc. (NVIDIA)'),
+            webgl_renderer=hardware.get('webGlRenderer', 'ANGLE (NVIDIA, NVIDIA GeForce RTX 4090 (0x00002684) Direct3D11 vs_5_0 ps_5_0, D3D11)'),
+            cpu_cores=hardware.get('cpuCores', 8), memory_gb=hardware.get('memoryGb', 16), beyond_pc=hardware.get('beyondPc') is True,
+            timezone_id=px_tz, width=res.get('width', 1920), height=res.get('height', 1080), useragent=useragent,
+            fingerprint_seed=prof.get('fingerprintSeed') or prof.get('canvasSeed') or prof['id'], locale=px_locale,
+            accept_language=px_cfg.get('acceptLanguage') or prof.get('acceptLanguage') or '', webrtc=px_webrtc, cdp_workers=False, os_name=prof.get('os'), proxied=has_proxy)
+    custom, notes = stealth_engine.usable_extensions(prof.get('customExtensions'), user_data_dir)
+
+    args = [f'--user-data-dir={user_data_dir}']
+    if prof.get('automationPort') is True:
+        args += ['--remote-debugging-port=9222', f'--remote-allow-origins={stealth_engine.get_cdp_allowed_origins(9222)}']
+    args += [f'--load-extension={",".join([ext_dir] + custom)}', '--extension-mime-request-handling=always-prompt-for-install', stealth_engine.ENGINE_FEATURES_ARG,
+             '--enable-extensions', '--silent-debugger-extension-api', '--window-size=%d,%d' % stealth_engine.claimed_screen(int(res.get('width', 1920)), int(res.get('height', 1080))),
+             f'--user-agent={useragent}', '--no-first-run', '--no-default-browser-check', '--disable-background-networking', '--disable-breakpad']
+    if re.match(r'^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$', px_locale):
+        args.append(f'--lang={px_locale}')
+    if has_proxy:
+        kind = stealth_engine.bridge_type_of(f"{px_cfg.get('type') or 'socks5'}://").lower()
+        ip = str(px_cfg['ip']).strip().strip('[]')
+        address = f"{'[' + ip + ']' if ':' in ip else ip}:{str(px_cfg['port']).strip()}"
+        args.append(f"--proxy-server={kind}://{address}")
+        if is_local_address(ip) and re.match(r'^[0-9a-fA-F.:]+$', ip):
+            args.append(f'--ip-address-space-overrides={address}=public')          # (see stealth_engine.bridge_switches)
+        notes.append('Started this way, web pages can still make this PC look up a name (with the address of a WebRTC call server). GhostCore prevents that.')
+        if px_cfg.get('username') or px_cfg.get('password'):
+            notes.append('This proxy needs a login. Started this way the browser cannot log in to a SOCKS proxy at all, so no page will load. Start the profile from GhostCore instead.'
+                         if kind.startswith('socks') else
+                         'This proxy needs a login. Started this way the browser asks for the user name and password in a window.')
+    else:
+        args.append('--no-proxy-server')
+    args += profile_rules.webrtc_args(px_webrtc, bool(has_proxy))
+    args.append(_safe_start_url(prof.get('startUrl')))
+    notes.append("Started this way, the browser's own time zone, language and location settings are not covered (GhostCore sets them while it runs); only the page protection is active.")
+
+    chrome = CHROME_EXEC or os.path.join(BASE_DIR, 'browser_core', 'chrome.exe')
+    if firewall.in_the_way(chrome) and not (has_proxy and re.match(r'(127\.[\d.]+|::1|localhost)$', ip, re.I)):     # without the bridge even a profile with a proxy has to leave this PC by itself
+        try:
+            chrome = _direct_engine(chrome)
+        except stealth_engine.LaunchError as e:
+            raise ApiError(409, str(e)) from e
+        if has_proxy:
+            notes.append('The kill switch does not cover a profile that is started this way.')
+    quoted = lambda a: f'"{a}"' if re.search(r'[\s&|<>^(),;!%\']', a) or not a else a
+    for_bat = lambda a: quoted(a).replace('%', '%%')
+    for_ps = lambda a: "'" + a.replace("'", "''") + "'"
+    title = _bat_safe(prof.get('name'), 'profile')
+    bat = ['@echo off', 'chcp 65001 >nul', f'title GhostCore - {title}', f'echo Starting GhostCore profile: {title}']
+    if px_tz:
+        bat.append(f'set "TZ={px_tz}"')
+    bat.append(f'start "" "{chrome.replace("%", "%%")}" ' + ' '.join(map(for_bat, args)))
+    return {"userDataDir": user_data_dir, "extensionDir": ext_dir, "chromePath": chrome, "notes": notes, "bat": '\r\n'.join(bat) + '\r\n',
+            "cmd": f'"{chrome}" ' + ' '.join(map(quoted, args)), "powershell": '& ' + ' '.join(map(for_ps, [chrome] + args))}
+
+
+# ---------------------------------------------------------------------------------------------- kill switch
+_shield = {'busy': '', 'error': '', 'tested': None}           # busy: 'asking' (Windows waits for the person) or 'testing'; tested: {'at', 'result'} (firewall.try_direct)
+_shield_lock = threading.Lock()
+
+
+def _own_engine():
+    """The portable engine of GhostCore, or None.  The rule names a program: never the Chrome or Edge somebody uses for other things."""
+    current = get_chrome_executable()
+    return current if current and os.path.normcase(os.path.dirname(os.path.abspath(current))) == os.path.normcase(setup.ENGINE_DIR) else None
+
+
+def kill_switch():
+    """For the Settings page."""
+    engine, wanted = _own_engine(), settings.get('killSwitch')
+    why = firewall.problem_with(engine or '') or ('' if engine else "The kill switch needs GhostCore's own browser engine. Install it first.")
+    return {"available": not why, "why": why, "on": bool(engine) and firewall.blocks(engine), "there": bool(firewall.own_rule(engine)), "wanted": wanted,
+            "offFor": firewall.switched_off_for(), **_shield}
+
+
+def kill_switch_problem():
+    """What is wrong with the kill switch the person wants, in one sentence, or ''."""
+    engine, off = _own_engine(), firewall.switched_off_for()
+    if not engine or not firewall.blocks(engine):
+        return 'The kill switch is meant to be on, but its rule is not in the Windows Firewall any more.'
+    if off:
+        return f'The kill switch is on, but the Windows Firewall is switched off for {" and ".join(off)} networks.'
+    if (_shield['tested'] or {}).get('result') == 'open':
+        return 'The rule of the kill switch is there, but Windows does not apply it (does another security program manage the firewall?).'
+    return ''
+
+
+def _test_kill_switch():
+    _shield['busy'] = 'testing'
+    _shield['tested'] = {'at': int(time.time()), 'result': firewall.try_direct(_own_engine())}
+    logger.info(f"[Kill switch] a direct connection was tried: {_shield['tested']['result']}")
+
+
+def _in_the_background(what, work):
+    """Run one thing with the kill switch at a time.  (Windows may wait for the person's answer for minutes.)"""
+    with _shield_lock:
+        if _shield['busy']:
+            raise ApiError(409, 'Windows is still waiting for your answer. Look for a window that asks about the firewall, perhaps behind this one or in the task bar.'
+                                if _shield['busy'] == 'asking' else 'The kill switch is being tested right now.')
+        _shield.update(busy=what, error='')
+
+    def run():
+        try:
+            work()
+        except firewall.FirewallError as e:
+            _shield['error'] = str(e)
+            logger.warning(f'[Kill switch] {e}' + (f' ({e.detail})' if e.detail else ''))
+        except Exception as e:
+            _shield['error'] = f'That did not work ({e}). ghostcore.log has the details.'
+            logger.exception('[Kill switch]')
+        finally:
+            _shield['busy'] = ''
+    threading.Thread(target=run, daemon=True).start()
+
+
+def switch_kill_switch(on):
+    engine = _own_engine()
+    problem = firewall.problem_with(engine or '') or ('' if engine else "The kill switch needs GhostCore's own browser engine.")
+    if problem:
+        raise ApiError(409, problem)
+    sweep_closed_browsers()
+    cut_off = [str(i.get('name') or i['id']) for i in list(running_processes.values()) if i.get('bridge') is None and _same_file(i.get('engine') or engine, engine)]
+    if on and cut_off:
+        raise ApiError(409, f'Close the open profiles without a proxy first ({", ".join(sorted(cut_off))[:200]}): the kill switch would cut their connection. They work again when you start them anew.')
+
+    def work():
+        firewall.switch_rule(engine, on)
+        settings.change({'killSwitch': on})
+        _shield['tested'] = None
+        logger.info(f"[Kill switch] switched {'on' if on else 'off'}.")
+        if on:
+            _test_kill_switch()
+    _in_the_background('asking', work)
+
+
+def _same_file(a, b):
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+# ---------------------------------------------------------------------------------------------- checking a profile (profile_check.py)
+# One check at a time: two would disturb each other's measurements.  The answer stays here until the next check, or until GhostCore ends; nothing of it is stored.
+_check = {'state': 'none'}               # state: 'none', 'running', 'done', 'failed' (with `error`) or 'stopped'
+_check_stop, _check_lock = threading.Event(), threading.Lock()
+
+
+def checking():
+    return _check['state'] == 'running'
+
+
+def _real_proxy(profile, seen, notes):
+    """What a check says about the profile's own proxy.  It is asked where it comes out, as at every start; the test pages go through the stand-in instead."""
+    out = []
+
+    def add(ok, name, detail=''):
+        out.append(check_rules.Finding({True: 'PASS', False: 'FAIL', None: 'INFO'}[ok], name, '' if ok else str(detail), 'proxy'))
+    tested = test_single_proxy(profile['proxy'])
+    add(tested['status'] == 'online', 'your proxy answers and opens websites', tested.get('error'))
+    if tested['status'] == 'online':
+        if seen and seen.get('exitIp'):
+            add(True, 'the time zone belongs to the place where your proxy comes out')
+            add(None, 'your proxy comes out in', f"{', '.join(t for t in (seen.get('city'), seen.get('country')) if t) or 'a place nobody knows'} (answers in {tested['latency']} ms)")
+        elif notes:
+            add(False, 'the time zone belongs to the place where your proxy comes out', ' '.join(notes))
+        else:
+            add(None, 'the place of your proxy', 'It could not be asked where it comes out right now, so the last known place, or the one of its own address, was used.')
+    if settings.get('killSwitch'):
+        problem = kill_switch_problem()
+        add(not problem, 'the kill switch is in place', problem)
+    return out
+
+
+def _claims(profile, arguments, place):
+    """The profile in one line, for a report: what it says about itself, nothing that could name the person or the proxy."""
+    proxy, languages = profile.get('proxy') or {}, stealth_engine.plain_language_list(place.get('accept_language') or '', place.get('locale') or '')
+    return ', '.join([str(profile.get('os') or 'Windows'), arguments['webgl_renderer'], f"{arguments['cpu_cores']} threads", f"{arguments['memory_gb']} GB", f"{arguments['width']}x{arguments['height']}",
+                      f"languages {' '.join(languages)}", f"time zone {place.get('timezone_id') or 'of this PC'}", f"WebRTC {arguments['webrtc']}",
+                      f"proxy {proxy.get('type')}" if proxy.get('enabled') else 'no proxy', *(['more than this PC has allowed'] if arguments['beyond_pc'] else [])])
+
+
+def _check_in_background(profile, stopped):
+    now, t0, name, end = _check, time.time(), profile.get('name'), {'state': 'failed', 'error': 'The check was cut off.'}
+    try:
+        engine = engine_for(profile, QUESTIONS)              # (nothing leaves this PC, so a missing kill switch is only reported)
+        arguments, left_out = launch_arguments(profile)
+        proxied = bool((profile.get('proxy') or {}).get('enabled'))
+        if proxied:
+            now['steps'].append('Your proxy is asked where it comes out')
+        place, notes, seen = place_for_launch(profile)
+        about_proxy = _real_proxy(profile, seen, notes) if proxied else []
+        now['claims'] = _claims(profile, arguments, place)
+        found, report = profile_check.check(arguments, place, engine, now['steps'].append, stopped)
+        result = profile_check.summary(found + about_proxy)
+        result['choices'] = profile_check.choices(profile, host_info.current(CHROME_EXEC), report, place, seen)
+        if arguments['custom_extensions']:
+            left_out.append('Your own extensions were left out: what they change in pages is not part of this check.')
+        result['left_out'] = left_out + [note for note in report['notes'] if note not in left_out]
+        end = {'state': 'done', 'result': result}
+        logger.info(f"[Check] '{name}': {result['passed']} checks passed, {result['failed']} failed ({time.time() - t0:.0f} s).")
+        for bad in (b for g in result['groups'] for b in g['bad']):
+            logger.warning(f"[Check] '{name}': FAILED {bad['text']} -> {bad['detail']}")
+    except profile_check.Stopped:
+        end = {'state': 'stopped'}
+    except (profile_check.CheckError, stealth_engine.LaunchError) as e:
+        end = {'state': 'failed', 'error': str(e)}
+        logger.warning(f"[Check] '{name}': {e}")
+    except Exception as e:
+        end = {'state': 'failed', 'error': f'The check could not be finished ({type(e).__name__}). ghostcore.log has the details.'}
+        logger.exception(f"[Check] '{name}'")
+    finally:
+        now.update(end, seconds=int(time.time() - t0))                         # (all at once: the dashboard looks at any moment)
+
+
+def start_check(profile):
+    """Check one profile in the background."""
+    global _check, _check_stop
+    with _check_lock:
+        if checking():
+            raise ApiError(409, 'Another profile is being checked right now. One check at a time, otherwise they disturb each other.')
+        _check_stop = threading.Event()
+        _check = {'state': 'running', 'id': profile['id'], 'name': str(profile.get('name') or ''), 'at': int(time.time()), 'steps': [], 'error': ''}
+    threading.Thread(target=_check_in_background, args=(profile, _check_stop), daemon=True).start()
+
+
+def report_text():
+    """For "Copy a report": this GhostCore, this PC, the last check and the last warnings, without anything secret (report.py)."""
+    engine, host = CHROME_EXEC, host_info.current(CHROME_EXEC)
+    gpu = ((host.get('gpu') or {}).get('webgl') or {}).get('renderer') or 'unknown'
+    screen = 'screen {}x{} at {} %'.format(*host['screen'], round((host.get('dpr') or 1) * 100)) if host.get('screen') else 'screen unknown'
+    wanted, shield, profiles, proxies = settings.all(), kill_switch(), load_profiles(), load_proxies()
+    proxied = sum(1 for p in profiles if (p.get('proxy') or {}).get('enabled'))
+    facts = [
+        ('GhostCore', f'{BUILD}, {report_mod.system_line()}'),
+        ('Browser engine', f'{stealth_engine.get_installed_chromium_version()[1]}, {os.path.basename(os.path.dirname(engine))}/{os.path.basename(engine)}' if engine else 'none'),
+        ('This PC', f"{host.get('os') or 'not Windows'}, {host.get('threads')} threads, {host.get('deviceMemory')} GB, {screen}, {gpu} (read from the {host.get('source')})"),
+        ('Profiles', f'{len(profiles)}, {proxied} with a proxy, {len(running_processes)} open; {len(proxies)} stored proxies'),
+        ('Settings', ', '.join(f"{name} {'on' if wanted[name] else 'off'}" for name in app_settings.SWITCHES)),
+        ('Kill switch', f"{'on' if shield['on'] else 'off'}, wanted {'on' if shield['wanted'] else 'off'}, last test {(shield['tested'] or {}).get('result', 'none')}{', ' + shield['why'] if shield['why'] else ''}"),
+        ('Switches', ', '.join(f"{k}={v if v in ('0', '1') else '...'}" for k, v in sorted(os.environ.items()) if k.startswith('GHOSTCORE_')) or 'none'),
+    ]
+    known = report_mod.known_secrets(profiles, proxies, API_TOKEN)
+    if _check.get('name'):
+        known.setdefault(_check['name'], '[the profile]')               # (it may have another name by now, or be gone)
+    mask = report_mod.Mask(known)
+    return report_mod.text(facts, mask, _check if _check['state'] in ('done', 'failed') else None, report_mod.last_warnings(LOG_FILE))
+
+
+# ---------------------------------------------------------------------------------------------- browser engine
+ENGINE_BUSY = ('starting', 'downloading', 'extracting')
+chromium_install_state = {"status": "idle", "percent": 0, "mb_done": 0, "mb_total": 0, "label": "", "error": None}
+_install_lock = threading.Lock()
+
+
+def _engine_in_use():
+    """Why the engine cannot be replaced right now, or ''."""
+    if checking():
+        return 'A profile is being checked right now. Wait until the check is finished.'
+    return 'Close every running profile first: the browser engine cannot be replaced while it is in use.' if running_processes or _launching else ''
+
+
+def _engine_changed():
+    get_chrome_executable()
+    _shield['tested'] = None                                # (housekeeping tries again)
+    host_info.invalidate()                                  # a new browser: read this PC again
+    host_info.start_background(CHROME_EXEC)
+
+
+def start_engine_install(version):
+    """Download and install a browser engine in the background.  `version` is a version number or a release tag, nothing else: the address is
+    always built from the official release list."""
+    global chromium_install_state
+    version = str(version or '').strip()
+    if version and not setup.VERSION_RE.match(version):
+        raise ApiError(400, 'That is not a version number (example: 158.0.8127.88).')
+    sweep_closed_browsers()
+    if _engine_in_use():
+        raise ApiError(409, _engine_in_use())
+    with _install_lock:
+        if chromium_install_state.get('status') in ENGINE_BUSY:
+            raise ApiError(409, 'Chromium installation already in progress.')
+        chromium_install_state = {"status": "starting", "percent": 0, "mb_done": 0, "mb_total": 0, "label": "", "error": None}
+
+    def run():
+        try:
+            done = setup.download_and_setup_portable_chromium(force_interactive=False, chosen_version=version or None, progress_callback=chromium_install_state.update,
+                                                              may_replace=lambda: not _engine_in_use())
+            if not done and chromium_install_state.get('status') != 'error':
+                chromium_install_state.update(status='error', error='The engine could not be installed. ghostcore.log has the details.')
+            _engine_changed()
+        except Exception as ex:
+            logger.exception('[Engine] installation failed')
+            chromium_install_state.update(status='error', error=str(ex))
+    threading.Thread(target=run, daemon=True).start()
+
+
+ENGINE_CHECK_ENABLED = os.environ.get('GHOSTCORE_ENGINE_CHECK', '1').strip() != '0'
+ENGINE_LATER_SECONDS = 3 * 24 * 3600
+_engine_news = {'at': 0.0, 'newest': None, 'tested': None, 'from': ''}
+_engine_look = threading.Lock()
+
+
+def look_for_engine(now=False):
+    """Which engines are there?  (GitHub's public list of releases; `now`: ask even when the stored list is fresh.)"""
+    with _engine_look:
+        releases = setup.fetch_all_releases(force_refresh=now)
+        _engine_news.update({'at': time.time(), 'newest': setup.newest_release(releases), 'from': setup.release_source(),
+                             'tested': setup.newest_release([r for r in releases if int(r['major']) <= setup.TESTED_MAJOR])})
+
+
+def engine_news():
+    """Is there a newer engine than the one in use?  Only said for our own portable engine: an installed Chrome looks after itself.  When the newest one belongs to a
+    series this GhostCore was not tested with, `safe` is the newest one it was tested with (if that is newer than the one in use)."""
+    current, installed, newest, wanted = get_chrome_executable(), stealth_engine.get_installed_chromium_version()[1], _engine_news['newest'], settings.all()
+    ours = bool(current) and os.path.normcase(os.path.dirname(os.path.abspath(current))) == os.path.normcase(setup.ENGINE_DIR)
+    is_newer = lambda r: bool(ours and r and setup.version_key(installed) and setup.version_key(r['version']) > setup.version_key(installed))
+    brief = lambda r: {k: r[k] for k in ('version', 'tag', 'major')} if r else None
+    newer, tested = is_newer(newest), bool(newest) and int(newest['major']) <= setup.TESTED_MAJOR
+    return {"installed": installed if current else '', "ours": ours, "newer": newer, "newest": brief(newest), "safe": brief(_engine_news['tested']) if not tested and is_newer(_engine_news['tested']) else None,
+            "later": newer and wanted['engineLater'] == newest['version'] and wanted['engineLaterUntil'] > time.time(), "tested": tested, "testedMajor": setup.TESTED_MAJOR,
+            "lookedAt": int(_engine_news['at']), "from": _engine_news['from'], "allowed": ENGINE_CHECK_ENABLED}
+
+
+def roll_back_engine():
+    """The engine from before the last installation takes its place again (it was kept for this)."""
+    sweep_closed_browsers()
+    if _engine_in_use() or chromium_install_state.get('status') in ENGINE_BUSY:
+        raise ApiError(409, _engine_in_use() or 'Chromium installation already in progress.')
+    try:
+        setup.rollback_engine()
+    except (RuntimeError, OSError) as e:
+        raise ApiError(409, str(e))
+    _engine_changed()
+    return {"success": True, "version": stealth_engine.get_installed_chromium_version()[1]}
+
+
+# ---------------------------------------------------------------------------------------------- access
+# The dashboard is served by this same server, so cross-origin (CORS) access is never needed.  The API exposes proxy logins and session
+# cookies, so by default it listens on this PC only and rejects requests whose Host / Origin header does not point at this server (blocks
+# DNS rebinding and cross-site requests).  GHOSTCORE_ALLOW_LAN=1 opts in to listening on the network: then the header must name an address of
+# this PC, and everything (also the login) travels unencrypted.
 ALLOW_LAN = os.environ.get('GHOSTCORE_ALLOW_LAN', '').strip() == '1'
 BIND_HOST = '0.0.0.0' if ALLOW_LAN else '127.0.0.1'
 ALLOWED_HOSTS = {f'localhost:{PORT}', f'127.0.0.1:{PORT}', f'[::1]:{PORT}'}
-ALLOWED_ORIGINS = {f'http://{h}' for h in ALLOWED_HOSTS}
+EXTRA_HOSTS = {h.strip().lower() for h in os.environ.get('GHOSTCORE_ALLOWED_HOSTS', '').split(',') if h.strip()}
 
-# Only the dashboard's own UI files may be fetched as static content.
-# Everything else in the project folder (profiles.json, proxies.json*, .git,
-# logs, source files, browser_core, ...) is never served.
 # Strict policy: only files served by this server may run or load; no inline scripts, no third parties.
 SECURITY_HEADERS = (
     ('Content-Security-Policy',
@@ -940,20 +1738,30 @@ SECURITY_HEADERS = (
 )
 
 MAX_BODY_BYTES = 32 * 1024 * 1024   # largest accepted POST body (cookie imports can be big)
-GEO_LOOKUP_ENABLED = os.environ.get('GHOSTCORE_GEO_LOOKUP', '1').strip() != '0'
 
-# ---------------------------------------------------------------------------
-# Access token. The dashboard and the API only answer callers that present it, so another program on this PC
-# (or another user of a shared machine) cannot launch profiles or read cookies just because it can reach 127.0.0.1.
-# It is created once, kept in ghostcore.token next to server.py, and handed to the dashboard through the link
-# GhostCore opens at start-up (?gc_token=...), which is exchanged for an HttpOnly cookie.
-# Scripts can send it as the X-GhostCore-Token header. GHOSTCORE_API_TOKEN overrides the stored value.
-# ---------------------------------------------------------------------------
-TOKEN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ghostcore.token')
+# Only the dashboard's own UI files may be fetched as static content.  Everything else in the project folder (profiles.json, proxies.json*,
+# .git, logs, source files, browser_core, ...) is never served.
+STATIC_FILES = {'/', '/index.html', '/index.css', '/app.js', '/boot.js', '/matrix_bg.js', '/rabbit.js', '/favicon.ico'}
+STATIC_PREFIXES = ('/assets/', '/src/data/')
+
+# ---------------------------------------------------------------------------------------------- access token and sessions
+# Another program on this PC (or another user of a shared one) must not launch profiles or read cookies just because it can reach 127.0.0.1.
+#   * The access token (ghostcore.token next to server.py) is the master key.  Scripts send it as the X-GhostCore-Token header.
+#   * The browser never keeps it.  GhostCore opens the dashboard with a code that works once (?gc_login=...); it is swapped for a session
+#     cookie that runs out after a week without use.  Cookies are shared by every program on "localhost", whatever its port, so the
+#     cookie is not the token and the token cannot be worked out from it.
+#   * Without either, the lock page asks for the token.
+# GHOSTCORE_API_TOKEN overrides the stored value.
+TOKEN_FILE = os.path.join(BASE_DIR, 'ghostcore.token')
 SESSION_COOKIE = 'gc_session'
+SESSION_SECONDS = 7 * 24 * 3600
+LOGIN_CODE_SECONDS = 600
+TOKEN_PREFIX = 'gc2_'               # tokens without it were in the browser's cookies, its history and (blocked requests) the log: replaced once
+_previous_token = ''
 
 
 def load_or_create_api_token():
+    global _previous_token
     env = os.environ.get('GHOSTCORE_API_TOKEN', '').strip()
     if len(env) >= 16 and re.fullmatch(r'[A-Za-z0-9._~-]+', env):
         return env
@@ -961,10 +1769,12 @@ def load_or_create_api_token():
         with open(TOKEN_FILE, 'r', encoding='utf-8') as f:
             stored = f.read().strip()
         if len(stored) >= 32 and re.fullmatch(r'[A-Za-z0-9_-]+', stored):
-            return stored
-    except OSError:
+            if stored.startswith(TOKEN_PREFIX):
+                return stored
+            _previous_token = stored
+    except (OSError, ValueError):
         pass
-    fresh = secrets.token_urlsafe(32)
+    fresh = TOKEN_PREFIX + secrets.token_urlsafe(32)
     try:
         fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
@@ -980,6 +1790,51 @@ API_TOKEN = load_or_create_api_token()
 def _token_matches(candidate):
     return bool(candidate) and hmac.compare_digest(str(candidate).encode('utf-8'), API_TOKEN.encode('utf-8'))
 
+
+def _sign_session(body):
+    key = hmac.new(API_TOKEN.encode('utf-8'), b'ghostcore session 1', hashlib.sha256).digest()
+    return hmac.new(key, body.encode('utf-8'), hashlib.sha256).hexdigest()
+
+
+def new_session():
+    body = f'{int(time.time()) + SESSION_SECONDS}.{secrets.token_urlsafe(12)}'
+    return f'{body}.{_sign_session(body)}'
+
+
+def session_seconds_left(value):
+    body, _, signature = str(value or '').rpartition('.')
+    if not body or not hmac.compare_digest(signature.encode('utf-8'), _sign_session(body).encode('utf-8')):
+        return 0
+    try:
+        return max(0, int(body.split('.')[0]) - int(time.time()))
+    except ValueError:
+        return 0
+
+
+_login_codes = {}
+_login_lock = threading.Lock()
+
+
+def new_login_code():
+    code = secrets.token_urlsafe(24)
+    with _login_lock:
+        now = time.time()
+        for old in [c for c, until in _login_codes.items() if until < now]:
+            del _login_codes[old]
+        _login_codes[code] = now + LOGIN_CODE_SECONDS
+    return code
+
+
+def use_login_code(code):
+    """A code opens the dashboard once.  (It stays good for a few more seconds, because some browsers and virus scanners load a page twice.)"""
+    with _login_lock:
+        until = _login_codes.get(str(code or ''))
+        if until is None or until < time.time():
+            return False
+        _login_codes[code] = min(until, time.time() + 15)
+        return True
+
+
 _PROFILE_ID_RE = re.compile(r'^[A-Za-z0-9._-]{1,64}$')
 
 
@@ -989,121 +1844,735 @@ def is_valid_profile_id(profile_id):
             and profile_id not in ('.', '..') and '..' not in profile_id)
 
 
-def _bat_safe(value, default=''):
-    """Strip characters that cmd.exe would treat as syntax from text placed in a .bat file."""
-    text = '' if value is None else str(value)
-    text = re.sub(r'[\x00-\x1f"&|<>^%`]', '', text).strip()
-    return text or default
+# ---------------------------------------------------------------------------------------------- API
+class ApiError(Exception):
+    """An answer other than "fine": the status code, a sentence for the person, and more fields if the dashboard needs them."""
+
+    def __init__(self, status, text, **more):
+        super().__init__(text)
+        self.status, self.more = status, more
 
 
-def _bat_safe_url(value):
-    """Only http(s) or about:blank; the result is placed inside double quotes in the .bat."""
-    url = re.sub(r'[\x00-\x1f"]', '', '' if value is None else str(value)).strip()
-    if not re.match(r'^(https?://|about:blank$)', url, re.I):
-        return 'about:blank'
-    return url.replace('%', '%%')   # '%' is special inside batch files
+def _records(data, key):
+    """The list a save request must contain.  Nothing is assumed: a request that arrived empty or cut off once wrote an empty list over everything."""
+    value = data.get(key)
+    if not isinstance(value, list) or any(not isinstance(r, dict) for r in value):
+        raise ApiError(400, f'The request has no proper "{key}" list, so nothing was saved.')
+    return value
 
 
-def _run_quiet(args, timeout=5):
-    """Run a command without a shell (no quoting/injection issues)."""
-    return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+def _checked_profiles(profiles):
+    seen = set()
+    for p in profiles:
+        if not is_valid_profile_id(p.get('id')):
+            raise ApiError(400, "Invalid profile id (use letters, digits, '.', '_' or '-').")
+        if p['id'] in seen:
+            raise ApiError(400, f"Two profiles have the same id ({p['id']}), so nothing was saved.")
+        seen.add(p['id'])
+        for key in ('resolution', 'hardware', 'proxy', 'storage'):
+            if p.get(key) is not None and not isinstance(p[key], dict):
+                raise ApiError(400, f'The profile "{str(p.get("name") or p["id"])[:60]}" is damaged ({key}), so nothing was saved.')
+        if not re.fullmatch(r"[A-Za-z0-9 ./;:,()_+-]{0,400}", str(p.get('useragent') or '')):      # nothing else belongs in one (quotes, & ... do in an attack)
+            p['useragent'] = stealth_engine.sanitize_user_agent('')
+        if not isinstance(p.get('name'), str) or not p['name'].strip():
+            p['name'] = p['id']
+        p['name'] = p['name'][:120]
+    return profiles
 
 
-STATIC_FILES = {'/', '/index.html', '/index.css', '/app.js', '/boot.js', '/matrix_bg.js', '/rabbit.js', '/favicon.ico'}
-STATIC_PREFIXES = ('/assets/', '/src/data/')
+def _checked_proxies(proxies):
+    known = {px.get('id') for px in load_proxies()}
+    for i, px in enumerate(proxies, 1):
+        px['ip'], px['port'] = str(px.get('ip') or '').strip(), str(px.get('port') or '').strip()
+        problem = proxy_address_problem(px['ip'], px['port'])
+        if problem and px.get('id') not in known:             # (one that is in the pool already may stay there until it is corrected or deleted)
+            raise ApiError(400, f'Proxy {i}: {problem} Nothing was saved.')
+        if not isinstance(px.get('id'), str) or not px['id']:
+            px['id'] = 'px-' + uuid.uuid4().hex[:12]
+    return proxies
+
+
+def _ids(data, key='ids'):
+    ids = data.get(key, [])
+    if not isinstance(ids, list) or any(not is_valid_profile_id(i) for i in ids):
+        raise ApiError(400, 'Invalid profile id.')
+    return ids
+
+
+def _shown(info):
+    """What an open profile's entry says for the dashboard and for scripts: its DevTools port, when it has one."""
+    return f"Port {info['port']}" if info.get('port') else 'Active'
+
+
+def with_status(profiles):
+    for p in profiles:
+        info = running_processes.get(p.get('id'))
+        p['status'] = 'running' if info else 'starting' if p.get('id') in _launching else 'stopped'
+        if info:
+            p['pid'] = _shown(info)
+        else:
+            p.pop('pid', None)
+    return profiles
+
+
+def notes_for(info):
+    """What the person should know about an open browser: an address that is new or shared, protection that is missing, a proxy that stopped working."""
+    notes = list(info.get('warnings') or []) + [n for n in [shared_exit_warning(info)] if n] + list(info.get('notes') or [])
+    state, reason = stealth_engine.supervisor_status(way_to(info))
+    if state == 'failed':
+        notes.append(f"The browser's own time zone, language and location settings are not covered in this window: {reason}.")
+    bridge = info.get('bridge')
+    if bridge is not None and hasattr(bridge, 'diagnostics'):
+        diag = bridge.diagnostics()
+        if diag.get('lastError') and diag['lastError']['kind'] != 'target':
+            notes.append(f"Proxy problem: {diag['lastError']['text']}.")
+        if diag.get('notice'):
+            notes.append(diag['notice'])
+    return notes
+
+
+def api_version(req, data):
+    major_v, full_v = stealth_engine.get_installed_chromium_version()
+    return {"major": major_v, "full": full_v}
+
+
+def api_host(req, data):
+    try:
+        wait = min(20.0, max(0.0, float(req.query.get('wait', '0'))))
+    except ValueError:
+        wait = 0.0
+    return {"host": _host(wait=wait), "pending": bool(host_info.pending())}
+
+
+def api_host_refresh(req, data):
+    return {"host": host_info.refresh(CHROME_EXEC), "pending": False}
+
+
+def api_profiles(req, data):
+    sweep_closed_browsers()
+    return {"profiles": with_status(load_profiles()), "chromePath": CHROME_EXEC, "profilesDir": PROFILES_BASE_DIR,
+            "chromeAvailable": CHROME_EXEC is not None, "revision": _revision['n'], "lan": ALLOW_LAN}
+
+
+def api_profiles_active(req, data):
+    """Asked every few seconds by an open dashboard."""
+    _dashboard['last_seen'] = time.time()
+    sweep_closed_browsers()
+    running = list(running_processes.items())
+    recent = time.time() - 600
+    return {"activePids": {pid: _shown(info) for pid, info in running},
+            "launching": sorted(_launching), "errors": {pid: e for pid, e in list(launch_errors.items()) if e['at'] > recent},
+            "warnings": {pid: {'text': text, 'at': int(info['started_at'])} for pid, info in running if info['started_at'] > recent
+                         for text in [' '.join(list(info.get('warnings') or []) + [shared_exit_warning(info)]).strip()] if text},
+            "engineLook": int(_engine_news['at']), "notes": {pid: notes for pid, info in running for notes in [notes_for(info)] if notes}, "revision": _revision['n']}
+
+
+def api_profiles_diagnostics(req, data):
+    """Is the extension that answers the local proxy bridge's login alive?  (No credentials are included.)"""
+    out = {}
+    for pid, info in list(running_processes.items()):
+        if _process_entry_dead(info):
+            continue
+        bridge, hint = info.get('bridge'), ''
+        diag = bridge.diagnostics() if bridge is not None and hasattr(bridge, 'diagnostics') else None
+        if diag and diag.get('authEnabled'):
+            age = time.time() - float(info.get('started_at') or time.time())
+            if not diag.get('loginHandlerReady') and age > 8:
+                hint = ("Neither the GhostCore extension nor the DevTools login handler has reported in. Without one of them the "
+                        "browser cannot answer the bridge login and shows a 'proxy requires a username and password' box. "
+                        "Check chrome://extensions in that profile; workaround: start GhostCore with GHOSTCORE_BRIDGE_AUTH=0.")
+            elif not diag.get('extensionReady') and age > 8:
+                hint = ("Pages load (the browser logs in over DevTools) but the GhostCore extension has not reported in, so its "
+                        "page-level protections may not be active. Check chrome://extensions in that profile.")
+            elif diag.get('challenged') and not diag.get('authenticated') and age > 8:
+                hint = ("The browser did not answer the bridge login. "
+                        "Workaround: start GhostCore with GHOSTCORE_BRIDGE_AUTH=0 and tell us what Chromium version you use.")
+        out[pid] = {"port": info.get('port'), "bridge": diag, "hint": hint, "supervisor": stealth_engine.supervisor_status(way_to(info))[0], "notes": notes_for(info)}
+    return {"profiles": out}
+
+
+def api_profiles_save(req, data):
+    profiles = _checked_profiles(_records(data, 'profiles'))
+    if data.get('baseRevision') is not None and data['baseRevision'] != _revision['n']:
+        raise ApiError(409, 'The profiles were changed somewhere else in the meantime, so nothing was saved.', revision=_revision['n'])
+    save_profiles(profiles)
+    activity.keep_only([p['id'] for p in profiles])
+    return {"success": True, "profiles": with_status(profiles), "revision": _revision['n']}
+
+
+def api_profiles_update(req, data):
+    if 'upsert' not in data and 'remove' not in data:
+        raise ApiError(400, 'The request names no profile, so nothing was saved.')
+    upsert = _checked_profiles(_records(data, 'upsert')) if 'upsert' in data else []
+    profiles = update_profiles(upsert, _ids(data, 'remove'), 'end' if data.get('position') == 'end' else 'start')
+    return {"success": True, "profiles": with_status(profiles), "revision": _revision['n']}
+
+
+def api_profiles_delete(req, data):
+    ids = _ids(data)
+    if not ids:
+        raise ApiError(400, 'The request names no profile, so nothing was deleted.')
+    return delete_profiles(ids, data.get('erase') is True)
+
+
+def api_leftovers(req, data):
+    return {"folders": leftover_folders(), "profilesDir": PROFILES_BASE_DIR}
+
+
+def api_leftovers_erase(req, data):
+    wanted = data.get('folders')
+    if not isinstance(wanted, list) or not wanted:
+        raise ApiError(400, 'The request names no folder, so nothing was deleted.')
+    unused, problems, erased = {f['folder'] for f in leftover_folders()}, [], []
+    for name in wanted:
+        try:
+            if name not in unused:
+                raise ValueError('it belongs to a profile or is no browser folder')
+            erase_browser_data(os.path.join(PROFILES_BASE_DIR, name))
+            erased.append(name)
+        except (OSError, ValueError) as e:
+            problems.append({'folder': str(name)[:200], 'error': str(getattr(e, 'strerror', None) or e)})
+    return {"success": not problems, "erased": erased, "notErased": problems}
+
+
+def _launch_answer(profile_id, port, **more):
+    """For scripts: `port` and `wsEndpoint` are null when the profile runs without an automation port."""
+    return {"success": True, "pid": f"Port {port}" if port else "Active", "port": port, "wsEndpoint": f"http://127.0.0.1:{port}" if port else None,
+            "userDataDir": get_profile_user_data_dir(profile_id), **more}
+
+
+NO_AUTOMATION = ('This profile is open without an automation port, so other programs cannot connect to it. Stop it, then start it with "automation": true, '
+                 'or switch the automation port on in the profile.')
+
+
+def api_launch(req, data):
+    """`accept`: what the person says yes to, one name or a list: 'country' (it comes out in another country than last time, see the setting askCountryChange),
+    'killswitch' (the kill switch is wanted, but does not work right now).
+    `automation`: true opens a DevTools port for this start, for Playwright, Puppeteer and the like (a profile can also have it switched on for good)."""
+    profile_id, accept = data.get('id'), accepted(data.get('accept'))
+    profile = next((p for p in load_profiles() if p.get('id') == profile_id), None)
+    if not profile or not is_valid_profile_id(profile_id):
+        logger.error(f"Launch requested for a profile that does not exist: {str(profile_id)[:80]!r}")
+        raise ApiError(404, 'This profile does not exist any more.')
+    if not get_chrome_executable():
+        logger.error("No browser engine found.")
+        raise ApiError(500, 'Chromium browser core is not installed. Please install one of the latest 3 versions.', notInstalled=True)
+    if chromium_install_state.get('status') in ENGINE_BUSY:
+        raise ApiError(409, 'The browser engine is being installed. Start the profile when that is finished.')
+    host_info.start_background(CHROME_EXEC)              # does nothing unless the engine, Windows or the main screen changed since the last look
+    _repair_profiles([profile], _host(wait=15.0))        # the first read of this PC may still be running: wait for it
+    valid, err_msg = validate_launch_inputs(profile)
+    if not valid:
+        logger.warning(f"[Launch] '{profile.get('name')}' was not started: {err_msg}")
+        raise ApiError(400, err_msg)
+    automation = data.get('automation') is True or profile.get('automationPort') is True
+
+    with _profile_locks_guard:
+        if profile_id in _launching:
+            return _launch_answer(profile_id, _launching[profile_id], alreadyLaunching=True)
+        _launching[profile_id] = None                      # taken: a second click cannot get past this
+    port = None
+    try:
+        existing = running_processes.get(profile_id)
+        if existing and _process_entry_dead(existing):
+            _forget_process(profile_id)
+            existing = None
+        existing = existing or adopt_running(profile)
+        if existing:
+            with _profile_locks_guard:
+                _launching.pop(profile_id, None)
+            hint = {"hint": NO_AUTOMATION} if data.get('automation') is True and not existing['port'] else {}
+            return _launch_answer(profile_id, existing['port'], alreadyRunning=True, **hint)
+        launch_errors.pop(profile_id, None)
+        if automation:
+            port = cdp_client.reserve_port(in_use={i.get('port') for i in list(running_processes.values())})
+        _launching[profile_id] = port
+        logger.info(f"Launching Chrome Profile: '{profile.get('name')}' (id={profile_id})...")
+        threading.Thread(target=_launch_in_background, args=(profile, port, accept), daemon=True).start()
+    except Exception as e:
+        if port:
+            cdp_client.release_port(port)
+        with _profile_locks_guard:
+            _launching.pop(profile_id, None)
+        if isinstance(e, cdp_client.CdpError):
+            raise ApiError(500, str(e))
+        raise
+    return _launch_answer(profile_id, port)
+
+
+def api_stop(req, data):
+    profile_id = data.get('id')
+    if not is_valid_profile_id(profile_id):
+        raise ApiError(400, 'Invalid profile id.')
+    return {"success": True, "outcome": stop_profile(profile_id)}
+
+
+def api_check(req, data):
+    """The check that runs, or the last one."""
+    return {k: v for k, v in _check.items() if k != 'claims'}
+
+
+def api_check_start(req, data):
+    profile_id = data.get('id')
+    profile = next((p for p in load_profiles() if p.get('id') == profile_id), None)
+    if not profile or not is_valid_profile_id(profile_id):
+        raise ApiError(404, 'This profile does not exist any more.')
+    if not get_chrome_executable():
+        raise ApiError(409, 'There is no browser engine yet. Install one first (three dots at the top right).')
+    if chromium_install_state.get('status') in ENGINE_BUSY:
+        raise ApiError(409, 'The browser engine is being installed. Check the profile when that is finished.')
+    _repair_profiles([profile], _host(wait=15.0))             # (as at a start)
+    valid, problem = validate_launch_inputs(profile)
+    if not valid:
+        raise ApiError(400, problem)
+    start_check(profile)
+    return api_check(req, data)
+
+
+def api_check_stop(req, data):
+    _check_stop.set()
+    return {"success": True}
+
+
+def api_report(req, data):
+    return {"text": report_text()}
+
+
+def api_cookies_export(req, data):
+    profile_id = req.query.get('id', '')
+    prof_name = next((p.get('name', '') for p in load_profiles() if p.get('id') == profile_id), '')
+    result = {"success": True, "cookies": [], "profileName": prof_name, "profileId": profile_id}
+    try:
+        result['cookies'] = export_profile_cookies(profile_id)
+    except (cookie_ops.CookieError, cdp_client.CdpError) as e:
+        result.update(success=False, error=str(e))
+    except Exception as e:
+        logger.warning(f"[Cookies] export failed: {e}")
+        result.update(success=False, error=f"Export failed: {e}")
+    return result
+
+
+def api_cookies_import(req, data):
+    try:
+        result = import_profile_cookies(data.get('id'), data.get('cookies'))
+        return {"success": True, "count": result['count'], "failed": result['failed'], "errors": result['errors'],
+                "persistedSession": result['persistedSession'], "total": result['total']}
+    except (cookie_ops.CookieError, cdp_client.CdpError) as e:
+        return {"success": False, "error": str(e)}
+    except Exception as e:
+        logger.warning(f"[Cookies] import failed: {e}")
+        return {"success": False, "error": f"Import failed: {e}"}
+
+
+def api_cookies_clear(req, data):
+    success, err = clear_profile_cookies(data.get('id'))
+    return {"success": True} if success else {"success": False, "error": err}
+
+
+def api_proxies(req, data):
+    return {"proxies": load_proxies(), "revision": _revision['n']}
+
+
+def api_proxies_health(req, data):
+    return {"health": proxy_health_cache, "checking": _checking.is_set(), "everySeconds": PROXY_CHECK_SECONDS}
+
+
+def api_proxies_save(req, data):
+    proxies = _checked_proxies(_records(data, 'proxies'))
+    save_proxies(proxies)
+    return {"success": True, "proxies": proxies, "revision": _revision['n']}
+
+
+def api_proxies_update(req, data):
+    if 'upsert' not in data and 'remove' not in data:
+        raise ApiError(400, 'The request names no proxy, so nothing was saved.')
+    upsert = _checked_proxies(_records(data, 'upsert')) if 'upsert' in data else []
+    remove = data.get('remove') or []
+    if not isinstance(remove, list):
+        raise ApiError(400, 'The request is not valid, so nothing was saved.')
+    with _proxies_store.lock:
+        merged = merge_records(load_proxies(), upsert, {str(i) for i in remove}, 'end' if data.get('position') == 'end' else 'start')
+        save_proxies(merged)
+    return {"success": True, "proxies": merged, "revision": _revision['n']}
+
+
+def api_proxy_test(req, data):
+    res = test_single_proxy(data)
+    _remember_test_results([res])
+    if data.get('id'):
+        _health_of(data, res)
+    return dict(res, success=res['status'] == 'online')
+
+
+def api_proxies_test_all(req, data):
+    proxies = _records(data, 'proxies')
+    return {"success": True, "results": test_all_proxies_concurrent(proxies)}
+
+
+def _keys_of_proxies():
+    """{id in the pool: its key in the counters}.  Read without the passwords: unsealing them takes time, and this is asked every few seconds."""
+    stored = _proxies_store.read(default=[])
+    return {px['id']: activity_mod.proxy_key(px) for px in stored if isinstance(px, dict) and px.get('id')} if isinstance(stored, list) else {}
+
+
+def api_activity(req, data):
+    """Traffic of every profile and saved proxy (bytes: [from the proxy, to the proxy]), and where each profile came out at its last start."""
+    proxies, total = activity.all_traffic('proxies'), {'month': [0, 0], 'total': [0, 0], 'since': 0}
+    for one in proxies.values():
+        for span in ('month', 'total'):
+            total[span] = [a + b for a, b in zip(total[span], one[span])]
+        total['since'] = min(one['since'], total['since'] or one['since'])
+    return {"traffic": {"profiles": activity.all_traffic('profiles'), "proxies": {pid: proxies[key] for pid, key in _keys_of_proxies().items() if key in proxies}, "all": total},
+            "exits": activity.all_exits()}
+
+
+def api_activity_reset(req, data):
+    """Set traffic counters to zero: {"profiles": [ids]}, {"proxies": [ids]} or {"all": true}.  {"exits": true} forgets the addresses."""
+    if data.get('exits') is True:
+        activity.forget_exits()
+        return api_activity(req, data)
+    if data.get('all') is True:
+        activity.reset(everything=True)
+        return api_activity(req, data)
+    profiles, wanted = _ids(data, 'profiles'), data.get('proxies') or []
+    if not isinstance(wanted, list) or not (profiles or wanted):
+        raise ApiError(400, 'The request names no profile and no proxy, so nothing was set to zero.')
+    keys = _keys_of_proxies()
+    activity.reset(profiles, [keys[str(i)] for i in wanted if str(i) in keys])
+    return api_activity(req, data)
+
+
+def _switches():
+    return {k: v for k, v in settings.all().items() if k in app_settings.SWITCHES}
+
+
+def api_settings(req, data):
+    return {"settings": _switches()}
+
+
+def api_settings_change(req, data):
+    wrong = [k for k in data if k not in app_settings.SWITCHES]
+    if wrong:
+        raise ApiError(400, f'There is no setting "{str(wrong[0])[:40]}", so nothing was changed.')
+    try:
+        settings.change(data)
+    except ValueError as e:
+        raise ApiError(400, str(e))
+    return {"success": True, "settings": _switches()}
+
+
+def api_resolve_geo(req, data):
+    return resolve_ip_geolocation(req.query.get('ip', '').strip())
+
+
+def _profile_from_query(req):
+    prof = next((p for p in load_profiles() if p.get('id') == req.query.get('id', '')), None)
+    if not prof or not is_valid_profile_id(prof.get('id')):
+        raise ApiError(404, 'This profile does not exist any more.')
+    return prof
+
+
+def api_prepare_cli(req, data):
+    prof = _profile_from_query(req)
+    made = build_launcher(prof)
+    path = os.path.join(made['userDataDir'], 'launch.bat')
+    with open(path, 'w', encoding='utf-8', newline='') as f:         # newline='': the text has its Windows line ends already
+        f.write(made['bat'])
+    made.pop('bat')
+    return dict(made, success=True, launcherPath=path)
+
+
+def api_download_launcher(req, data):
+    prof = _profile_from_query(req)
+    body = build_launcher(prof)['bat'].encode('utf-8')
+    plain = re.sub(r'[^A-Za-z0-9._-]+', '_', str(prof.get('name') or '')).strip('_')[:60] or 'profile'
+    full = urllib.parse.quote(f"launch_{_one_line(prof.get('name'))[:60] or 'profile'}.bat", safe='')
+    req.send_response(200)
+    req.send_header('Content-Type', 'application/x-bat')
+    req.send_header('Content-Length', str(len(body)))
+    req.send_header('Content-Disposition', f"attachment; filename=\"launch_{plain}.bat\"; filename*=UTF-8''{full}")
+    req.end_headers()
+    req.wfile.write(body)
+
+
+def api_chromium_versions(req, data):
+    if req.query.get('query'):
+        versions = setup.search_all_specific_versions(req.query['query'][:40])
+    elif req.query.get('series'):
+        versions = setup.fetch_series_releases(req.query['series'][:10])
+    else:
+        versions = setup.fetch_latest_releases(3)
+    current = get_chrome_executable()
+    return {"versions": versions, "availableSeries": setup.get_all_available_series(), "listFrom": setup.release_source(), "previousEngine": setup.has_previous_engine(), "chromeAvailable": current is not None, "chromePath": current,
+            "installState": chromium_install_state}
+
+
+def api_chromium_status(req, data):
+    current = get_chrome_executable()
+    return {"chromeAvailable": current is not None, "chromePath": current, "installState": chromium_install_state}
+
+
+def api_engine_news(req, data):
+    return engine_news()
+
+
+def api_engine_look(req, data):
+    look_for_engine(now=True)
+    return engine_news()
+
+
+def api_engine_later(req, data):
+    """Not now: the notice about this version stays away for three days."""
+    settings.change({'engineLater': str(data.get('version') or ''), 'engineLaterUntil': int(time.time()) + ENGINE_LATER_SECONDS})
+    return engine_news()
+
+
+def api_kill_switch(req, data):
+    return kill_switch()
+
+
+def api_kill_switch_change(req, data):
+    """{"on": true | false}: Windows asks the person for administrator rights; the answer to this request does not wait for that (see `busy`)."""
+    if not isinstance(data.get('on'), bool):
+        raise ApiError(400, 'The request does not say whether the kill switch is to be on, so nothing was changed.')
+    switch_kill_switch(data['on'])
+    return kill_switch()
+
+
+def api_kill_switch_test(req, data):
+    if not kill_switch()['on']:
+        raise ApiError(409, 'The kill switch is off, so there is nothing to test.')
+    _in_the_background('testing', _test_kill_switch)
+    return kill_switch()
+
+
+def api_engine_rollback(req, data):
+    return roll_back_engine()
+
+
+def api_install_chromium(req, data):
+    start_engine_install(data.get('version'))
+    return {"success": True, "message": "Chromium download started"}
+
+
+def _build_id():
+    """Changes when the program's files change: a second start can tell a running GhostCore that is the same from one that is older."""
+    h = hashlib.sha256()
+    for name in sorted(n for n in os.listdir(BASE_DIR) if n.endswith('.py')):
+        try:
+            with open(os.path.join(BASE_DIR, name), 'rb') as f:
+                h.update(name.encode('utf-8') + f.read())
+        except OSError:
+            pass
+    return h.hexdigest()[:12]
+
+
+BUILD = _build_id()
+
+
+def _token_only(req):
+    if not _token_matches(req.headers.get('X-GhostCore-Token')):
+        raise ApiError(403, 'Only GhostCore itself may ask this.')
+
+
+def api_login_code(req, data):
+    _token_only(req)
+    return {"app": "GhostCore", "build": BUILD, "running": len(running_processes) + len(_launching), "code": new_login_code()}
+
+
+def api_quit(req, data):
+    """Used by a newer GhostCore that takes over: ends this server (open browsers stay open)."""
+    _token_only(req)
+    logger.info('[GhostCore] A newer GhostCore takes over; this one ends.')
+    for server in SERVERS:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+    return {"success": True}
+
+
+def api_logout(req, data):
+    req.extra_headers.append(('Set-Cookie', f'{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'))
+    return {"success": True}
+
+
+GET_ROUTES = {
+    '/api/version': api_version,
+    '/api/host': api_host,
+    '/api/profiles': api_profiles,
+    '/api/profiles/active': api_profiles_active,
+    '/api/profiles/diagnostics': api_profiles_diagnostics,
+    '/api/profiles/check': api_check,
+    '/api/profiles/leftovers': api_leftovers,
+    '/api/profiles/cookies/export': api_cookies_export,
+    '/api/profile/prepare-cli': api_prepare_cli,
+    '/api/profile/download-launcher': api_download_launcher,
+    '/api/profile/resolve-proxy-geo': api_resolve_geo,
+    '/api/proxies': api_proxies,
+    '/api/proxies/health': api_proxies_health,
+    '/api/system/chromium-versions': api_chromium_versions,
+    '/api/system/chromium-status': api_chromium_status,
+    '/api/system/engine-news': api_engine_news,
+    '/api/system/kill-switch': api_kill_switch,
+    '/api/system/report': api_report,
+    '/api/settings': api_settings,
+    '/api/activity': api_activity,
+}
+POST_ROUTES = {
+    '/api/host/refresh': api_host_refresh,
+    '/api/profiles/save': api_profiles_save,
+    '/api/profiles/update': api_profiles_update,
+    '/api/profiles/delete': api_profiles_delete,
+    '/api/profiles/leftovers/erase': api_leftovers_erase,
+    '/api/profiles/launch': api_launch,
+    '/api/profiles/stop': api_stop,
+    '/api/profiles/check': api_check_start,
+    '/api/profiles/check/stop': api_check_stop,
+    '/api/profiles/cookies/import': api_cookies_import,
+    '/api/profiles/cookies/clear': api_cookies_clear,
+    '/api/proxies/save': api_proxies_save,
+    '/api/proxies/update': api_proxies_update,
+    '/api/proxies/test-all': api_proxies_test_all,
+    '/api/proxy/test': api_proxy_test,
+    '/api/system/install-chromium': api_install_chromium,
+    '/api/system/engine-rollback': api_engine_rollback,
+    '/api/system/engine-look': api_engine_look,
+    '/api/system/engine-later': api_engine_later,
+    '/api/system/kill-switch': api_kill_switch_change,
+    '/api/system/kill-switch/test': api_kill_switch_test,
+    '/api/settings': api_settings_change,
+    '/api/activity/reset': api_activity_reset,
+    '/api/system/quit': api_quit,
+    '/api/session/login-code': api_login_code,
+    '/api/session/logout': api_logout,
+}
+
+
+# ---------------------------------------------------------------------------------------------- HTTP
+LOCK_PAGE = '''<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>GhostCore is locked</title>
+<style>body{font:16px/1.55 system-ui,sans-serif;background:#f4f6fa;color:#0f1b33;display:grid;place-items:center;min-height:100vh;margin:0}
+main{max-width:34rem;padding:2rem;background:#fff;border:1px solid #d5dcea;border-radius:14px}h1{margin:0 0 .6rem;font-size:1.4rem}
+code{background:#eef2fb;padding:.1rem .4rem;border-radius:4px}form{display:flex;gap:.6rem;margin:1rem 0 0}
+input{flex:1;min-width:0;padding:.6rem .7rem;border:1px solid #9aa8c4;border-radius:8px;font:inherit}
+button{padding:.6rem 1.1rem;border:0;border-radius:8px;background:#1d4ed8;color:#fff;font:inherit;font-weight:600;cursor:pointer}
+.bad{color:#b42318;font-weight:600}</style></head><body><main><h1>GhostCore is locked</h1>
+<p>Start GhostCore with <code>start.bat</code> (or <code>python server.py</code>): the dashboard then opens by itself, already unlocked. If it is running, just start it once more.</p>
+<p>Or open the file <code>ghostcore.token</code> in the GhostCore folder and paste its text here:</p>__MESSAGE__
+<form method="post" action="/login"><input name="token" type="password" autocomplete="off" autofocus aria-label="Access token" placeholder="gc2_..."><button type="submit">Unlock</button></form>
+</main></body></html>'''
 
 
 class GhostCoreRequestHandler(SimpleHTTPRequestHandler):
+    timeout = 15                                     # a request that stops half-way does not hold its thread for ever
+    server_version, sys_version = 'GhostCore', ''    # not the Python version
+    # The types of our own files, fixed: Python asks the Windows registry otherwise, where ".js" is "text/plain" on many PCs (some editors set
+    # that), and a browser refuses to run such a file: the dashboard stayed empty.
+    extensions_map = {'': 'application/octet-stream', '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+                      '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.ico': 'image/x-icon', '.woff2': 'font/woff2',
+                      '.woff': 'font/woff', '.ttf': 'font/ttf', '.webp': 'image/webp', '.txt': 'text/plain; charset=utf-8'}
+
+    def __init__(self, *args, **kwargs):
+        self.extra_headers = []
+        self.query = {}
+        super().__init__(*args, directory=BASE_DIR, **kwargs)     # whatever folder GhostCore was started from
+
+    def version_string(self):
+        return self.server_version
+
     def end_headers(self):
         self.send_header('Cache-Control', 'no-cache, no-store, must-revalidate')
         self.send_header('Pragma', 'no-cache')
         self.send_header('Expires', '0')
         self.send_header('X-Content-Type-Options', 'nosniff')
-        for name, value in SECURITY_HEADERS:
+        for name, value in SECURITY_HEADERS + tuple(self.extra_headers):
             self.send_header(name, value)
         super().end_headers()
 
+    def log_request(self, code='-', size='-'):
+        if not (str(getattr(code, 'value', code)).isdigit() and int(code) < 400):      # the dashboard asks every few seconds: only problems are worth a line
+            super().log_request(code, size)
+
     def log_message(self, format, *args):
-        text = (format % args) if args else str(format)
-        text = re.sub(r'gc_token=[^&\s"]+', 'gc_token=***', text)
-        sys.stderr.write("%s - - [%s] %s\n" % (self.address_string(), self.log_date_time_string(), text))
+        sys.stderr.write("%s - - [%s] %s\n" % (self.address_string(), self.log_date_time_string(), mask_secrets((format % args) if args else str(format))))
 
-    def _token_ok(self):
-        if _token_matches(self.headers.get('X-GhostCore-Token')):
-            return True
-        for part in (self.headers.get('Cookie') or '').split(';'):
-            name, _, value = part.strip().partition('=')
-            if name == SESSION_COOKIE and _token_matches(value):
-                return True
-        return False
-
-    def _send_locked_page(self):
-        body = (f'<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>GhostCore is locked</title>'
-                '<style>body{font:16px/1.55 system-ui,sans-serif;background:#0b0f14;color:#e6edf3;display:grid;'
-                'place-items:center;min-height:100vh;margin:0}main{max-width:36rem;padding:2rem}'
-                'code{background:#1c2430;padding:.1rem .4rem;border-radius:4px}</style></head><body><main>'
-                '<h1>GhostCore is locked</h1>'
-                '<p>This page needs the access link GhostCore opens when it starts. Start it with <code>start.bat</code> '
-                '(or <code>python server.py</code>) and the dashboard opens by itself.</p>'
-                f'<p>If you closed that tab, open <code>http://localhost:{PORT}/?gc_token=</code> followed by the text in '
-                '<code>ghostcore.token</code> next to <code>server.py</code>.</p></main></body></html>').encode('utf-8')
-        self.send_response(401)
-        self.send_header('Content-Type', 'text/html; charset=utf-8')
+    # ------------------------------------------------------------ answers
+    def _send(self, body, content_type, status=200, headers=()):
+        self.send_response(status)
+        self.send_header('Content-Type', content_type)
         self.send_header('Content-Length', str(len(body)))
+        for name, value in headers:
+            self.send_header(name, value)
         self.end_headers()
         if self.command != 'HEAD':
             self.wfile.write(body)
 
-    def _check_access(self):
-        """Token check. The dashboard link carries ?gc_token=..., which is swapped for a cookie and removed from the URL."""
-        parsed = urlparse(self.path)
-        path = parsed.path
-        if path == '/favicon.ico':
+    def _json(self, value, status=200):
+        self._send(json.dumps(value).encode('utf-8'), 'application/json', status)
+
+    def _send_locked_page(self, message=''):
+        self._send(LOCK_PAGE.replace('__MESSAGE__', f'<p class="bad">{message}</p>' if message else '').encode('utf-8'), 'text/html; charset=utf-8', 401)
+
+    def _log_in(self):
+        """The visitor proved who they are: a session of its own for this browser, and an address without any code in it."""
+        self._send(b'', 'text/plain', 302, [('Set-Cookie', self._session_cookie()), ('Location', '/')])
+
+    @staticmethod
+    def _session_cookie():
+        return f'{SESSION_COOKIE}={new_session()}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_SECONDS}'
+
+    # ------------------------------------------------------------ who may ask
+    def _session_left(self):
+        return max([session_seconds_left(value) for name, _, value in (part.strip().partition('=') for part in (self.headers.get('Cookie') or '').split(';'))
+                    if name == SESSION_COOKIE] or [0])
+
+    def _logged_in(self):
+        return _token_matches(self.headers.get('X-GhostCore-Token')) or self._session_left() > 0
+
+    def _host_allowed(self, host):
+        if host in ALLOWED_HOSTS or host in EXTRA_HOSTS:
             return True
-        if path in ('/', '/index.html'):
-            offered = (parse_qs(parsed.query).get('gc_token') or [''])[0]
-            if _token_matches(offered):
-                self.send_response(302)
-                self.send_header('Set-Cookie', f'{SESSION_COOKIE}={API_TOKEN}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000')
-                self.send_header('Location', '/')
-                self.send_header('Content-Length', '0')
-                self.end_headers()
-                return False
-            if not self._token_ok():
-                self._send_locked_page()
-                return False
-            return True
-        if not self._token_ok():
-            body = b'{"error": "unauthorized", "hint": "open GhostCore from the link it prints at start-up"}'
-            self.send_response(401)
-            self.send_header('Content-Type', 'application/json')
-            self.send_header('Content-Length', str(len(body)))
-            self.end_headers()
-            if self.command != 'HEAD':
-                self.wfile.write(body)
+        if not ALLOW_LAN:
             return False
-        return True
+        # on the network: the address this very connection was made to, or this PC's name
+        name, port = split_host_port(host, 80)
+        return port == PORT and name in (self.connection.getsockname()[0], socket.gethostname().lower(), socket.gethostname().lower() + '.local')
 
     def _guard(self):
         """Reject requests aimed at a different host, sent from another origin,
-        or labelled cross-site by the browser itself (Fetch Metadata); then require the access token."""
-        if not ALLOW_LAN:
-            host = (self.headers.get('Host') or '').strip().lower()
-            origin = (self.headers.get('Origin') or '').strip().lower()
-            if (host and host not in ALLOWED_HOSTS) or (origin and origin not in ALLOWED_ORIGINS):
-                logger.warning(f"[Security] Blocked {self.command} {self.path} (Host={host!r}, Origin={origin!r})")
-                self.send_error(403, "Forbidden")
-                return False
-        # Browsers set Sec-Fetch-Site on every request and pages cannot forge it.
-        # Scripts/curl send nothing and keep working.
-        if urlparse(self.path).path.startswith('/api/'):
-            site = (self.headers.get('Sec-Fetch-Site') or '').strip().lower()
-            if site and site not in ('same-origin', 'none'):
-                logger.warning(f"[Security] Blocked {self.command} {self.path} (Sec-Fetch-Site={site!r})")
-                self.send_error(403, "Forbidden")
-                return False
-        return self._check_access()
+        or labelled cross-site by the browser itself (Fetch Metadata); then require a login."""
+        path = urlparse(self.path).path
+        host = (self.headers.get('Host') or '').strip().lower()
+        origin = (self.headers.get('Origin') or '').strip().lower()
+        site = (self.headers.get('Sec-Fetch-Site') or '').strip().lower()
+        same_origin = not origin or (origin.startswith('http://') and self._host_allowed(origin[7:])) or (origin.startswith('https://') and origin[8:] in EXTRA_HOSTS)
+        # Browsers set Sec-Fetch-Site on every request and pages cannot forge it; scripts and curl send nothing and keep working.  Only opening
+        # the dashboard itself through a link from somewhere else is fine.
+        opened_by_link = path in ('/', '/index.html') and self.command in ('GET', 'HEAD') and (self.headers.get('Sec-Fetch-Mode') or 'navigate').lower() == 'navigate'
+        if (host and not self._host_allowed(host)) or not same_origin or (site and site not in ('same-origin', 'none') and not opened_by_link):
+            logger.warning(f"[Security] Blocked {self.command} {path[:120]!r} (Host={host[:80]!r}, Origin={origin[:80]!r}, Sec-Fetch-Site={site[:20]!r})")
+            self.send_error(403, "Forbidden")
+            return False
+        return self._check_access(path)
 
+    def _check_access(self, path):
+        if path == '/favicon.ico' or path == '/login':
+            return True
+        if path in ('/', '/index.html'):
+            query = parse_qs(urlparse(self.path).query)
+            code, token = (query.get('gc_login') or [''])[0], (query.get('gc_token') or [''])[0]
+            if (code and use_login_code(code)) or _token_matches(token):
+                self._log_in()
+                return False
+            if self._logged_in():
+                if 0 < self._session_left() < SESSION_SECONDS - 24 * 3600:
+                    self.extra_headers.append(('Set-Cookie', self._session_cookie()))      # in use: the week starts again
+                return True
+            self._send_locked_page('This link was used already or is too old.' if code else '')
+            return False
+        if not self._logged_in():
+            self._json({"error": "unauthorized", "hint": "open GhostCore from the link it prints at start-up"}, 401)
+            return False
+        return True
+
+    # ------------------------------------------------------------ requests
     @staticmethod
     def _static_allowed(raw_path):
         path = posixpath.normpath(unquote(urlparse(raw_path).path))
@@ -1132,942 +2601,267 @@ class GhostCoreRequestHandler(SimpleHTTPRequestHandler):
         self.send_response(204)
         self.end_headers()
 
+    def _run(self, route, data):
+        """Call one API function; every way it can fail becomes an answer the dashboard can show."""
+        self.query = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+        try:
+            answer = route(self, data)
+            if answer is not None:
+                self._json(answer)
+        except ApiError as e:
+            self._json(dict(e.more, success=False, error=str(e)), e.status)
+        except store_mod.StoreError as e:
+            logger.error(f"[Storage] {e}")
+            self._json({"success": False, "error": str(e)}, 503)
+        except (BrokenPipeError, ConnectionError):
+            pass                                             # the browser tab went away
+        except OSError as e:
+            logger.exception(f"[API] {urlparse(self.path).path}")
+            self._json({"success": False, "error": f"This did not work: {e.strerror or e}."}, 500)
+        except Exception as e:
+            logger.exception(f"[API] {urlparse(self.path).path}")
+            self._json({"success": False, "error": f"Something went wrong inside GhostCore ({type(e).__name__}). ghostcore.log has the details."}, 500)
+
     def do_GET(self):
         if not self._guard():
             return
-        parsed = urlparse(self.path)
-
-        if parsed.path == '/api/version':
-            try:
-                import stealth_engine
-                major_v, full_v = stealth_engine.get_installed_chromium_version()
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"major": major_v, "full": full_v}).encode('utf-8'))
-            except Exception as e:
-                self.send_response(500)
-                self.end_headers()
-            return
-            
-        if parsed.path == '/api/host':
-            try:
-                wait = min(20.0, max(0.0, float((urllib.parse.parse_qs(parsed.query).get('wait') or ['0'])[0])))
-            except ValueError:
-                wait = 0.0
-            host = _host(wait=wait)
-            body = json.dumps({"host": host, "pending": bool(host_info.pending())}).encode('utf-8')
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.send_header('Cache-Control', 'no-store')
-            self.end_headers()
-            self.wfile.write(body)
-            return
-
-        if parsed.path == '/api/profiles':
-            profiles = load_profiles()
-            # Clean up dead processes using socket check
-            for pid, info in list(running_processes.items()):
-                if _process_entry_dead(info):
-                    _forget_process(pid)
-
-            for p in profiles:
-                pid = p.get('id')
-                if pid in running_processes:
-                    p['status'] = 'running'
-                    p['pid'] = f"Port {running_processes[pid].get('port', '')}"
-                else:
-                    p['status'] = 'stopped'
-            
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps({
-                "profiles": profiles,
-                "chromePath": CHROME_EXEC,
-                "profilesDir": PROFILES_BASE_DIR,
-                "chromeAvailable": CHROME_EXEC is not None
-            }).encode('utf-8'))
-            return
-
-        elif parsed.path == '/api/profile/prepare-cli':
-            from urllib.parse import parse_qs
-            qs = parse_qs(parsed.query)
-            prof_id = qs.get('id', [''])[0]
-            profiles = load_profiles()
-            prof = next((p for p in profiles if p.get('id') == prof_id), None)
-            if prof:
-                safe_name = "".join(c if c.isalnum() else "_" for c in prof.get('name', 'profile')).lower()
-                user_data_dir = os.path.join(PROFILES_BASE_DIR, f"{prof_id}_{safe_name}")
-                os.makedirs(user_data_dir, exist_ok=True)
-                
-                px_cfg = prof.get('proxy', {})
-                px_locale = px_cfg.get('locale') or prof.get('locale', '')
-                px_accept_lang = px_cfg.get('acceptLanguage') or prof.get('acceptLanguage', '')
-                px_webrtc = profile_rules.webrtc_mode(px_cfg.get('webrtc'))
-                px_tz = px_cfg.get('timezone', '')
-
-                from stealth_engine import prepare_profile_extension
-                ext_dir = prepare_profile_extension(
-                    profile_id=prof_id,
-                    user_data_dir=user_data_dir,
-                    webgl_vendor=prof.get('hardware', {}).get('webGlVendor', 'Google Inc. (NVIDIA)'),
-                    webgl_renderer=prof.get('hardware', {}).get('webGlRenderer', 'ANGLE (NVIDIA, NVIDIA GeForce RTX 4090 (0x00002684) Direct3D11 vs_5_0 ps_5_0, D3D11)'),
-                    cpu_cores=prof.get('hardware', {}).get('cpuCores', 8),
-                    memory_gb=prof.get('hardware', {}).get('memoryGb', 16),
-                    beyond_pc=prof.get('hardware', {}).get('beyondPc') is True,
-                    timezone_id=px_tz,
-                    width=prof.get('resolution', {}).get('width', 1920),
-                    height=prof.get('resolution', {}).get('height', 1080),
-                    useragent=prof.get('useragent', ''),
-                    fingerprint_seed=prof.get('fingerprintSeed') or prof.get('canvasSeed') or prof_id,
-                    locale=px_locale,
-                    accept_language=px_accept_lang,
-                    webrtc=px_webrtc,
-                    os_name=prof.get('os')
-                )
-
-                has_proxy = px_cfg.get('enabled') and px_cfg.get('ip')
-                px_flag = '--no-proxy-server'
-                if has_proxy:
-                    ptype = (px_cfg.get('type') or 'http').lower()
-                    px_ip = px_cfg.get('ip')
-                    px_port = px_cfg.get('port')
-                    ptype = _bat_safe(ptype, 'http')
-                    px_ip = _bat_safe(px_ip)
-                    px_port = _bat_safe(px_port)
-                    px_flag = f'--proxy-server="{ptype}://{px_ip}:{px_port}"'
-                rtc_flags = ' '.join(profile_rules.webrtc_args(px_webrtc, bool(has_proxy)))
-                if rtc_flags:
-                    px_flag += ' ' + rtc_flags
-
-                bat_path = os.path.join(user_data_dir, "launch.bat")
-                w_val = prof.get("resolution", {}).get("width", 1920)
-                h_val = prof.get("resolution", {}).get("height", 1080)
-                ua_val = _bat_safe(prof.get("useragent", ""))
-                w_val = _bat_safe(w_val, '1920')
-                h_val = _bat_safe(h_val, '1080')
-
-                from stealth_engine import resolve_and_unpack_extension, ENGINE_FEATURES_ARG as stealth_engine_features
-                custom_exts = prof.get("customExtensions") or []
-                valid_custom_exts = []
-                for e in custom_exts:
-                    resolved = resolve_and_unpack_extension(e, user_data_dir)
-                    if resolved and resolved not in valid_custom_exts:
-                        valid_custom_exts.append(resolved)
-                all_exts = [ext_dir] + valid_custom_exts
-                ext_list_str = ','.join(all_exts)
-
-                tz_env_line = f"set TZ={_bat_safe(px_tz)}\r\n" if _bat_safe(px_tz) else ""
-                lang_flag = f'--lang={_bat_safe(px_locale)} ' if _bat_safe(px_locale) else ""
-                target_start_url = _bat_safe_url(prof.get("startUrl") or "about:blank")
-
-                cdp_origins = _bat_safe(os.environ.get('GHOSTCORE_CDP_ORIGINS')) or 'http://127.0.0.1:9222,http://localhost:9222'
-                safe_title = _bat_safe(prof.get("name"), 'profile')
-                bat_content = f'@echo off\r\ntitle GhostCore - {safe_title}\r\necho Starting GhostCore Profile: {safe_title}...\r\n{tz_env_line}start "" "{CHROME_EXEC}" --user-data-dir="{user_data_dir}" --remote-debugging-port=9222 --remote-allow-origins={cdp_origins} --load-extension="{ext_list_str}" --extension-mime-request-handling=always-prompt-for-install {stealth_engine_features} --enable-extensions --silent-debugger-extension-api --window-size={w_val},{h_val} --user-agent="{ua_val}" {lang_flag}{px_flag} --no-first-run --no-default-browser-check "{target_start_url}"\r\n'
-                try:
-                    with open(bat_path, 'w', encoding='utf-8') as bf:
-                        bf.write(bat_content)
-                except Exception:
-                    pass
-
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({
-                    "success": True,
-                    "userDataDir": user_data_dir,
-                    "extensionDir": ext_dir,
-                    "chromePath": CHROME_EXEC,
-                    "launcherPath": bat_path
-                }).encode('utf-8'))
-                return
-            else:
-                self.send_response(404)
-                self.end_headers()
-                return
-
-        elif parsed.path == '/api/profile/download-launcher':
-            from urllib.parse import parse_qs
-            qs = parse_qs(parsed.query)
-            prof_id = qs.get('id', [''])[0]
-            profiles = load_profiles()
-            prof = next((p for p in profiles if p.get('id') == prof_id), None)
-            if prof:
-                safe_name = "".join(c if c.isalnum() else "_" for c in prof.get('name', 'profile')).lower()
-                user_data_dir = os.path.join(PROFILES_BASE_DIR, f"{prof_id}_{safe_name}")
-                bat_path = os.path.join(user_data_dir, "launch.bat")
-                if os.path.exists(bat_path):
-                    with open(bat_path, 'r', encoding='utf-8') as bf:
-                        bat_content = bf.read()
-                    if '--extensions-on-chrome-urls' in bat_content or '--disable-popup-blocking' in bat_content:
-                        bat_content = bat_content.replace('--extensions-on-chrome-urls', '').replace('--disable-popup-blocking', '')
-                        try:
-                            with open(bat_path, 'w', encoding='utf-8') as bf:
-                                bf.write(bat_content)
-                        except Exception:
-                            pass
-                else:
-                    target_start_url = _bat_safe_url(prof.get("startUrl") or "about:blank")
-                    bat_content = f'@echo off\r\ntitle GhostCore - {_bat_safe(prof.get("name"), "profile")}\r\necho Starting GhostCore Profile...\r\nstart "" "{CHROME_EXEC}" --user-data-dir="{user_data_dir}" --no-first-run "{target_start_url}"\r\n'
-
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/x-bat')
-                self.send_header('Content-Disposition', f'attachment; filename="launch_{safe_name}.bat"')
-                self.end_headers()
-                self.wfile.write(bat_content.encode('utf-8'))
-                return
-            else:
-                self.send_response(404)
-                self.end_headers()
-                return
-
-        elif parsed.path == '/api/profile/resolve-proxy-geo':
-            from urllib.parse import parse_qs
-            qs = parse_qs(parsed.query)
-            ip = qs.get('ip', [''])[0].strip()
-            geo = resolve_ip_geolocation(ip)
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps(geo).encode('utf-8'))
-            return
-
-        elif parsed.path == '/api/proxies':
-            proxies = load_proxies()
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps({"proxies": proxies}).encode('utf-8'))
-            return
-
-        elif parsed.path == '/api/proxies/health':
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps({"health": proxy_health_cache}).encode('utf-8'))
-            return
-
-        elif parsed.path == '/api/profiles/diagnostics':
-            # Is the extension that answers the local proxy bridge's login alive?  (No credentials are included.)
-            out = {}
-            for pid, info in list(running_processes.items()):
-                if not isinstance(info, dict) or _process_entry_dead(info):
-                    continue
-                bridge, diag, hint = info.get('bridge'), None, ''
-                try:
-                    diag = bridge.diagnostics() if bridge is not None and hasattr(bridge, 'diagnostics') else None
-                except Exception:
-                    diag = None
-                if diag and diag.get('authEnabled'):
-                    age = time.time() - float(info.get('started_at') or time.time())
-                    if not diag.get('loginHandlerReady') and age > 8:
-                        hint = ("Neither the GhostCore extension nor the DevTools login handler has reported in. Without one of them the "
-                                "browser cannot answer the bridge login and shows a 'proxy requires a username and password' box. "
-                                "Check chrome://extensions in that profile; workaround: start GhostCore with GHOSTCORE_BRIDGE_AUTH=0.")
-                    elif not diag.get('extensionReady') and age > 8:
-                        hint = ("Pages load (the browser logs in over DevTools) but the GhostCore extension has not reported in, so its "
-                                "page-level protections may not be active. Check chrome://extensions in that profile.")
-                    elif diag.get('challenged') and not diag.get('authenticated') and age > 8:
-                        hint = ("The browser did not answer the bridge login. "
-                                "Workaround: start GhostCore with GHOSTCORE_BRIDGE_AUTH=0 and tell us what Chromium version you use.")
-                out[pid] = {"port": info.get('port'), "bridge": diag, "hint": hint}
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps({"profiles": out}).encode('utf-8'))
-            return
-
-        elif parsed.path == '/api/profiles/active':
-            active_map = {}
-            for pid, info in list(running_processes.items()):
-                if _process_entry_dead(info):
-                    _forget_process(pid)
-                    continue
-                cdp_port = info.get('port') if isinstance(info, dict) else None
-                active_map[pid] = f"Port {cdp_port}" if cdp_port else "Active"
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps({"activePids": active_map}).encode('utf-8'))
-            return
-
-        elif parsed.path == '/api/profiles/cookies/export':
-            from urllib.parse import parse_qs
-            qs = parse_qs(parsed.query)
-            profile_id = qs.get('id', [''])[0]
-            prof_name = ""
-            for p in load_profiles():
-                if p.get('id') == profile_id:
-                    prof_name = p.get('name', '')
-                    break
-            try:
-                cookies = export_profile_cookies(profile_id)
-                result = {"success": True, "cookies": cookies, "profileName": prof_name, "profileId": profile_id}
-            except (cookie_ops.CookieError, cdp_client.CdpError) as e:
-                result = {"success": False, "error": str(e), "cookies": [], "profileName": prof_name, "profileId": profile_id}
-            except Exception as e:
-                logger.warning(f"[Cookies] export failed: {e}")
-                result = {"success": False, "error": f"Export failed: {e}", "cookies": [], "profileName": prof_name, "profileId": profile_id}
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps(result).encode('utf-8'))
-            return
-
-        elif parsed.path == '/api/system/chromium-versions':
-            from urllib.parse import parse_qs
-            from setup_portable_chromium import (
-                fetch_latest_releases,
-                get_all_available_series,
-                fetch_series_releases,
-                fetch_specific_version,
-                search_all_specific_versions
-            )
-            query_params = parse_qs(parsed.query)
-            if 'query' in query_params:
-                spec_ver = query_params['query'][0]
-                versions = search_all_specific_versions(spec_ver)
-            elif 'series' in query_params:
-                series_num = query_params['series'][0]
-                versions = fetch_series_releases(series_num)
-            else:
-                versions = fetch_latest_releases(3)
-
-            series_list = get_all_available_series()
-            current_chrome = get_chrome_executable()
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps({
-                "versions": versions,
-                "availableSeries": series_list,
-                "chromeAvailable": current_chrome is not None,
-                "chromePath": current_chrome,
-                "installState": chromium_install_state
-            }).encode('utf-8'))
-            return
-
-        elif parsed.path == '/api/system/chromium-status':
-            current_chrome = get_chrome_executable()
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps({
-                "chromeAvailable": current_chrome is not None,
-                "chromePath": current_chrome,
-                "installState": chromium_install_state
-            }).encode('utf-8'))
-            return
-
+        path = urlparse(self.path).path
+        if path in GET_ROUTES:
+            return self._run(GET_ROUTES[path], {})
+        if path == '/login':
+            return self._send_locked_page()
         if not self._static_allowed(self.path):
             self.send_error(404, "Not found")
-            return
+            return None
         return super().do_GET()
+
+    def _read_body(self):
+        """The whole body, or None after an error answer."""
+        try:
+            length = int(self.headers.get('Content-Length', 0) or 0)
+        except ValueError:
+            length = -1
+        if length < 0:
+            self.send_error(400, "Bad Content-Length")
+            return None
+        if length > MAX_BODY_BYTES:
+            logger.warning(f"[Security] Rejected oversized POST ({length} bytes) to {urlparse(self.path).path[:120]}")
+            self.send_error(413, "Payload too large")
+            return None
+        body = self.rfile.read(length) if length else b''
+        if len(body) != length:
+            self.send_error(400, "The request was cut off")
+            return None
+        return body
 
     def do_POST(self):
         if not self._guard():
             return
-        parsed = urlparse(self.path)
+        path = urlparse(self.path).path
+        body = self._read_body()
+        if body is None:
+            return
+        if path == '/login':
+            offered = (parse_qs(body[:2000].decode('utf-8', 'replace')).get('token') or [''])[0].strip()
+            if _token_matches(offered):
+                return self._log_in()
+            time.sleep(0.5)
+            return self._send_locked_page('That is not the text in ghostcore.token.')
+        route = POST_ROUTES.get(path)
+        if route is None:
+            return self._json({"success": False, "error": "Not found"}, 404)
         try:
-            content_length = int(self.headers.get('Content-Length', 0) or 0)
-        except ValueError:
-            self.send_error(400, "Bad Content-Length")
-            return
-        if content_length < 0:
-            self.send_error(400, "Bad Content-Length")
-            return
-        if content_length > MAX_BODY_BYTES:
-            logger.warning(f"[Security] Rejected oversized POST ({content_length} bytes) to {self.path}")
-            self.send_error(413, "Payload too large")
-            return
-        body_data = self.rfile.read(content_length) if content_length > 0 else b'{}'
-        
+            data = json.loads(body.decode('utf-8')) if body else {}
+            if not isinstance(data, dict):
+                raise ValueError('not an object')
+        except (ValueError, RecursionError):
+            return self._json({"success": False, "error": "The request was not complete or not valid JSON, so nothing was changed."}, 400)
+        return self._run(route, data)
+
+
+class LocalServer(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 64                              # Python's 5 turned visitors away when the dashboard asked many things at once
+    allow_reuse_address = sys.platform != 'win32'        # on Windows this would let any other program share, and so steal, the port
+
+    def server_bind(self):
+        if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        if self.address_family == socket.AF_INET6:
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        socketserver.TCPServer.server_bind(self)         # (HTTPServer's own version also asks DNS for this PC's name, which can take seconds)
+        self.server_name, self.server_port = self.server_address[:2]
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+            logger.exception('[HTTP] request failed')
+
+
+class LocalServer6(LocalServer):
+    address_family = getattr(socket, 'AF_INET6', socket.AF_INET)
+
+
+SERVERS = []
+PORT_TAKEN = (errno.EADDRINUSE, errno.EACCES, 10013, 10048)
+
+
+def _listen(kind, host, patience):
+    """A server on our port.  Windows keeps an exclusive port closed for some seconds after a program has ended while its last connections run out: then wait a
+    moment.  When somebody answers there, the port has an owner and waiting is no use."""
+    deadline = time.time() + patience
+    while True:
         try:
-            payload = json.loads(body_data.decode('utf-8'))
-        except Exception:
-            payload = {}
-
-        if parsed.path == '/api/host/refresh':
-            host = host_info.refresh(CHROME_EXEC)
-            body = json.dumps({"host": host, "pending": False}).encode('utf-8')
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(body)
-            return
-
-        if parsed.path == '/api/profiles/save':
-            profiles = payload.get('profiles', [])
-            if not isinstance(profiles, list) or any(
-                    not isinstance(p, dict) or not is_valid_profile_id(p.get('id')) for p in profiles):
-                self.send_response(400)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"success": False, "error": "Invalid profile id (use letters, digits, '.', '_' or '-')."}).encode('utf-8'))
-                return
-            try:
-                save_profiles(profiles)
-            except OSError as e:
-                self.send_response(500)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"success": False, "error": f"Profiles could not be saved: {e}"}).encode('utf-8'))
-                return
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps({"success": True, "profiles": profiles}).encode('utf-8'))
-            return
-
-        elif parsed.path == '/api/system/install-chromium':
-            selected_ver = payload.get('version')
-            selected_url = payload.get('url')
-
-            if chromium_install_state.get('status') in ('downloading', 'extracting', 'starting'):
-                self.send_response(409)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"error": "Chromium installation already in progress."}).encode('utf-8'))
-                return
-
-            def run_installer():
-                global chromium_install_state, CHROME_EXEC
-                from setup_portable_chromium import download_and_setup_portable_chromium
-                def cb(info):
-                    chromium_install_state.update(info)
-                try:
-                    chromium_install_state = {"status": "starting", "percent": 0, "mb_done": 0, "mb_total": 0, "label": "", "error": None}
-                    download_and_setup_portable_chromium(force_interactive=False, chosen_version=selected_ver, progress_callback=cb)
-                    CHROME_EXEC = get_chrome_executable()
-                    try:
-                        import stealth_engine
-                        stealth_engine.CHROME_EXEC = CHROME_EXEC
-                    except Exception:
-                        pass
-                    host_info.invalidate()                 # a new browser: read this PC again
-                    host_info.start_background(CHROME_EXEC)
-                except Exception as ex:
-                    chromium_install_state = {"status": "error", "error": str(ex), "percent": 0}
-
-            t = threading.Thread(target=run_installer, daemon=True)
-            t.start()
-
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps({"success": True, "message": "Chromium download started"}).encode('utf-8'))
-            return
-
-        elif parsed.path == '/api/proxy/test':
-            res = test_single_proxy(payload)
-            if res.get('status') == 'online':
-                # Update saved proxies if exists
-                try:
-                    proxies = load_proxies()
-                    updated = False
-                    for px in proxies:
-                        if px.get('ip') == payload.get('ip') and str(px.get('port')) == str(payload.get('port')):
-                            if res.get('detectedType') and px.get('type') != res.get('detectedType'):
-                                px['type'] = res.get('detectedType')
-                                updated = True
-                            if res.get('location'):
-                                px['location'] = res.get('location')
-                                updated = True
-                            if res.get('latency'):
-                                px['latency'] = res.get('latency')
-                                updated = True
-                            if res.get('countryCode'):
-                                px['countryCode'] = res.get('countryCode')
-                                updated = True
-                            if res.get('city'):
-                                px['city'] = res.get('city')
-                                updated = True
-                            if res.get('country'):
-                                px['country'] = res.get('country')
-                                updated = True
-                            if res.get('timezone'):
-                                px['timezone'] = res.get('timezone')
-                                updated = True
-                    if updated:
-                        save_proxies(proxies)
-                except Exception:
-                    pass
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({
-                    "success": True,
-                    "latency": res.get('latency'),
-                    "ip": res.get('ip'),
-                    "port": res.get('port'),
-                    "type": res.get('type'),
-                    "detectedType": res.get('detectedType'),
-                    "typeChanged": res.get('typeChanged', False),
-                    "location": res.get('location', 'Online'),
-                    "country": res.get('country', ''),
-                    "countryCode": res.get('countryCode', 'US'),
-                    "city": res.get('city', ''),
-                    "timezone": res.get('timezone', 'UTC')
-                }).encode('utf-8'))
-                return
-            else:
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({
-                    "success": False,
-                    "error": res.get('error', 'Connection failed')
-                }).encode('utf-8'))
-                return
-
-        elif parsed.path == '/api/profiles/cookies/import':
-            profile_id = payload.get('id')
-            raw_cookies = payload.get('cookies')
-            try:
-                result = import_profile_cookies(profile_id, raw_cookies)
-                out = {"success": True, "count": result['count'], "failed": result['failed'], "errors": result['errors'],
-                       "persistedSession": result['persistedSession'], "total": result['total']}
-            except (cookie_ops.CookieError, cdp_client.CdpError) as e:
-                out = {"success": False, "error": str(e)}
-            except Exception as e:
-                logger.warning(f"[Cookies] import failed: {e}")
-                out = {"success": False, "error": f"Import failed: {e}"}
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps(out).encode('utf-8'))
-            return
-
-        elif parsed.path == '/api/profiles/cookies/clear':
-            profile_id = payload.get('id')
-            success, err = clear_profile_cookies(profile_id)
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            if success:
-                self.wfile.write(json.dumps({"success": True}).encode('utf-8'))
-            else:
-                self.wfile.write(json.dumps({"success": False, "error": err}).encode('utf-8'))
-            return
-
-        elif parsed.path == '/api/proxies/test-all':
-            proxies_list = payload.get('proxies', [])
-            results = test_all_proxies_concurrent(proxies_list)
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps({"success": True, "results": results}).encode('utf-8'))
-            return
-
-        elif parsed.path == '/api/profiles/launch':
-            profile_id = payload.get('id')
-            profiles = load_profiles()
-            profile = next((p for p in profiles if p['id'] == profile_id), None)
-
-            if not profile:
-                logger.error(f"Launch requested for non-existent profile ID: {profile_id}")
-                self.send_response(404)
-                self.end_headers()
-                return
-
-            CHROME_EXEC = get_chrome_executable()
-            if not CHROME_EXEC:
-                logger.error("Google Chrome or Chromium executable not found on system!")
-                self.send_response(500)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({
-                    "error": "Chromium browser core is not installed. Please install one of the latest 3 versions.",
-                    "notInstalled": True
-                }).encode('utf-8'))
-                return
-
-            _repair_profiles([profile], _host(wait=15.0))        # the first read of this PC may still be running: wait for it
-            valid, err_msg = validate_launch_inputs(profile)
-            if not valid:
-                logger.warning(f"Validation error launching profile '{profile_id}': {err_msg}")
-                self.send_response(400)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"success": False, "error": err_msg}).encode('utf-8'))
-                return
-
-            logger.info(f"Launching Chrome Profile: '{profile.get('name')}' (id={profile_id})...")
-
-            existing = running_processes.get(profile_id)
-            if existing and existing.get('port') and cdp_client.browser_version_info(existing['port'], 1.0):
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({
-                    "success": True, "alreadyRunning": True,
-                    "pid": f"Port {existing['port']}", "port": existing['port'],
-                    "wsEndpoint": f"http://127.0.0.1:{existing['port']}",
-                    "userDataDir": existing.get('user_data_dir')
-                }).encode('utf-8'))
-                return
-
-            import stealth_engine as _se
-            user_data_dir = _se.resolve_user_data_dir(PROFILES_BASE_DIR, profile_id, profile.get('name'))
-            os.makedirs(user_data_dir, exist_ok=True)
-
-            for s_file in ['SingletonLock', 'SingletonCookie', 'SingletonSocket']:
-                s_path = os.path.join(user_data_dir, s_file)
-                if os.path.exists(s_path) or os.path.islink(s_path):
-                    try:
-                        os.remove(s_path)
-                    except Exception:
-                        pass
-
-            cdp_port = get_free_cdp_port()
-
-            res = profile.get('resolution', {})
-            width = int(res.get('width', 1920))
-            height = int(res.get('height', 1080))
-            useragent = profile.get('useragent', '')
-            proxy = profile.get('proxy', {})
-
-            hardware = profile.get('hardware', {})
-            cpu_cores = int(hardware.get('cpuCores', 8))
-            memory_gb = int(hardware.get('memoryGb', 16))
-            beyond_pc = hardware.get('beyondPc') is True
-            if beyond_pc:
-                for _code, _text in profile_rules.host_differences(profile, _host()):
-                    logger.warning(f"Profile '{profile.get('name')}' is set to claim more than this PC has: {_text}")
-            webgl_vendor = hardware.get('webGlVendor', 'Google Inc. (NVIDIA)')
-            webgl_renderer = hardware.get('webGlRenderer', 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 (0x00002206) Direct3D11 vs_5_0 ps_5_0, D3D11)')
-
-            proxy_str = ""
-            geo_pending = False
-            proxy_user = proxy.get('username', '')
-            proxy_pass = proxy.get('password', '')
-            if secure_store.is_protected(proxy_pass):
-                # Sealed with DPAPI but not readable here (another Windows user, or DPAPI is not working in this process):
-                # sending the sealed text to the proxy as a password can only fail, so say so and use an empty one.
-                logger.warning(f"[Secrets] The saved proxy password of '{profile.get('name')}' is encrypted and cannot be decrypted in this "
-                               "session, so it was NOT used. Start GhostCore as the same Windows user that saved it, or enter the "
-                               "password again in the profile.")
-                proxy_pass = ''
-                proxy = dict(proxy, password='')
-            proxy_tz = ""
-            proxy_locale = proxy.get('locale', '') or profile.get('locale', '')
-            proxy_accept_lang = proxy.get('acceptLanguage', '') or profile.get('acceptLanguage', '')
-            webrtc_mode = profile_rules.webrtc_mode(proxy.get('webrtc'))
-
-            if proxy.get('enabled') and proxy.get('ip') and proxy.get('port'):
-                ip = proxy.get('ip', '').strip()
-                port_num = proxy.get('port', '').strip()
-                ptype = proxy.get('type', 'socks5').lower()
-                proxy_str = f"{ptype}://{ip}:{port_num}"
-                geo_pending = True      # the lookup goes through the proxy, which takes a moment: done in the background launch
-            else:
-                # Direct network: do NOT override timezone — preserve native system timezone
-                proxy_tz = ""
-                # A typed language list without a locale left Intl and Date in the PC's own language while the page said another one.
-                typed_locale = locale_for_languages(clean_accept_language(proxy_accept_lang))
-                if not proxy_locale and typed_locale and typed_locale.lower() != 'en-us':
-                    proxy_locale = typed_locale
-
-            from stealth_engine import launch_stealth_profile
-
-            def _launch_wrapper():
-                try:
-                    with profile_lock(profile_id):
-                        launch_tz, launch_locale, launch_accept = proxy_tz, proxy_locale, proxy_accept_lang
-                        if geo_pending:
-                            launch_tz, launch_locale, launch_accept, geo_source = geo_for_launch(proxy, proxy_locale, proxy_accept_lang)
-                            logger.info(f"Profile '{profile.get('name')}': time zone / language from the proxy's "
-                                        f"{'exit address' if geo_source == 'exit' else 'entry address (exit lookup unavailable)'} -> {launch_tz}, {launch_locale}")
-                        launch_geo = geolocation_for_launch(proxy, exit_known=not geo_pending or geo_source == 'exit')
-                        launch_url = profile.get('startUrl') or "about:blank"
-                        real_pid, port_used, active_bridge = launch_stealth_profile(
-                            profile_id, profile['name'], width, height, useragent,
-                            proxy_str, cdp_port, launch_url,
-                            webgl_vendor, webgl_renderer, cpu_cores, memory_gb,
-                            proxy_user, proxy_pass, launch_tz,
-                            custom_extensions=profile.get('customExtensions') or [],
-                            fingerprint_seed=profile.get('fingerprintSeed') or profile.get('canvasSeed') or profile_id,
-                            locale=launch_locale,
-                            accept_language=launch_accept,
-                            webrtc=webrtc_mode,
-                            os_name=profile.get('os'),
-                            beyond_pc=beyond_pc,
-                            geolocation=launch_geo
-                        )
-                        running_processes[profile_id] = {
-                            "pid": real_pid,
-                            "port": port_used,
-                            "bridge": active_bridge,
-                            "user_data_dir": user_data_dir,
-                            "name": profile.get('name'),
-                            "started_at": time.time()
-                        }
-                        cdp_client.write_runtime_marker(user_data_dir, port_used, real_pid)
-                    logger.info(f"Profile '{profile.get('name')}' launched successfully (PID={real_pid}, CDP Port={port_used}).")
-                except Exception as ex:
-                    logger.error(f"[LAUNCH ERROR] {ex}")
-                finally:
-                    with _profile_locks_guard:
-                        _launching.discard(profile_id)
-
-            with _profile_locks_guard:
-                if profile_id in _launching:
-                    self.send_response(200)
-                    self.send_header('Content-Type', 'application/json')
-                    self.end_headers()
-                    self.wfile.write(json.dumps({"success": True, "alreadyLaunching": True, "port": cdp_port,
-                                                 "pid": f"Port {cdp_port}", "userDataDir": user_data_dir}).encode('utf-8'))
-                    return
-                _launching.add(profile_id)
-            try:
-                t = threading.Thread(target=_launch_wrapper)
-                t.daemon = True
-                t.start()
-            except Exception:
-                with _profile_locks_guard:
-                    _launching.discard(profile_id)
+            return kind((host, PORT), GhostCoreRequestHandler)
+        except OSError as e:
+            if e.errno not in PORT_TAKEN or time.time() > deadline:
                 raise
-
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps({
-                "success": True,
-                "pid": f"Port {cdp_port}",
-                "port": cdp_port,
-                "wsEndpoint": f"http://127.0.0.1:{cdp_port}",
-                "userDataDir": user_data_dir,
-                "command": f"python stealth_engine.py ({profile_id})"
-            }).encode('utf-8'))
-            return
-
-        elif parsed.path == '/api/profiles/stop':
-            profile_id = payload.get('id')
-            if not is_valid_profile_id(profile_id):
-                self.send_response(400)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"success": False, "error": "Invalid profile id."}).encode('utf-8'))
-                return
-            outcome = stop_profile(profile_id)
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps({"success": True, "outcome": outcome}).encode('utf-8'))
-            return
-
-        elif parsed.path == '/api/proxies/save':
-            proxies = payload.get('proxies', [])
-            save_proxies(proxies)
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps({"success": True}).encode('utf-8'))
-            return
-
-        self.send_response(404)
-        self.end_headers()
-
-def _kill_listener_on_port(port):
-    """Last resort when a browser ignores Browser.close and its PID is unknown (Windows): end whatever listens on its debugging port."""
-    try:
-        result = subprocess.run(['netstat', '-ano'], capture_output=True, text=True, timeout=3)
-        my_pid = os.getpid()
-        for line in result.stdout.strip().splitlines():
-            parts = line.strip().split()
-            if len(parts) >= 5 and 'LISTENING' in parts and parts[1].rsplit(':', 1)[-1] == str(port):
-                pid_str = parts[-1]
-                if pid_str.isdigit() and int(pid_str) > 0 and int(pid_str) != my_pid:
-                    cdp_client.kill_process_tree(int(pid_str))
-    except Exception as net_err:
-        logger.warning(f"[Stop] Error freeing CDP port {port}: {net_err}")
-
-
-def stop_profile(profile_id):
-    """Close a profile's browser. Asks it to shut down itself first (so cookies and sessions are flushed to disk),
-    waits up to 10 s, and only then force-ends the process. Returns 'graceful', 'forced' or 'not-running'."""
-    with profile_lock(profile_id):
-        info = running_processes.get(profile_id) or {}
-        user_data_dir = info.get('user_data_dir') or get_profile_user_data_dir(profile_id)
-        port = info.get('port')
-        pid = info.get('pid') if isinstance(info.get('pid'), int) else None
-        bridge = info.get('bridge')
-
-        if not port and user_data_dir:
-            found = cdp_client.find_running_browser(user_data_dir)
-            if found:
-                port = found['port']
-                pid = found['pid'] if isinstance(found.get('pid'), int) else pid
-
-        answering = bool(port and cdp_client.browser_version_info(port, 1.0))
-        if answering and pid is None:
-            pid = cdp_client.browser_pid(port)
-
-        try:
-            import stealth_engine
-            stealth_engine.stop_supervisor(port)       # no reconnect attempts while the browser shuts down
-        except Exception:
-            pass
-
-        outcome = 'not-running'
-        if answering:
-            if cdp_client.close_browser(port, pid, timeout=10.0, log=logger.info):
-                outcome = 'graceful'
-                logger.info(f"[Stop] '{profile_id}' closed itself cleanly.")
-            else:
-                outcome = 'forced'
-        elif pid and cdp_client.pid_alive(pid):
-            outcome = 'forced'
-
-        if outcome == 'forced':
-            logger.warning(f"[Stop] '{profile_id}' did not close in time; ending the process.")
-            if pid:
-                cdp_client.kill_process_tree(pid)
-            if port and cdp_client.browser_version_info(port, 0.5):
-                _kill_listener_on_port(port)
-
-        if bridge:
             try:
-                bridge.stop()
-            except Exception as b_err:
-                logger.warning(f"[Stop] Error closing Proxy Bridge: {b_err}")
-
-        running_processes.pop(profile_id, None)
-
-        if user_data_dir and os.path.isdir(user_data_dir):
-            if outcome == 'forced':
-                time.sleep(0.3)
-            for leftover in ('SingletonLock', 'SingletonCookie', 'SingletonSocket'):
-                lf_path = os.path.join(user_data_dir, leftover)
-                try:
-                    if os.path.exists(lf_path) or os.path.islink(lf_path):
-                        os.remove(lf_path)
-                except Exception:
-                    pass
-            if outcome != 'not-running' or not (port and cdp_client.browser_version_info(port, 0.5)):
-                cdp_client.remove_devtools_active_port(user_data_dir)
-                cdp_client.remove_runtime_marker(user_data_dir)
-        return outcome
+                socket.create_connection(('127.0.0.1' if host == '0.0.0.0' else host, PORT), timeout=0.5).close()
+                owned = True
+            except OSError:
+                owned = False
+            if owned:
+                raise
+            time.sleep(0.5)
 
 
-def reconcile_running_processes():
-    """Rebuild running_processes after a GhostCore restart. A profile counts as running when the record in its folder
-    (ghostcore_run.json or DevToolsActivePort) names a port whose browser really is the recorded process, so a stale
-    file or a reused port is never mistaken for it. Works on Windows, which has no SingletonLock."""
+def open_servers():
+    """Listen on 127.0.0.1 and on ::1.  Browsers try ::1 first for "localhost": another program that sits there would get our visitors and
+    their login.  Returns the host name to use in links."""
+    SERVERS.append(_listen(LocalServer, BIND_HOST, 20))
+    if not socket.has_ipv6:
+        return 'localhost'
     try:
-        for p in load_profiles():
-            prof_id = p.get('id')
-            if not is_valid_profile_id(prof_id) or prof_id in running_processes:
-                continue
-            user_data_dir = get_profile_user_data_dir(prof_id)
-            if not user_data_dir or not os.path.isdir(user_data_dir):
-                continue
-            found = cdp_client.find_running_browser(user_data_dir)
-            if not found:
-                continue
-            port, pid = found['port'], found['pid']
-            running_processes[prof_id] = {
-                "pid": pid if pid else "Reconciled",
-                "port": port,
-                "bridge": None,
-                "user_data_dir": user_data_dir,
-                "name": p.get('name'),
-                "started_at": time.time()
-            }
-            logger.info(f"[Reconcile] Recovered running profile '{p.get('name')}' on CDP port {port} (PID {pid or 'unknown'}).")
-            if (p.get('proxy') or {}).get('enabled'):
-                logger.warning(f"[Reconcile] '{p.get('name')}' uses a proxy. Its local proxy bridge ended with the previous GhostCore session, "
-                               "so stop and launch the profile again to restore proxy routing.")
-    except Exception as e:
-        logger.warning(f"[Reconcile Warning] Could not reconcile processes: {e}")
+        SERVERS.append(_listen(LocalServer6, '::1', 5))
+    except OSError as e:
+        if e.errno in PORT_TAKEN:
+            logger.warning(f"[Security] Another program already listens on [::1]:{PORT}. The dashboard is opened as http://127.0.0.1:{PORT}/ instead; do not use \"localhost\".")
+            return '127.0.0.1'
+    return 'localhost'
 
-def _process_image_name(pid):
-    """Lower-cased executable name for a PID on Windows, or '' if unknown."""
+
+# ---------------------------------------------------------------------------------------------- start
+def _ask_local(method, path, token, timeout=5.0):
+    """(status, parsed answer) from whatever listens on our port, or (None, None)."""
     try:
-        out = subprocess.run(
-            ['tasklist', '/FI', f'PID eq {int(pid)}', '/FO', 'CSV', '/NH'],
-            capture_output=True, text=True, timeout=3
-        ).stdout.strip()
-        if out.startswith('"'):
-            return out.split('","')[0].strip('"').lower()
+        c = http.client.HTTPConnection('127.0.0.1', PORT, timeout=timeout)
+        try:
+            c.request(method, path, body='{}' if method == 'POST' else None, headers={'X-GhostCore-Token': token, 'Content-Type': 'application/json'})
+            r = c.getresponse()
+            body = r.read(1024 * 1024)
+        finally:
+            c.close()
+        try:
+            data = json.loads(body.decode('utf-8'))
+        except ValueError:
+            data = None
+        return r.status, data if isinstance(data, dict) else {}
+    except (OSError, http.client.HTTPException):
+        return None, None
+
+
+def _wait_for_free_port(seconds):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if not is_port_open(PORT):
+            return True
+        time.sleep(0.25)
+    return False
+
+
+def _open_in_browser(url):
+    import webbrowser
+    try:
+        webbrowser.open(url)
     except Exception:
         pass
-    return ''
 
-def clear_port_3000_conflicts():
-    """Frees port 3000 if a stale GhostCore (Python) process holds it.
-    Any other program is left alone and reported in the log instead."""
-    try:
-        if sys.platform == 'win32':
-            result = subprocess.run(
-                ['netstat', '-ano'],
-                capture_output=True, text=True, timeout=3
-            )
-            my_pid = os.getpid()
-            for line in result.stdout.strip().split('\n'):
-                line = line.strip()
-                if 'LISTENING' in line:
-                    parts = line.split()
-                    if len(parts) >= 5:
-                        local_addr = parts[1]
-                        # Ensure it specifically binds to our port (not 30000, 13000, etc.)
-                        if local_addr.rsplit(':', 1)[-1] == str(PORT):
-                            pid_str = parts[-1]
-                            if pid_str.isdigit():
-                                p_int = int(pid_str)
-                                if p_int > 0 and p_int != my_pid:
-                                    image = _process_image_name(p_int)
-                                    if not (image.startswith('python') or image == 'py.exe'):
-                                        logger.warning(f"[Conflict] Port {PORT} is in use by '{image or 'unknown process'}' (PID {p_int}); not terminating it. Close that program or change PORT.")
-                                        continue
-                                    logger.info(f"[Conflict] Terminating stale Python process PID {p_int} on port {PORT}...")
-                                    subprocess.run(['taskkill', '/F', '/PID', str(p_int), '/T'], capture_output=True)
-                                    time.sleep(0.5)
-    except Exception as e:
-        logger.warning(f"[Conflict Warning] Could not clear port 3000 conflicts: {e}")
 
-GhostCoreRequestHandler = GhostCoreRequestHandler
+def hand_over(open_browser=True):
+    """Something already listens on our port.  Returns True when this start may go on (the port is free now), False when it should end.
+    A running GhostCore is never killed just because start.bat was clicked twice: its open profiles would lose their proxy connection."""
+    status, data = _ask_local('POST', '/api/session/login-code', API_TOKEN)
+    if status == 200 and data.get('app') == 'GhostCore':
+        link = f"http://127.0.0.1:{PORT}/?gc_login={data.get('code')}"
+        if data.get('build') != BUILD and not data.get('running'):
+            print('  An older GhostCore is still running. This one takes over.', flush=True)
+            _ask_local('POST', '/api/system/quit', API_TOKEN)
+            return _wait_for_free_port(10)
+        if data.get('build') != BUILD:
+            print('\n  An older GhostCore is still running and has open profiles. Stop them in the dashboard, then start GhostCore again.\n', flush=True)
+        else:
+            print('\n  GhostCore is already running. The dashboard is being opened.\n', flush=True)
+        if open_browser:
+            _open_in_browser(link)
+        return False
+    for token in filter(None, (_previous_token, API_TOKEN)):       # a GhostCore from before this version
+        status, data = _ask_local('GET', '/api/profiles/active', token)
+        if status == 200 and isinstance(data.get('activePids'), dict):
+            pids = _listening_pids(PORT)
+            if data['activePids'] or not pids:
+                print('\n  An older GhostCore is still running' + (' and has open profiles. Stop them in the dashboard, close its window' if data['activePids'] else '. Close its window') +
+                      ', then start GhostCore again.\n', flush=True)
+                return False
+            print('  An older GhostCore is still running. This one takes over.', flush=True)
+            for pid in pids:
+                cdp_client.kill_process_tree(pid)
+            return _wait_for_free_port(10)
+    names = ', '.join(sorted({_process_image_name(pid) or f'process {pid}' for pid in _listening_pids(PORT)})) or 'another program'
+    logger.error(f"[GhostCore Engine] Port {PORT} is used by {names}. Close that program, or set GHOSTCORE_PORT to another number (for example 3100) and start again.")
+    return False
 
-if __name__ == '__main__':
-    _dpapi_ok = secure_store.is_available()
-    if not _dpapi_ok and sys.platform == 'win32':
+
+def _seal_stored_passwords():
+    ok = secure_store.is_available()
+    if not ok and sys.platform == 'win32':
         time.sleep(secure_store._RETRY_AFTER + 0.2)        # one bad moment at start-up must not switch encryption off
-        _dpapi_ok = secure_store.is_available()
-    for _secret_file in (PROFILES_FILE, PROXIES_FILE, PROFILES_FILE + '.bak', PROXIES_FILE + '.bak'):
-        if secure_store.migrate_file(_secret_file, logger) == 'failed':
-            logger.warning(f"[Secrets] Could not seal {os.path.basename(_secret_file)}; it was left unchanged.")
-    if secure_store.is_available():
+        ok = secure_store.is_available()
+    for path in (PROFILES_FILE, PROXIES_FILE, PROFILES_FILE + '.bak', PROXIES_FILE + '.bak'):
+        if secure_store.migrate_file(path, logger) == 'failed':
+            logger.warning(f"[Secrets] Could not seal {os.path.basename(path)}; it was left unchanged.")
+    if ok:
         logger.info('[Secrets] Stored proxy passwords are encrypted with Windows DPAPI (tied to this Windows user).')
     else:
         logger.warning('[Secrets] Encryption at rest is unavailable on this system (' + (secure_store.last_error() or 'reason unknown') +
                        '); proxy passwords are stored as plain text. Keep profiles.json/proxies.json private.')
-    clear_port_3000_conflicts()
+
+
+def main(argv):
+    log_to_file()
+    open_browser = '--no-browser' not in argv
+    if is_port_open(PORT) and not hand_over(open_browser):
+        return 0
+    try:
+        link_host = open_servers()
+    except OSError as e:
+        logger.error(f"[GhostCore Engine] Could not start on port {PORT}: {e.strerror or e}. Set GHOSTCORE_PORT to another number (for example 3100) and start again.")
+        return 1
+    _seal_stored_passwords()
     reconcile_running_processes()
     host_info.start_background(CHROME_EXEC)        # reads this PC through the real browser once (about 3 s); profiles are limited to it
-    logger.info(f"[GhostCore Engine] Starting server on http://localhost:{PORT} (listening on {BIND_HOST}{' - LAN access enabled' if ALLOW_LAN else ', loopback only'})")
-    logger.info(f"[GhostCore Engine] Detected Chrome Executable: {CHROME_EXEC}")
+    threading.Thread(target=profile_check.sweep, daemon=True).start()
+    threading.Thread(target=housekeeping_loop, daemon=True).start()
+    logger.info(f"[GhostCore Engine] Server on http://{link_host}:{PORT} (listening on {BIND_HOST}{' - LAN access enabled' if ALLOW_LAN else ', this PC only'})")
+    if ALLOW_LAN:
+        logger.warning('[Security] GHOSTCORE_ALLOW_LAN=1: everybody in this network can reach the login page, and everything, also your login and your proxy '
+                       'passwords, travels UNENCRYPTED. Use it only in a network you trust.')
+    logger.info(f"[GhostCore Engine] Browser: {CHROME_EXEC or 'none yet (install one in the dashboard)'}")
     logger.info(f"[GhostCore Engine] Profiles Storage Directory: {PROFILES_BASE_DIR}")
+    if open_browser:
+        threading.Thread(target=_open_in_browser, args=(f"http://{link_host}:{PORT}/?gc_login={new_login_code()}",), daemon=True).start()
+    print(f"\n  GhostCore dashboard: http://{link_host}:{PORT}/?gc_login={new_login_code()}\n"
+          f"  (this link works once, within {LOGIN_CODE_SECONDS // 60} minutes; start GhostCore again whenever you need a new one)\n", flush=True)
+    for server in SERVERS[1:]:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        try:
-            server = ThreadingHTTPServer((BIND_HOST, PORT), GhostCoreRequestHandler)
-        except OSError:
-            logger.info("[GhostCore Engine] Port "+str(PORT)+" busy, clearing conflicts and retrying...")
-            clear_port_3000_conflicts()
-            time.sleep(1.0)
-            server = ThreadingHTTPServer((BIND_HOST, PORT), GhostCoreRequestHandler)
+        SERVERS[0].serve_forever()
+    except KeyboardInterrupt:
+        pass
+    activity.save()
+    if running_processes:
+        print('  GhostCore has ended. Its open windows stay open, but load nothing new until GhostCore runs: start it again and it takes them over.', flush=True)
+    return 0
 
-        if '--no-browser' not in sys.argv:
-            def _auto_open_dashboard():
-                time.sleep(0.5)
-                import webbrowser
-                try:
-                    webbrowser.open(f"http://localhost:{PORT}/?gc_token={API_TOKEN}")
-                except Exception:
-                    pass
-            threading.Thread(target=_auto_open_dashboard, daemon=True).start()
-        print(f"\n  GhostCore dashboard: http://localhost:{PORT}/?gc_token={API_TOKEN}\n  (this link is private to you; the token is stored in ghostcore.token)\n", flush=True)
 
-        server.serve_forever()
-    except Exception as e:
-        logger.error(f"[Server Error] Could not start server on port {PORT}: {e}")
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

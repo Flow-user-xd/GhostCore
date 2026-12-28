@@ -154,7 +154,7 @@ class DevToolsOverride(unittest.TestCase):
         for k in ('timezone', 'locale', 'cores', 'screen'):
             self.assertEqual(a[k], b[k], k)
         self.assertEqual(len(a['worker_shim']), len(b['worker_shim']))          # (it carries a random token per call, so not the text)
-        self.assertIn('RTC_OFF', b['worker_shim'])
+        self.assertIn('coverGraphics', b['worker_shim'])
 
     def test_the_other_users_of_the_list_still_get_it(self):
         """navigator.languages in config.js and the worker answer come from the same list; only the DevTools call drops it."""
@@ -179,7 +179,7 @@ class LaunchWritesTheSetting(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, \
                 mock.patch.object(se, 'PROFILES_DIR', d), \
                 mock.patch.object(se, '_host', lambda limits=True, wait=15.0: HOST), \
-                mock.patch.object(se, '_supervisor_enabled', lambda: True), \
+                mock.patch.object(se, '_supervisor_enabled', lambda port=None: True), \
                 mock.patch.object(se, 'CHROME_EXEC', '/nonexistent/chrome'), \
                 mock.patch.object(se.subprocess, 'Popen', lambda args, **kw: FakeProc()), \
                 mock.patch.dict(sys.modules, {'cdp_supervisor': mock.Mock(CdpSupervisor=FakeSupervisor)}), \

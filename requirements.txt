@@ -1,2 +1,2 @@
-# GhostCore Anti-Detect Studio Dependencies
-websockets>=12.0
+# GhostCore needs one package from outside Python itself.  The upper bound keeps a new major version from arriving untested.
+websockets>=12.0,<18

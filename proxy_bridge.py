@@ -2,17 +2,23 @@
 GhostCore Proxy Bridge — Local HTTP CONNECT Proxy
 ====================================================
 Chrome connects here as a plain HTTP proxy (127.0.0.1:LOCAL_PORT).
-This bridge relays traffic through the remote SOCKS5/HTTP proxy,
+This bridge relays traffic through the remote proxy (SOCKS5, SOCKS4/4a, HTTP or HTTPS),
 handling username/password authentication transparently.
 
-This is the same approach used by GoLogin, Multilogin, and AdsPower.
+It never connects to a website itself: when the remote proxy fails, the request fails.  Why it failed (wrong login, not reachable ...)
+is kept in stats["last_error"] and shown in the dashboard.
+
+It also counts the bytes that travel between this PC and the remote proxy (`traffic`, set_meter), because many proxies are paid by the gigabyte.
 """
 
 import os
 import sys
+import html
+import ipaddress
 import socket
+import ssl
 import struct
-import select
+import selectors
 import base64
 import hmac
 import threading
@@ -26,15 +32,99 @@ if sys.platform == 'win32':
         pass
 
 
+class UpstreamError(Exception):
+    """Why the remote proxy did not give us a connection.
+    kind: 'login' (user name / password refused), 'unreachable', 'silent' (connected, then no answer), 'protocol' (it speaks something
+    else), 'target' (the proxy works, this website could not be reached through it)."""
+
+    def __init__(self, kind, text):
+        super().__init__(text)
+        self.kind = kind
+
+
+def split_host_port(address, default_port=None):
+    """'host:port', '[2001:db8::1]:1080' or a bare IPv6 address -> (host without brackets, port or default)."""
+    text = str(address or '').strip()
+    if text.startswith('['):
+        host, _, rest = text[1:].partition(']')
+        port = rest[1:] if rest.startswith(':') else ''
+    elif text.count(':') > 1:
+        host, port = text, ''
+    else:
+        host, _, port = text.partition(':')
+    return host, int(port) if port.isdigit() else default_port
+
+
+# (not ipaddress.is_private: that also counts documentation and test ranges)
+_PRIVATE_NETWORKS = [ipaddress.ip_network(n) for n in ('0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '172.16.0.0/12', '192.168.0.0/16', 'fc00::/7')]
+_PRIVATE_ENDINGS = ('.localhost', '.local', '.localdomain', '.lan', '.home', '.home.arpa', '.internal', '.intranet', '.corp')      # none of them exists on the internet
+
+
+def is_local_address(name):
+    """Does this address or name mean this PC, or a private network (home, company)?  Goes by what is written: a name is never looked up here."""
+    host = str(name or '').strip().strip('[]').rstrip('.').lower()
+    if host.endswith(_PRIVATE_ENDINGS):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        if '.' not in host:
+            return bool(host)                                    # the bare name of a computer, "localhost" for one
+        try:
+            ip = ipaddress.ip_address(socket.inet_aton(host))    # 127.1, 0x7f.0.0.1: also written like this it is an address, and no name ends in a number
+        except (OSError, ValueError):
+            return False
+    ip = getattr(ip, 'ipv4_mapped', None) or ip
+    return ip.is_loopback or ip.is_unspecified or ip.is_link_local or ip.is_multicast or any(ip in net for net in _PRIVATE_NETWORKS if net.version == ip.version)
+
+
+REFUSED_PAGE = """<!doctype html><meta charset="utf-8"><title>Not opened</title><body style="font:16px/1.5 system-ui;max-width:36em;margin:4em auto;padding:0 1em">
+<h1 style="font-size:1.4em">GhostCore did not open %s</h1><p>This is an address of your own PC or of a private network, and the proxy of this profile runs right there,
+so websites could reach your devices through it.</p><p>If you want this profile to use a private network, switch on "Pages may open private addresses" in the profile and start it again.</p>"""
+
+
+def exclusive_listener(host='127.0.0.1', port=0, backlog=64, family=socket.AF_INET, patience=0.0):
+    """A listening socket no other program can share.  On Windows SO_REUSEADDR (what Python code usually sets) lets ANY program bind the
+    same port and take over connections; SO_EXCLUSIVEADDRUSE forbids that.  Elsewhere SO_REUSEADDR only means "do not wait after a restart".
+    `patience`: seconds to go on trying, because an exclusive port of a program that has just ended stays closed until its last connections have run out."""
+    deadline = time.time() + patience
+    while True:
+        try:
+            return _exclusive_listener(host, port, backlog, family)
+        except OSError:
+            if time.time() >= deadline:
+                raise
+            time.sleep(0.25)
+
+
+def _exclusive_listener(host, port, backlog, family):
+    s = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if family == getattr(socket, 'AF_INET6', None):
+            s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        s.bind((host, port))
+        s.listen(backlog)
+        return s
+    except OSError:
+        s.close()
+        raise
+
+
 class ProxyBridge:
     """
     Local HTTP CONNECT proxy that authenticates with a remote
-    SOCKS5 or HTTP proxy on behalf of Chrome.
+    SOCKS or HTTP(S) proxy on behalf of Chrome.
     """
 
     READY_PATH = "/ghostcore-ready"
+    _SPOKEN = {}                 # (configured type, address, port) -> (what it really speaks, TLS, when it last worked)
 
-    def __init__(self, remote_type, remote_ip, remote_port, username="", password="", auth_token="", ready_wait=None, devtools_grace=None):
+    def __init__(self, remote_type, remote_ip, remote_port, username="", password="", auth_token="", ready_wait=None, devtools_grace=None,
+                 connect_timeout=15, local_port=0, private_network=False):
         self.auth_token = str(auth_token or "")      # when set, clients must present it (Proxy-Authorization: Basic ghostcore:<token>)
         # The browser's first requests can arrive before the extension that answers our login challenge has started.
         # The extension reports in with a ping (READY_PATH); until then a request that has no credentials waits (up to
@@ -57,15 +147,28 @@ class ProxyBridge:
         self.ready_event = threading.Event()                # the extension has checked in
         self.devtools_event = threading.Event()             # the DevTools login handler is up
         self.created_at = time.time()
-        self.stats = {"challenged": 0, "authenticated": 0, "ready_after": None, "ready_via": None, "extension_after": None, "devtools_after": None, "waited": 0, "never_ready_logged": False}
+        self.stats = {"challenged": 0, "authenticated": 0, "ready_after": None, "ready_via": None, "extension_after": None, "devtools_after": None, "waited": 0, "never_ready_logged": False,
+                      "connected": 0, "failed": 0, "last_error": None, "notice": "", "refused": ""}
+        self.traffic = [0, 0]        # bytes from / to the remote proxy since the start of this bridge
+        self._traffic_lock = threading.Lock()
+        self._meter = None
         self._hosts_lock = threading.Lock()
         self._host_counts = {}       # host name -> [times refused, times let through]; names only, for diagnostics
-        self.remote_type = str(remote_type).upper()  # "SOCKS5", "HTTP", "HTTPS"
-        self.remote_ip = str(remote_ip).strip()
+        self.remote_type = str(remote_type).upper()  # "SOCKS5", "SOCKS4", "HTTP", "HTTPS"
+        self.remote_ip = str(remote_ip).strip().strip('[]')
         self.remote_port = int(remote_port)
-        self.username = str(username).strip()
-        self.password = str(password).strip()
+        self.username = str(username or "").strip()
+        self.password = str(password or "").strip()
+        self.connect_timeout = connect_timeout
+        # A proxy somewhere else has its own localhost and its own 192.168.x.x.  A proxy program on this PC or in this network (Tor, Shadowsocks, a VPN client ...) has ours:
+        # through it a website would get at the programs and devices here, past the question Chromium asks before that.  `private_network`: the person wants exactly this.
+        self.refuse_local = not private_network and is_local_address(self.remote_ip)
+        self.has_login = bool(self.username or self.password)     # some providers use a token as the name and no password
+        self.tls = False                                            # the proxy itself speaks TLS (found out in _auto_detect_protocol)
+        self._spoken_key = (self.remote_type, self.remote_ip, self.remote_port)
+        self._from_memory = False
         self.server_socket = None
+        self.wanted_port = int(local_port or 0)        # a browser that is still open after a GhostCore restart knows its bridge by this port
         self.local_port = 0
         self.running = False
 
@@ -73,11 +176,8 @@ class ProxyBridge:
         # Auto-detect the actual proxy protocol before starting
         self._auto_detect_protocol()
 
-        self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.server_socket.bind(('127.0.0.1', 0))
+        self.server_socket = exclusive_listener(port=self.wanted_port, patience=8.0 if self.wanted_port else 0.0)
         self.local_port = self.server_socket.getsockname()[1]
-        self.server_socket.listen(64)
         self.running = True
 
         t = threading.Thread(target=self._accept_loop, daemon=True)
@@ -86,25 +186,50 @@ class ProxyBridge:
             w = threading.Timer(self.ready_wait + 3.0, self._watchdog)
             w.daemon = True
             w.start()
-        time.sleep(0.05)  # Let the listener bind
         print(f"[ProxyBridge] Listening 127.0.0.1:{self.local_port} -> {self.remote_type} {self.remote_ip}:{self.remote_port}")
         return self.local_port
 
     def _auto_detect_protocol(self):
-        """Probe the remote proxy to determine if it is SOCKS5 or HTTP."""
+        """Find out what the remote proxy really speaks: sellers call a plain HTTP proxy "HTTPS" and mix up SOCKS and HTTP.
+        An answer that worked is remembered for an hour, so the next start of a profile does not ask again."""
+        known = self._SPOKEN.get(self._spoken_key)
+        if known and time.time() - known[2] < 3600:
+            self.remote_type, self.tls, self._from_memory = known[0], known[1], True
+            return
+        self._from_memory = False
+        if self.remote_type == "HTTPS":
+            try:
+                self._tls_wrap(socket.create_connection((self.remote_ip, self.remote_port), timeout=5)).close()
+                self.tls = True
+                return
+            except ssl.SSLCertVerificationError as e:
+                self.tls = True                            # it does speak TLS, with a certificate that is not valid: said when it is used
+                print(f"[ProxyBridge] The proxy's certificate is not valid: {e}")
+                return
+            except (ssl.SSLError, ConnectionResetError, socket.timeout, EOFError):
+                # Not TLS: a plain HTTP proxy that was labelled HTTPS, which is common.  Its login travels unencrypted, as with every HTTP
+                # proxy, and the person is told (diagnostics -> notice).
+                self.stats["notice"] = "This proxy is a plain HTTP proxy, not an HTTPS one: its login is sent unencrypted."
+            except OSError as e:
+                print(f"[ProxyBridge] Protocol detection failed ({e}), using configured: {self.remote_type}")
+                self.tls = True
+                return
+            self.remote_type = "HTTP"
+        if self.remote_type.startswith("SOCKS4"):
+            return
         s = None
         try:
             s = socket.create_connection((self.remote_ip, self.remote_port), timeout=5)
             # Send a SOCKS5 greeting
             s.sendall(b"\x05\x02\x00\x02")
-            s.settimeout(3)
+            s.settimeout(3 if "SOCKS" in self.remote_type else 1.5)      # an HTTP proxy usually waits for more: do not hold up the launch
             resp = s.recv(2)
             if resp and resp[0] == 0x05:
                 # Server answered with SOCKS5 version byte — it's a SOCKS5 proxy
                 if self.remote_type != "SOCKS5":
                     print(f"[ProxyBridge] Auto-detected SOCKS5 (was configured as {self.remote_type})")
                 self.remote_type = "SOCKS5"
-            elif resp and (resp.startswith(b"HTTP") or resp.startswith(b"\r\n") or resp.startswith(b"<!")):
+            elif resp and (resp.startswith(b"HTTP") or resp.startswith(b"HT") or resp.startswith(b"\r\n") or resp.startswith(b"<!")):
                 # Server explicitly responded with HTTP
                 if "SOCKS" in self.remote_type:
                     print(f"[ProxyBridge] Auto-detected HTTP proxy (was configured as {self.remote_type})")
@@ -121,12 +246,87 @@ class ProxyBridge:
                 except OSError:
                     pass
 
+    # ── Remote socket ────────────────────────────────────────────
+
+    def _tls_wrap(self, sock):
+        ctx = ssl.create_default_context()
+        try:
+            return ctx.wrap_socket(sock, server_hostname=self.remote_ip)
+        except Exception:
+            sock.close()
+            raise
+
+    def _open_remote(self):
+        """A connection to the remote proxy (TLS when the proxy speaks TLS), 15 s time limit still set."""
+        try:
+            s = socket.create_connection((self.remote_ip, self.remote_port), timeout=self.connect_timeout)
+        except socket.gaierror:
+            raise UpstreamError("unreachable", f"the proxy's name {self.remote_ip} could not be found")
+        except (socket.timeout, TimeoutError):
+            raise UpstreamError("unreachable", "the proxy did not answer in time")
+        except ConnectionRefusedError:
+            raise UpstreamError("unreachable", "the proxy refused the connection (wrong port, or it is switched off)")
+        except OSError as e:
+            raise UpstreamError("unreachable", f"the proxy could not be reached ({e.strerror or e})")
+        s.settimeout(self.connect_timeout)
+        if self.tls:
+            try:
+                return self._tls_wrap(s)
+            except ssl.SSLCertVerificationError:
+                raise UpstreamError("protocol", "the HTTPS proxy's certificate is not valid, so the login was not sent")
+            except (ssl.SSLError, OSError) as e:
+                raise UpstreamError("protocol", f"no secure connection to the HTTPS proxy ({e})")
+        return s
+
+    # ── Traffic ──────────────────────────────────────────────────
+
+    def _tally(self, down, up):
+        """`down` bytes came from the remote proxy, `up` bytes went to it."""
+        with self._traffic_lock:
+            self.traffic[0] += down
+            self.traffic[1] += up
+            tell = self._meter
+        self._report(tell, down, up)
+
+    @staticmethod
+    def _report(tell, down, up):
+        if tell is None or not (down or up):
+            return
+        try:
+            tell(down, up)
+        except Exception as e:                         # a page must never fail because its bytes could not be counted
+            print(f"[ProxyBridge] The traffic could not be counted: {e}")
+
+    def set_meter(self, tell):
+        """tell(down, up) hears about all traffic, exactly once: at once what was counted so far, then every new piece."""
+        with self._traffic_lock:
+            self._meter = tell
+            down, up = self.traffic
+        self._report(tell, down, up)
+
+    def _say(self, remote, data):
+        """Send something to the remote proxy while the connection is being set up."""
+        remote.sendall(data)
+        self._tally(0, len(data))
+
+    def note_result(self, error=None):
+        """Remember how the last connection through the remote proxy went (shown in the dashboard; never a password)."""
+        if error is None:
+            self.stats["connected"] += 1
+            self._SPOKEN[self._spoken_key] = (self.remote_type, self.tls, time.time())
+            if self.stats["last_error"] and self.stats["last_error"]["kind"] != "target":
+                self.stats["last_error"] = None                     # it works again
+            return
+        self.stats["failed"] += 1
+        self.stats["last_error"] = {"kind": getattr(error, "kind", "unreachable"), "text": str(error)[:200], "at": int(time.time())}
+
     def stop(self):
         self.running = False
-        try:
-            self.server_socket.close()
-        except Exception:
-            pass
+        for step in ('shutdown', 'close'):              # shutdown wakes the thread that waits in accept(), so the port is really closed
+            try:
+                getattr(self.server_socket, step)(*((socket.SHUT_RDWR,) if step == 'shutdown' else ()))
+            except Exception:
+                pass
 
     # ── Accept Loop ──────────────────────────────────────────────
 
@@ -161,6 +361,7 @@ class ProxyBridge:
                     return
 
             raw, presented = self._take_proxy_authorization(raw)
+            body_start = raw.partition(b"\r\n\r\n")[2]
             if self._is_origin_form(raw):
                 self._handle_direct_request(client, raw)
                 return
@@ -182,6 +383,12 @@ class ProxyBridge:
             parts = first_line.split(" ")
             method = parts[0].upper()
 
+            if self.refuse_local:
+                wanted = (self._parse_host_port(parts[1], 443) if method == "CONNECT" else self._parse_url(parts[1]))[0]
+                if is_local_address(wanted):
+                    self._refuse(client, raw, method, wanted)
+                    return
+
             if method == "CONNECT":
                 # HTTPS tunnel:  CONNECT host:port HTTP/1.1
                 target = parts[1]
@@ -192,7 +399,8 @@ class ProxyBridge:
                     client.close()
                     return
                 client.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
-                self._relay(client, remote)
+                remote, early = remote                                    # what the other side already said together with the proxy's answer
+                self._relay(client, remote, to_client=early, to_remote=body_start)
             else:
                 # Plain HTTP request  (GET http://host/path HTTP/1.1)
                 # The bridge relays raw bytes, so one client connection can carry only ONE request: a second request
@@ -208,10 +416,11 @@ class ProxyBridge:
                         client.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
                         client.close()
                         return
+                    remote = remote[0]
                     # Rewrite the request line to use path-only
                     new_first = f"{method} {path} HTTP/1.1\r\n".encode("utf-8")
                     rest = raw.split(b"\r\n", 1)[1]
-                    remote.sendall(new_first + rest)
+                    self._say(remote, new_first + rest)
                 else:
                     # HTTP proxy: forward the full request with the upstream login added
                     remote = self._connect_raw_remote()
@@ -219,9 +428,9 @@ class ProxyBridge:
                         client.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
                         client.close()
                         return
-                    if self.username and self.password:
+                    if self.has_login:
                         raw = self._inject_proxy_auth(raw)
-                    remote.sendall(raw)
+                    self._say(remote, raw)
 
                 self._relay(client, remote)
 
@@ -232,84 +441,130 @@ class ProxyBridge:
             except Exception:
                 pass
 
+    def _refuse(self, client, raw, method, host):
+        """An address of this PC or network (see refuse_local).  A script gets what it would get from a closed port, nothing it could tell apart from that; a person who typed
+        the address, and only a page that is being opened, gets the reason."""
+        self.stats["refused"] = (f"A page asked for {host[:80]}, an address of this PC or of a private network, and did not get it. "
+                                 "If this profile is meant to use a private network, allow it in the profile (step Network).")
+        if method == "GET" and b"\r\nupgrade-insecure-requests: 1" in raw.partition(b"\r\n\r\n")[0].lower():
+            page = (REFUSED_PAGE % html.escape(host[:200])).encode("utf-8")
+            client.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n"
+                           b"Content-Length: " + str(len(page)).encode() + b"\r\n\r\n" + page)
+        elif method == "CONNECT":
+            client.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+        client.close()
+
     # ── Remote Connection ────────────────────────────────────────
 
+    def open_through(self, target_host, target_port):
+        """One connection to target_host:target_port through the remote proxy: (socket, bytes already received).  Raises UpstreamError."""
+        if self.remote_type.startswith("SOCKS4"):
+            return self._connect_via_socks4(target_host, target_port)
+        if "SOCKS" in self.remote_type:
+            return self._connect_via_socks5(target_host, target_port)
+        return self._connect_via_http_proxy(target_host, target_port)
+
     def _connect_through_remote(self, target_host, target_port):
-        """Connect to target_host:target_port through the remote proxy."""
+        """open_through for the browser: remembers how it went; None when it failed."""
         try:
-            if "SOCKS" in self.remote_type:
-                return self._connect_via_socks5(target_host, target_port)
-            else:
-                return self._connect_via_http_proxy(target_host, target_port)
+            try:
+                out = self.open_through(target_host, target_port)
+            except UpstreamError as e:
+                if e.kind != "protocol" or not self._from_memory:
+                    raise
+                self._SPOKEN.pop(self._spoken_key, None)               # it speaks something else now: ask again, once
+                self.remote_type, self.tls = self._spoken_key[0], False
+                self._auto_detect_protocol()
+                out = self.open_through(target_host, target_port)
+            self.note_result()
+            return out
         except Exception as e:
+            self.note_result(e)
             print(f"[ProxyBridge] Remote connection error: {e}")
             return None
 
     def _connect_raw_remote(self):
-        """Raw TCP connection to the remote proxy (for forwarding)."""
+        """Connection to the remote proxy itself (for forwarding plain http:// requests)."""
         try:
-            s = socket.create_connection((self.remote_ip, self.remote_port), timeout=15)
-            if sys.platform == 'win32':
-                try:
-                    s.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, 64)
-                except Exception:
-                    pass
+            s = self._open_remote()
+            self.note_result()
             return s
         except Exception as e:
+            self.note_result(e)
             print(f"[ProxyBridge] Raw connect error: {e}")
             return None
+
+    # ── SOCKS4 / SOCKS4a ─────────────────────────────────────────
+
+    def _connect_via_socks4(self, target_host, target_port):
+        """SOCKS4a: a host name goes to the proxy as a name (never looked up here).  SOCKS4 has no password, only a user id."""
+        s = self._open_remote()
+        try:
+            host = target_host.strip("[]")
+            try:
+                addr, name = socket.inet_pton(socket.AF_INET, host), b""
+            except OSError:
+                if ":" in host:
+                    raise UpstreamError("target", "a SOCKS4 proxy cannot reach IPv6 addresses")
+                addr = b"\x00\x00\x00\x01"
+                name = (host.encode("idna") if not host.isascii() else host.encode("ascii")) + b"\x00"
+            self._say(s, b"\x04\x01" + struct.pack("!H", target_port) + addr + self.username.encode("utf-8") + b"\x00" + name)
+            resp = self._recv_exact(s, 8)
+            if resp is None or resp[0] != 0x00:
+                raise UpstreamError("protocol", "the proxy does not speak SOCKS4")
+            if resp[1] != 0x5A:
+                raise UpstreamError("login" if resp[1] in (0x5C, 0x5D) else "target", f"the SOCKS4 proxy refused the connection (code {resp[1]:#x})")
+        except (socket.timeout, TimeoutError):
+            s.close()
+            raise UpstreamError("silent", "the proxy accepts the connection but does not answer")
+        except ConnectionError:
+            s.close()
+            raise UpstreamError("protocol", "the proxy hung up while the connection was being set up")
+        except Exception:
+            s.close()
+            raise
+        s.settimeout(None)
+        return s, b""
 
     # ── SOCKS5 ───────────────────────────────────────────────────
 
     def _connect_via_socks5(self, target_host, target_port):
         """Full SOCKS5 connection with auth + CONNECT to target."""
-        s = socket.create_connection((self.remote_ip, self.remote_port), timeout=15)
-        if sys.platform == 'win32':
-            try:
-                s.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, 64)
-            except Exception:
-                pass
-        s.settimeout(15)
-
-        # Step 1: Greeting — offer auth methods
-        if self.username and self.password:
-            s.sendall(b"\x05\x02\x00\x02")   # NO_AUTH + USER_PASS
-        else:
-            s.sendall(b"\x05\x01\x00")        # NO_AUTH only
-
-        resp = self._recv_exact(s, 2)
-        if resp is None or resp[0] != 0x05:
-            s.close()
-            raise Exception("SOCKS5 greeting failed: no response")
-
-        chosen_method = resp[1]
-
-        # Step 2: Authenticate if server chose USERNAME/PASSWORD (0x02)
-        if chosen_method == 0x02:
-            if not (self.username and self.password):
-                s.close()
-                raise Exception("SOCKS5 server requires auth but no credentials provided")
-            user_bytes = self.username.encode("utf-8")
-            pass_bytes = self.password.encode("utf-8")
-            auth_msg = bytes([0x01, len(user_bytes)]) + user_bytes + bytes([len(pass_bytes)]) + pass_bytes
-            s.sendall(auth_msg)
-            auth_resp = self._recv_exact(s, 2)
-            if auth_resp is None or auth_resp[1] != 0x00:
-                s.close()
-                raise Exception("SOCKS5 authentication rejected")
-        elif chosen_method == 0xFF:
-            s.close()
-            raise Exception("SOCKS5 server rejected all auth methods")
-
-        # Step 3: CONNECT request
+        s = self._open_remote()
         try:
+            # Step 1: Greeting — offer auth methods
+            self._say(s, b"\x05\x02\x00\x02" if self.has_login else b"\x05\x01\x00")      # NO_AUTH (+ USER_PASS)
+            resp = self._recv_exact(s, 2)
+            if resp is None or resp[0] != 0x05:
+                raise UpstreamError("protocol", "the proxy does not answer like a SOCKS5 proxy (greeting failed)")
+
+            # Step 2: Authenticate if server chose USERNAME/PASSWORD (0x02)
+            if resp[1] == 0x02:
+                if not self.has_login:
+                    raise UpstreamError("login", "the proxy wants a user name and password, and none is saved")
+                user_bytes, pass_bytes = self.username.encode("utf-8"), self.password.encode("utf-8")
+                if len(user_bytes) > 255 or len(pass_bytes) > 255:
+                    raise UpstreamError("login", "the proxy login is longer than SOCKS5 allows (255 characters)")
+                self._say(s, bytes([0x01, len(user_bytes)]) + user_bytes + bytes([len(pass_bytes)]) + pass_bytes)
+                auth_resp = self._recv_exact(s, 2)
+                if auth_resp is None or auth_resp[1] != 0x00:
+                    raise UpstreamError("login", "the proxy refused the user name or password (SOCKS5 authentication rejected)")
+            elif resp[1] == 0xFF:
+                raise UpstreamError("login", "the proxy refused every way of logging in" + ("" if self.has_login else " (it probably needs a user name and password)"))
+
+            # Step 3: CONNECT request
             self._socks5_connect(s, target_host, target_port)
+        except (socket.timeout, TimeoutError):
+            s.close()
+            raise UpstreamError("silent", "the proxy accepts the connection but does not answer")
+        except ConnectionError:
+            s.close()
+            raise UpstreamError("protocol", "the proxy hung up while the connection was being set up")
         except Exception:
             s.close()
             raise
-
         s.settimeout(None)
-        return s
+        return s, b""
 
     def _socks5_connect(self, s, host, port):
         """Send SOCKS5 CONNECT command for host:port. Returns True on success."""
@@ -330,12 +585,12 @@ class ProxyBridge:
                     raise Exception("SOCKS5: host name is empty or too long")
                 req = b"\x05\x01\x00\x03" + bytes([len(host_bytes)]) + host_bytes + struct.pack("!H", port)
 
-        s.sendall(req)
+        self._say(s, req)
 
         # Read response: at least 4 bytes header
         resp = self._recv_exact(s, 4)
         if resp is None or resp[0] != 0x05:
-            raise Exception("SOCKS5 CONNECT: invalid response")
+            raise UpstreamError("target", "SOCKS5 CONNECT: the proxy closed the connection")
         if resp[1] != 0x00:
             error_codes = {
                 1: "general failure", 2: "connection not allowed",
@@ -344,7 +599,7 @@ class ProxyBridge:
                 7: "command not supported", 8: "address type not supported"
             }
             msg = error_codes.get(resp[1], f"unknown error {resp[1]}")
-            raise Exception(f"SOCKS5 CONNECT failed: {msg}")
+            raise UpstreamError("target", f"SOCKS5 CONNECT failed: {msg}")
 
         # Consume the rest of the response (bound address)
         atyp = resp[3]
@@ -362,87 +617,149 @@ class ProxyBridge:
     # ── HTTP Proxy ───────────────────────────────────────────────
 
     def _connect_via_http_proxy(self, target_host, target_port):
-        """HTTP CONNECT tunnel through an HTTP proxy with optional auth."""
-        s = socket.create_connection((self.remote_ip, self.remote_port), timeout=15)
-        if sys.platform == 'win32':
-            try:
-                s.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, 64)
-            except Exception:
-                pass
-        s.settimeout(15)
+        """HTTP CONNECT tunnel through an HTTP(S) proxy with optional auth."""
+        s = self._open_remote()
+        try:
+            shown = f"[{target_host}]" if ":" in target_host and not target_host.startswith("[") else target_host
+            connect_req = f"CONNECT {shown}:{target_port} HTTP/1.1\r\nHost: {shown}:{target_port}\r\n"
+            if self.has_login:
+                creds = base64.b64encode(f"{self.username}:{self.password}".encode("utf-8")).decode("utf-8")
+                connect_req += f"Proxy-Authorization: Basic {creds}\r\n"
+            self._say(s, (connect_req + "\r\n").encode("utf-8"))
 
-        shown = f"[{target_host}]" if ":" in target_host and not target_host.startswith("[") else target_host
-        connect_req = f"CONNECT {shown}:{target_port} HTTP/1.1\r\nHost: {shown}:{target_port}\r\n"
-        if self.username and self.password:
-            creds = base64.b64encode(f"{self.username}:{self.password}".encode("utf-8")).decode("utf-8")
-            connect_req += f"Proxy-Authorization: Basic {creds}\r\n"
-        connect_req += "\r\n"
-
-        s.sendall(connect_req.encode("utf-8"))
-
-        # Read the HTTP response
-        response = b""
-        while b"\r\n\r\n" not in response:
-            chunk = s.recv(4096)
-            if not chunk:
-                s.close()
-                raise Exception("HTTP proxy: connection closed during CONNECT")
-            response += chunk
-
-        status_line = response.split(b"\r\n")[0].decode("utf-8", errors="replace")
-        status_parts = status_line.split()
-        if len(status_parts) < 2 or not status_parts[1].startswith("2"):
+            response = b""
+            while b"\r\n\r\n" not in response:
+                chunk = s.recv(4096)
+                if not chunk:
+                    raise UpstreamError("protocol", "HTTP proxy: connection closed during CONNECT")
+                self._tally(len(chunk), 0)
+                response += chunk
+                if len(response) > 65536:
+                    raise UpstreamError("protocol", "HTTP proxy: endless answer to CONNECT")
+            head, _, early = response.partition(b"\r\n\r\n")
+            status_line = head.split(b"\r\n")[0].decode("utf-8", errors="replace")
+            status_parts = status_line.split()
+            if len(status_parts) < 2 or not status_parts[0].upper().startswith("HTTP/"):
+                raise UpstreamError("protocol", "the proxy does not answer like an HTTP proxy")
+            if not status_parts[1].startswith("2"):
+                code = status_parts[1]
+                if code == "407":
+                    raise UpstreamError("login", "the proxy refused the user name or password (HTTP 407)" if self.has_login
+                                        else "the proxy wants a user name and password (HTTP 407)")
+                if code in ("402", "403", "429"):
+                    raise UpstreamError("login", f"the proxy refused to connect (HTTP {code}): often an expired plan, a used-up quota or an address that is not allowed")
+                raise UpstreamError("target", f"HTTP proxy CONNECT rejected: {status_line[:120]}")
+        except (socket.timeout, TimeoutError):
             s.close()
-            raise Exception(f"HTTP proxy CONNECT rejected: {status_line}")
-
+            raise UpstreamError("silent", "the proxy accepts the connection but does not answer")
+        except ConnectionError:
+            s.close()
+            raise UpstreamError("protocol", "the proxy hung up while the connection was being set up")
+        except Exception:
+            s.close()
+            raise
         s.settimeout(None)
-        return s
+        return s, early
 
     # ── Helpers ──────────────────────────────────────────────────
 
     def _recv_exact(self, s, n):
-        """Receive exactly n bytes from socket s."""
+        """Receive exactly n bytes from the remote proxy (while the connection is being set up)."""
         buf = b""
         while len(buf) < n:
             chunk = s.recv(n - len(buf))
             if not chunk:
                 return None
+            self._tally(len(chunk), 0)
             buf += chunk
         return buf
 
-    def _relay(self, s1, s2):
-        """High-throughput bidirectional data relay with TCP_NODELAY and optimized buffer sizes."""
-        sockets = [s1, s2]
-        for s in sockets:
-            try:
-                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 262144)
-                s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 262144)
-            except Exception:
-                pass
+    HALF_CLOSED_WAIT = 20.0        # seconds without a byte after one side has finished sending
+    RELAY_BUFFER = 512 * 1024      # per direction; a slow side only stops the side that fills it
 
+    def _relay(self, client, remote, to_client=b"", to_remote=b""):
+        """Copy both directions until both sides are done.  Each direction has its own buffer, so a slow upload does not hold up the
+        download on the same connection, and a side that has finished sending can still receive the rest."""
+        peer = {client: remote, remote: client}
+        out = {client: bytearray(to_client), remote: bytearray(to_remote)}       # waiting to be written TO that socket
+        finished, shut, watched = set(), set(), {}
+        down = up = 0                          # counted here, told in larger pieces: a video stream passes this loop thousands of times
+        told = time.time()
+        sel = selectors.DefaultSelector()
         try:
+            for s in (client, remote):
+                s.setblocking(False)
+                try:
+                    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 262144)
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 262144)
+                except OSError:
+                    pass
+            last = time.time()
             while self.running:
-                readable, _, errored = select.select(sockets, [], sockets, 5.0)
-                if errored:
-                    break
-                for s in readable:
-                    other = s2 if s is s1 else s1
-                    data = s.recv(131072)
-                    if not data:
-                        return
-                    other.sendall(data)
-        except Exception:
+                if down + up > 262144 or ((down or up) and time.time() - told > 2.0):
+                    self._tally(down, up)
+                    down, up, told = 0, 0, time.time()
+                for s in (client, remote):
+                    if peer[s] in finished and not out[s] and s not in shut:
+                        shut.add(s)
+                        if not isinstance(s, ssl.SSLSocket):
+                            try:
+                                s.shutdown(socket.SHUT_WR)
+                            except OSError:
+                                pass
+                    want = (selectors.EVENT_READ if s not in finished and len(out[peer[s]]) < self.RELAY_BUFFER else 0) | (selectors.EVENT_WRITE if out[s] else 0)
+                    if want != watched.get(s, 0):
+                        if not watched.get(s, 0):
+                            sel.register(s, want)
+                        elif not want:
+                            sel.unregister(s)
+                        else:
+                            sel.modify(s, want)
+                        watched[s] = want
+                if len(finished) == 2 and not out[client] and not out[remote]:
+                    return
+                if not watched[client] and not watched[remote]:
+                    return
+                if finished and time.time() - last > self.HALF_CLOSED_WAIT:
+                    return
+                for key, mask in sel.select(1.0 if finished else 5.0):
+                    s = key.fileobj
+                    if mask & selectors.EVENT_WRITE and out[s]:
+                        try:
+                            sent = s.send(out[s])
+                            del out[s][:sent]
+                            if s is remote:
+                                up += sent
+                            last = time.time()
+                        except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                            pass
+                    if mask & selectors.EVENT_READ:
+                        try:
+                            while True:
+                                data = s.recv(131072)
+                                if not data:
+                                    finished.add(s)
+                                    break
+                                out[peer[s]] += data
+                                if s is remote:
+                                    down += len(data)
+                                last = time.time()
+                                if not (isinstance(s, ssl.SSLSocket) and s.pending()):       # TLS may hold more than the socket shows
+                                    break
+                        except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                            pass
+        except (OSError, ValueError, KeyError):
             pass
         finally:
-            try:
-                s1.close()
-            except Exception:
-                pass
-            try:
-                s2.close()
-            except Exception:
-                pass
+            if down or up:
+                self._tally(down, up)
+            sel.close()
+            for s in (client, remote):
+                try:
+                    s.close()
+                except OSError:
+                    pass
 
     # ── Extension check-in (see READY_PATH) ──────────────────────
 
@@ -559,6 +876,8 @@ class ProxyBridge:
                 "readyVia": self.stats["ready_via"],
                 "challenged": self.stats["challenged"], "authenticated": self.stats["authenticated"],
                 "heldForExtension": self.stats["waited"], "authEnabled": bool(self.auth_token),
+                "connected": self.stats["connected"], "failed": self.stats["failed"], "lastError": self.stats["last_error"], "notice": " ".join(n for n in (self.stats["notice"], self.stats["refused"]) if n),
+                "traffic": list(self.traffic),
                 "hostsNeverAnswered": never}
 
     @staticmethod
@@ -642,8 +961,8 @@ class ProxyBridge:
         return host, port, path
 
 
-def start_local_proxy_tunnel(ptype, ip, port, username="", password="", auth_token=""):
+def start_local_proxy_tunnel(ptype, ip, port, username="", password="", auth_token="", private_network=False):
     """Start a local HTTP proxy bridge and return (bridge, local_port)."""
-    bridge = ProxyBridge(ptype, ip, int(port), username, password, auth_token)
+    bridge = ProxyBridge(ptype, ip, int(port), username, password, auth_token, private_network=private_network)
     local_port = bridge.start()
     return bridge, local_port

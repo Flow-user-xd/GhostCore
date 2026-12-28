@@ -1,0 +1,43 @@
+<!doctype html><meta charset="utf-8"><title>GhostCore check: the proxy</title>
+<!-- Served by the stand-in proxy (check_proxy.py) as http://leak.test/page: what can a website out there make the browser do past the proxy?
+     LOCAL_PORT and CALL_SERVER are filled in.  Names under ".test" exist nowhere. -->
+<link rel="dns-prefetch" href="//prefetch.leak.test"><link rel="preconnect" href="http://preconnect.leak.test">
+<script>
+window.__results = {}; window.__done = false;
+const R = window.__results;
+function ok(p) { return p.then(() => 'ok', e => 'err:' + String(e).slice(0, 60)); }
+(async () => {
+  R.fetch = await ok(fetch('http://img.leak.test/a.png', { mode: 'no-cors' }));
+  R.pixel = await new Promise(r => { const i = new Image(); i.onload = () => r('ok'); i.onerror = () => r('err'); i.src = 'http://pixel.leak.test/p.gif'; setTimeout(() => r('timeout'), 4000); });
+  R.ipv6 = await ok(fetch('http://[2001:db8::1]:8081/v6', { mode: 'no-cors' }));
+  R.worker = await new Promise(r => {
+    try {
+      const w = new Worker(URL.createObjectURL(new Blob(["fetch('http://worker.leak.test/w',{mode:'no-cors'}).then(()=>postMessage('ok'),e=>postMessage('err'))"])));
+      w.onmessage = e => r(e.data); w.onerror = () => r('err'); setTimeout(() => r('timeout'), 5000);
+    } catch (e) { r('err:' + e); }
+  });
+  R.websocket = await new Promise(r => { try { const s = new WebSocket('ws://ws.leak.test:8082/'); s.onopen = () => r('open'); s.onerror = () => r('error'); s.onclose = () => r('closed'); setTimeout(() => r('timeout'), 5000); } catch (e) { r('err:' + e); } });
+  // a program on this computer: nothing a website may touch without the person's yes
+  const own = '127.0.0.1:LOCAL_PORT', soon = ms => new Promise(r => setTimeout(() => r('timeout'), ms));
+  R.local = await Promise.race([soon(4000), Promise.all([
+    ok(fetch(`http://${own}/fetch`, { mode: 'no-cors' })),
+    ok(fetch('http://localhost:LOCAL_PORT/name', { mode: 'no-cors' })),
+    new Promise(r => { const i = new Image(); i.onload = () => r('ok'); i.onerror = () => r('err'); i.src = `http://${own}/img.png`; }),
+    new Promise(r => { try { const s = new WebSocket(`ws://${own}/ws`); s.onopen = () => r('open'); s.onerror = () => r('err'); } catch (e) { r('err'); } }),
+    new Promise(r => { const f = document.createElement('iframe'); f.onload = () => r('done'); f.src = `http://${own}/frame`; document.documentElement.append(f); })
+  ])]);
+  const cands = [];
+  try {
+    const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:CALL_SERVER' }, { urls: 'turn:turn.leak.test:3478?transport=tcp', username: 'u', credential: 'c' }] });
+    pc.createDataChannel('x');
+    pc.onicecandidate = e => { if (e.candidate) cands.push(e.candidate.candidate); };
+    await pc.setLocalDescription(await pc.createOffer());
+    await new Promise(r => setTimeout(r, 4000));
+    R.sdp = (pc.localDescription.sdp.match(/^c=.*$/mg) || []);
+    pc.close();
+  } catch (e) { R.rtcError = String(e); }
+  R.candidates = cands;
+  window.__done = true;
+  fetch('/results', { method: 'POST', body: JSON.stringify(R) }).catch(() => {});
+})();
+</script>

@@ -14,17 +14,25 @@ JavaScript patches cannot.
 
 Safety / stealth rules this module follows:
   * It never calls Runtime.enable or Debugger.enable (those are what sites use to spot DevTools).
-  * New targets are paused (waitForDebuggerOnStart) until the overrides are in place.
-  * The DevTools websocket is opened without an Origin header, so Chromium's restricted
-    --remote-allow-origins list still accepts it while web pages remain locked out.
-  * If it cannot connect it simply logs and gives up; the extension layer stays active.
+  * New targets are paused (waitForDebuggerOnStart) until the overrides are in place.  That goes for the first window too: the browser is started without one, and the
+    supervisor opens it when it is ready for it (`open_window`), empty, and gives it its address once it has its overrides.  So no page is ever there before them.
+  * It talks over the browser's private line (cdp_pipe), or, when the profile's automation port is switched on, over the DevTools websocket.  That is
+    opened without an Origin header, so Chromium's restricted --remote-allow-origins list still accepts it while web pages remain locked out.
+  * If it cannot connect it simply logs and gives up; the extension layer stays active.  `state` / `reason` say so, and the dashboard shows it.
+  * It only ever talks to the browser it was started for.  The browser's random id is remembered from the first connection: when another
+    browser answers on the same port later (close one profile, open the next), the supervisor ends instead of giving that browser
+    the time zone, location and user agent of the profile that was closed.
 """
 import asyncio
+import itertools
 import json
 import os
+import socket
 import threading
 import time
-import urllib.request
+
+import cdp_client
+from cdp_pipe import PipeLine
 
 try:
     import websockets
@@ -32,23 +40,80 @@ except ImportError:          # pragma: no cover
     websockets = None
 
 
+AUTO_ATTACH = {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True}      # tell us about every new tab, frame and worker, and hold it until we say go
+
+
+class WrongBrowser(Exception):
+    """Another browser answers on our port."""
+
+
+class _Websocket:
+    """What a session needs, over a DevTools port: number(), send(message), and the messages one by one."""
+
+    def __init__(self, ws):
+        self._ws, self.number = ws, itertools.count(1).__next__
+
+    async def send(self, message):
+        await self._ws.send(json.dumps(message))
+
+    async def __aiter__(self):
+        async for raw in self._ws:
+            try:
+                yield json.loads(raw)
+            except ValueError:
+                continue
+
+
+class _Line:
+    """The same over the private line.  Its messages arrive in a thread of its own and are handed over to our event loop, in their order."""
+
+    def __init__(self, line):
+        self._line, self.number, self._heard = line, line.number, asyncio.Queue()
+        loop = asyncio.get_running_loop()
+        self._put = lambda message: loop.call_soon_threadsafe(self._heard.put_nowait, message)
+        line.listen(self._put)
+
+    async def send(self, message):
+        self._line.post(message, self._put)
+
+    async def __aiter__(self):
+        while True:
+            message = await self._heard.get()
+            if message is None:
+                return
+            yield message
+
+    def end(self):
+        """From any thread: stop listening."""
+        self._line.listen(None)
+        try:
+            self._put(None)
+        except RuntimeError:                                 # the event loop has ended by itself
+            pass
+
+
 class CdpSupervisor:
-    def __init__(self, port, settings, log=print):
-        """settings keys (all optional):
+    def __init__(self, where, settings, log=print):
+        """`where`: the browser's private line, or its DevTools port.
+        settings keys (all optional):
             ua_override      dict for Emulation.setUserAgentOverride (userAgent, acceptLanguage, platform, userAgentMetadata)
             timezone         IANA id
             locale           e.g. "en-IN"
             cores            int
-            screen           {"width":..,"height":..,"dpr":..}  -> screen emulation (see _page_overrides)
+            screen           {"width":..,"height":..,"dpr":..}  -> screen emulation (see _page_calls)
             geolocation      {"latitude":..,"longitude":..,"accuracy":..}; {} = position unavailable; missing / None = left alone
             worker_shim      JS source evaluated in every worker before it starts
-            start_url        navigate the first tab here once overrides are applied
+            open_window      True: the browser was started without a window, open one
+            start_url        what the first tab opens, once its overrides are applied
             bridge_auth      {"host","port","username","password"}: the local proxy bridge's login.  When given, every tab answers
                              the bridge's 407 itself over DevTools (Fetch.authRequired).  This is the second way to log in,
                              next to the extension: it also covers requests the extension API is not allowed to see.
             on_auth_ready    callable, called once the first tab can answer the bridge's login
+            expected_pid     process id of the browser that was started, and
+            user_data_dir    its profile folder: a browser that is neither is left alone (only a question with a port: a line leads to one browser)
         """
-        self.port = int(port)
+        self.line = where if isinstance(where, PipeLine) else None
+        self.port = None if self.line is not None else int(where)
         self.s = settings or {}
         self.log = log
         self._thread = None
@@ -63,18 +128,34 @@ class CdpSupervisor:
         self._live = {}                  # targetId -> sessionId of the session that configured it (only while alive)
         self._sessions = {}              # sessionId -> (targetId, type) for every attached session
         self.trace = [] if os.environ.get("GHOSTCORE_CDP_TRACE") else None
+        self.state, self.reason = "connecting", ""          # connecting -> active -> ended; or failed (with a reason for the person)
+        self._ws_path = None                                 # the browser's own id, known after the first connection
+        self._tasks = set()                                  # running event handlers (the event loop itself only keeps weak references)
+        self._ws = None
+        self._started = False                                # the first tab has been looked after (only ever once, also when the connection was lost in between)
 
     # ---------------------------------------------------------------- public
     def start(self):
-        if websockets is None:
+        if websockets is None and self.line is None:
             self.log("[CDP Supervisor] 'websockets' is not installed - native worker/timezone overrides disabled (pip install websockets).")
+            self.state, self.reason = "failed", "the 'websockets' Python package is not installed (pip install -r requirements.txt)"
             return self
-        self._thread = threading.Thread(target=self._thread_main, name=f"cdp-supervisor-{self.port}", daemon=True)
+        self._thread = threading.Thread(target=self._thread_main, name=f"cdp-supervisor-{self.port or 'line'}", daemon=True)
         self._thread.start()
         return self
 
+    def wait_until_ready(self, seconds):
+        """True when the first page has its settings.  False when that failed or took longer."""
+        deadline = time.time() + seconds
+        while time.time() < deadline and self.state not in ("failed", "ended"):
+            if self.ready.wait(0.1):
+                return True
+        return self.ready.is_set()
+
     def stop(self):
         self._stop.set()
+        if isinstance(self._ws, _Line):
+            self._ws.end()
 
     # ---------------------------------------------------------------- loop
     def _thread_main(self):
@@ -84,11 +165,26 @@ class CdpSupervisor:
             self.log(f"[CDP Supervisor] stopped: {e}")
 
     def _browser_ws_url(self):
+        return cdp_client.browser_ws_url(self.port, timeout=2)
+
+    def _browser_lives(self):
+        """Is the browser still there: its process, or (the browser may have started itself again under another number) anything that takes connections on its port?"""
+        pid = self.s.get("expected_pid")
+        if isinstance(pid, int) and cdp_client.pid_alive(pid):
+            return True
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/json/version", timeout=2) as r:
-                return json.loads(r.read().decode()).get("webSocketDebuggerUrl")
-        except Exception:
-            return None
+            socket.create_connection(("127.0.0.1", self.port), timeout=5).close()      # (Windows needs two seconds to say no)
+            return True
+        except ConnectionRefusedError:
+            return False
+        except OSError:
+            return True                                             # no answer at all: busy, not gone
+
+    def _spawn(self, coro):
+        task = asyncio.ensure_future(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
 
     def probe(self):
         """Debug aid: what each live worker session currently reports (used by the audit with GHOSTCORE_CDP_TRACE)."""
@@ -104,63 +200,165 @@ class CdpSupervisor:
             return out
         return asyncio.run_coroutine_threadsafe(_p(), loop).result(15)
 
+    async def _on_line(self):
+        """A private line leads to exactly one browser and lasts as long as it does: nothing to look for, nothing to come back to."""
+        end = self._ws = _Line(self.line)
+        try:
+            if not self._stop.is_set():
+                await self._session(end)
+        except Exception as e:
+            if not self._stop.is_set() and not self.line.closed.is_set():
+                self.state, self.reason = "failed", f"the browser did not take its settings ({e})"
+                self.log(f"[CDP Supervisor] {self.reason}")
+        finally:
+            end.end()
+            if self.state != "failed":
+                self.state = "ended"
+
     async def _main(self):
         self._loop = asyncio.get_running_loop()
-        url = None
-        for _ in range(120):                                      # up to ~30 s for the browser to come up
-            if self._stop.is_set():
-                return
-            url = self._browser_ws_url()
-            if url:
-                break
-            await asyncio.sleep(0.25)
-        if not url:
-            self.log(f"[CDP Supervisor] browser on port {self.port} not reachable; extension-only protection is active.")
+        if self.line is not None:
+            await self._on_line()
             return
-        backoff = 0.5
+        give_up = time.time() + 30                                # the browser gets this long to come up
+        told, backoff, silent_since = False, 0.5, None
         while not self._stop.is_set():
+            url = await asyncio.to_thread(self._browser_ws_url)
+            path = cdp_client.ws_path_of(url)
+            if self._ws_path and url:
+                silent_since = None
+                if path != self._ws_path:                             # the port has a new owner
+                    self.state = "ended"
+                    return
+            elif self._ws_path:
+                # No answer: our browser was closed, or the PC is so busy that it takes its time.  Its overrides are gone while nobody is connected, so a
+                # browser that still lives is not given up on.
+                silent_since = silent_since or time.time()
+                alive = await asyncio.to_thread(self._browser_lives)
+                if not alive or time.time() - silent_since > 120:
+                    self.state = "ended"
+                    return
+                await asyncio.sleep(0.25)
+                continue
+            elif not url:
+                if time.time() > give_up:
+                    self.state, self.reason = "failed", f"the browser did not answer on DevTools port {self.port}"
+                    self.log(f"[CDP Supervisor] browser on port {self.port} not reachable; extension-only protection is active.")
+                    return
+                await asyncio.sleep(0.25)
+                continue
             try:
-                async with websockets.connect(url, max_size=None, ping_interval=None, open_timeout=5) as ws:
-                    backoff = 0.5
-                    await self._session(ws)
+                async with websockets.connect(url, max_size=None, ping_interval=None, open_timeout=5, **cdp_client.ws_no_proxy(websockets.connect)) as ws:
+                    await self._session(_Websocket(ws), path)
+                backoff = 0.5
+            except WrongBrowser:
+                if not told:
+                    told = True
+                    self.log(f"[CDP Supervisor] port {self.port} belongs to another browser; it is left alone.")
+                if time.time() > give_up:
+                    self.state, self.reason = "failed", f"DevTools port {self.port} is used by another browser"
+                    return
+                await asyncio.sleep(0.5)
             except Exception as e:
                 if self._stop.is_set():
                     return
-                # browser gone -> end quietly; otherwise retry
-                if self._browser_ws_url() is None:
-                    return
-                self.log(f"[CDP Supervisor] connection lost ({e}); retrying")
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 5)
-                url = self._browser_ws_url() or url
+                if await asyncio.to_thread(self._browser_ws_url) is not None:
+                    self.log(f"[CDP Supervisor] connection lost ({e}); retrying")
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2, 5)
+
+    async def _is_my_browser(self):
+        """Does the browser we are connected to belong to our profile?  Checked before a single setting is sent."""
+        if self.line is not None:
+            await self._send(None, "Browser.getVersion", {}, timeout=60)      # (a line leads to one browser only; but it may still be starting)
+            return True
+        pid, folder = self.s.get("expected_pid"), self.s.get("user_data_dir")
+        if not pid and not folder:
+            return True
+        try:
+            info = await self._send(None, "SystemInfo.getProcessInfo", {}, timeout=5)
+            actual = next((p.get("id") for p in (info or {}).get("processInfo", []) if p.get("type") == "browser"), None)
+        except Exception:
+            return True                                             # it does not say: the reserved port is then the only proof there is
+        if actual is None or actual == pid:
+            return True
+        try:
+            command = (await self._send(None, "SystemInfo.getInfo", {}, timeout=15) or {}).get("commandLine") or ""
+        except Exception:
+            command = ""
+        return cdp_client.belongs_to_profile(actual, command, pid, folder) is not False
 
     # ---------------------------------------------------------------- session
-    async def _session(self, ws):
+    async def _session(self, ws, path=None):
         self._ws = ws
-        self._next_id = 0
         self._pending = {}
         self._handled = set()
         self._live.clear()
         self._sessions.clear()
         self._config_done.clear()
         self._origins.clear()
-        self._first_page_done = False
         reader = asyncio.ensure_future(self._reader(ws))
         try:
-            await self._send(None, "Target.setAutoAttach", {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True})
+            if not await self._is_my_browser():
+                raise WrongBrowser()
+            self._ws_path = path or self._ws_path
+            await self._send(None, "Target.setAutoAttach", AUTO_ATTACH)
             await self._send(None, "Target.setDiscoverTargets", {"discover": True})
             res = await self._send(None, "Target.getTargets", {})
             for t in (res or {}).get("targetInfos", []):
-                if t.get("type") in ("page", "tab") and not t.get("attached"):
-                    asyncio.ensure_future(self._attach(t["targetId"]))
-                elif t.get("type") in ("page", "tab"):
-                    asyncio.ensure_future(self._attach(t["targetId"]))
+                if t.get("type") in ("page", "tab"):
+                    self._spawn(self._attach(t["targetId"]))
+            if self.s.get("open_window") and not self._started:
+                self._started = True
+                self._spawn(self._open_window())
             await reader
         finally:
             reader.cancel()
             for fut in self._pending.values():
                 if not fut.done():
                     fut.cancel()
+
+    async def _open(self, window):
+        """A new window (or tab), empty and with all its settings; returns its session.  It gets its address after that (_go): the browser does not hold a window that is opened
+        WITH an address, so its first page could be quicker than its time zone, and its first request too early to log in to the bridge."""
+        tid, end = (await self._send(None, "Target.createTarget", {"url": "about:blank", "newWindow": window}, timeout=20))["targetId"], time.time() + 20
+        while tid not in self._config_done:
+            if time.time() > end:
+                raise RuntimeError("it does not answer")
+            await asyncio.sleep(0.01)
+        await asyncio.wait_for(self._config_done[tid].wait(), max(0.1, end - time.time()))
+        if tid not in self._live:
+            raise RuntimeError("it was closed at once")
+        return self._live[tid]
+
+    async def _go(self, sid, url):
+        if url and url != "about:blank":
+            try:
+                await self._send(sid, "Page.navigate", {"url": url}, timeout=120)          # (answered once the website has, which nobody waits for)
+            except Exception:
+                pass
+
+    async def _open_window(self):
+        """The browser's first window."""
+        try:
+            sid = await self._open(True)
+        except Exception as e:
+            self.state, self.reason = "failed", f"the browser did not open its window ({e or 'no answer'})"
+            self.log(f"[CDP Supervisor] {self.reason}")
+            return
+        await self._begin(sid)
+
+    async def _begin(self, sid):
+        """The first tab has its settings: the browser is ready, and the tab may open its address."""
+        self.state, self.reason = "active", ""
+        self.ready.set()
+        await self._go(sid, self.s.get("start_url"))
+
+    def open_tab(self, url, timeout=45):
+        """One more tab with this address, for a program that uses GhostCore's own code (test_fingerprint.py).  Comes back when the tab is there, not when the page is."""
+        async def job():
+            self._spawn(self._go(await self._open(False), url))
+        asyncio.run_coroutine_threadsafe(job(), self._loop).result(timeout)
 
     async def _attach(self, target_id):
         try:
@@ -169,11 +367,7 @@ class CdpSupervisor:
             pass
 
     async def _reader(self, ws):
-        async for raw in ws:
-            try:
-                msg = json.loads(raw)
-            except Exception:
-                continue
+        async for msg in ws:
             if "id" in msg:
                 fut = self._pending.pop(msg["id"], None)
                 if fut and not fut.done():
@@ -182,27 +376,26 @@ class CdpSupervisor:
                     else:
                         fut.set_result(msg.get("result"))
             elif msg.get("method") == "Fetch.authRequired":
-                asyncio.ensure_future(self._on_auth_required(msg.get("sessionId"), msg.get("params") or {}))
+                self._spawn(self._on_auth_required(msg.get("sessionId"), msg.get("params") or {}))
             elif msg.get("method") == "Fetch.requestPaused":
-                asyncio.ensure_future(self._on_request_paused(msg.get("sessionId"), msg.get("params") or {}))
+                self._spawn(self._on_request_paused(msg.get("sessionId"), msg.get("params") or {}))
             elif msg.get("method") == "Target.attachedToTarget":
-                asyncio.ensure_future(self._on_attached(msg["params"]))
+                self._spawn(self._on_attached(msg["params"]))
             elif msg.get("method") == "Target.detachedFromTarget":
-                asyncio.ensure_future(self._on_detached(msg["params"]))
+                self._spawn(self._on_detached(msg["params"]))
             elif msg.get("method") == "Target.targetCreated":
                 info = msg["params"].get("targetInfo", {})
                 if info.get("type") == "page" and not info.get("attached"):
-                    asyncio.ensure_future(self._attach(info["targetId"]))
+                    self._spawn(self._attach(info["targetId"]))
 
     async def _send(self, session_id, method, params=None, timeout=10):
-        self._next_id += 1
-        mid = self._next_id
-        fut = asyncio.get_event_loop().create_future()
+        mid = self._ws.number()
+        fut = asyncio.get_running_loop().create_future()
         self._pending[mid] = fut
         payload = {"id": mid, "method": method, "params": params or {}}
         if session_id:
             payload["sessionId"] = session_id
-        await self._ws.send(json.dumps(payload))
+        await self._ws.send(payload)
         return await asyncio.wait_for(fut, timeout)
 
     async def _try(self, sid, method, params=None):
@@ -243,7 +436,8 @@ class CdpSupervisor:
             done = self._config_done.get(tid)
             if done is not None:
                 try:
-                    await asyncio.wait_for(done.wait(), 8)
+                    # (a page that waits for every session's go-ahead may not have answered the first one yet, see _configure_page: do not make it wait for that)
+                    await asyncio.wait_for(done.wait(), 8 if is_worker else 1)
                 except Exception:
                     pass
             if waiting:
@@ -258,19 +452,15 @@ class CdpSupervisor:
             if held_service_worker:
                 await self._try(sid, "Runtime.runIfWaitingForDebugger")
                 waiting = False
-            # Any target may spawn children (tab -> page -> iframe/worker -> nested worker). Service workers cannot have any,
-            # so they skip this round trip and get configured immediately.
-            if ttype != "service_worker":
-                await self._try(sid, "Target.setAutoAttach", {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True})
-            if ttype == "page":
-                await self._page_overrides(sid)
-                await self._enable_bridge_login(sid)
-                self.stats["pages"] += 1
-            elif ttype == "iframe":
-                await self._page_overrides(sid)
-                await self._enable_bridge_login(sid)
-                self.stats["iframes"] += 1
-            elif is_worker:
+            if ttype in ("page", "iframe"):
+                resume, waiting = waiting, False
+                await self._configure_page(sid, resume)
+                self.stats["pages" if ttype == "page" else "iframes"] += 1
+            elif ttype != "service_worker":
+                # Any target may spawn children (tab -> page -> iframe/worker -> nested worker). Service workers cannot have any,
+                # so they skip this round trip and get configured immediately.
+                await self._try(sid, "Target.setAutoAttach", AUTO_ATTACH)
+            if is_worker:
                 await self._worker_overrides(sid)
                 self.stats["workers"] += 1
         finally:
@@ -288,12 +478,9 @@ class CdpSupervisor:
             ev = self._config_done.get(tid)
             if ev is not None:
                 ev.set()
-        if ttype == "page" and not self._first_page_done:
-            self._first_page_done = True
-            url = self.s.get("start_url")
-            if url and url != "about:blank":
-                await self._try(sid, "Page.navigate", {"url": url})
-            self.ready.set()
+        if ttype == "page" and not self._started:
+            self._started = True
+            await self._begin(sid)
 
     # ---------------------------------------------------------------- proxy-bridge login over DevTools
     async def _enable_bridge_login(self, sid):
@@ -403,29 +590,44 @@ class CdpSupervisor:
         if s.get("locale"):
             await self._try(sid, "Emulation.setLocaleOverride", {"locale": s["locale"]})
 
-    async def _page_overrides(self, sid):
-        s = self.s
+    async def _configure_page(self, sid, resume):
+        """Every setting of a page or frame AND its go-ahead, sent back to back without waiting for an answer in between.
+
+        Chromium 158 opens the page behind an ordinary link with target="_blank" (no opener) without a renderer: until it is resumed nothing there can
+        answer.  The settings used to be sent one by one, each waiting for its answer, and the go-ahead came last: such a tab stayed empty for 10 s per
+        setting, 50 s in all (found 27 Dec 2026).  The browser keeps the order, so the page still has all settings before its first script runs, and a tab that
+        another program opens with an address in it now has them too (it does not wait for us, so every millisecond counts)."""
+        jobs = [self._try(sid, method, params) for method, params in [("Target.setAutoAttach", AUTO_ATTACH)] + self._page_calls(sid)]
+        jobs.append(self._enable_bridge_login(sid))
+        if resume:
+            jobs.append(self._try(sid, "Runtime.runIfWaitingForDebugger"))
+        await asyncio.gather(*jobs)                      # tasks start in this order, and each writes its command before it waits for anything
+
+    def _page_calls(self, sid):
+        """The settings of a page or frame as (method, parameters)."""
+        s, calls = self.s, []
         if s.get("ua_override"):
-            await self._try(sid, "Emulation.setUserAgentOverride", s["ua_override"])
+            calls.append(("Emulation.setUserAgentOverride", s["ua_override"]))
         if s.get("timezone"):
-            await self._try(sid, "Emulation.setTimezoneOverride", {"timezoneId": s["timezone"]})
+            calls.append(("Emulation.setTimezoneOverride", {"timezoneId": s["timezone"]}))
         if s.get("locale"):
-            await self._try(sid, "Emulation.setLocaleOverride", {"locale": s["locale"]})
+            calls.append(("Emulation.setLocaleOverride", {"locale": s["locale"]}))
         if s.get("cores"):
-            await self._try(sid, "Emulation.setHardwareConcurrencyOverride", {"hardwareConcurrency": int(s["cores"])})
+            calls.append(("Emulation.setHardwareConcurrencyOverride", {"hardwareConcurrency": int(s["cores"])}))
         geo = s.get("geolocation")
         if geo is not None and self._types.get(sid) == "page":
             # Location of the whole tab, frames of other sites included (measured on Chrome 158).  The browser still asks the person for
             # permission as always; {} means "position unavailable", so a proxied profile can never hand out this PC's real position.
-            await self._try(sid, "Emulation.setGeolocationOverride", geo)
+            calls.append(("Emulation.setGeolocationOverride", geo))
         scr = s.get("screen")
         if scr and self._types.get(sid) == "page":
             # width/height = 0 keeps the real viewport (the window stays freely resizable);
             # only the *screen* the page sees (screen.*, device-width media queries) changes.
-            await self._try(sid, "Emulation.setDeviceMetricsOverride", {
+            calls.append(("Emulation.setDeviceMetricsOverride", {
                 "width": 0, "height": 0, "deviceScaleFactor": float(scr.get("dpr", 0) or 0), "mobile": False,
                 "screenWidth": int(scr["width"]), "screenHeight": int(scr["height"]),
-            })
+            }))
+        return calls
 
     async def _worker_overrides(self, sid):
         """Apply everything to a worker in ONE burst (commands are queued back to back, not awaited one by one).

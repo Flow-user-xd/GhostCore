@@ -27,7 +27,8 @@
 
   let dots = [];
   let mouse = { x: -9999, y: -9999, active: false };
-  let isMoving = true;
+  let isMoving = true;                                       // false: nothing moves, so nothing is drawn (it used to draw every dot 60 times a second for ever)
+  const still = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);      // Windows: "Animation effects" off
   let lastMoveTime = Date.now();
 
   class Dot {
@@ -126,7 +127,16 @@
     canvas.height = height * dpr;
     ctx.scale(dpr, dpr);
     initDots();
+    wake();
   }
+
+  function wake() {
+    if (isMoving && frameWanted) return;
+    isMoving = true;
+    frameWanted = true;
+    requestAnimationFrame(renderFrame);
+  }
+  let frameWanted = false;
 
   window.addEventListener('resize', resize);
   resize();
@@ -134,9 +144,10 @@
   window.addEventListener('mousemove', (e) => {
     mouse.x = e.clientX;
     mouse.y = e.clientY;
+    if (still) return;
     mouse.active = true;
     lastMoveTime = Date.now();
-    isMoving = true;
+    wake();
   });
 
   window.addEventListener('mouseleave', () => {
@@ -147,9 +158,10 @@
     if (e.touches && e.touches[0]) {
       mouse.x = e.touches[0].clientX;
       mouse.y = e.touches[0].clientY;
+      if (still) return;
       mouse.active = true;
       lastMoveTime = Date.now();
-      isMoving = true;
+      wake();
     }
   }, { passive: true });
 
@@ -161,6 +173,7 @@
     ctx.clearRect(0, 0, width, height);
 
     let hasMotion = false;
+    if (mouse.active && Date.now() - lastMoveTime > 1500) mouse.active = false;      // a pointer that lies still: the dots settle again
 
     for (let i = 0; i < dots.length; i++) {
       const dot = dots[i];
@@ -172,13 +185,12 @@
     // Reset shadow state
     ctx.shadowBlur = 0;
 
-    // Check idle sleep to conserve battery & GPU
-    if (!mouse.active && !hasMotion && Date.now() - lastMoveTime > 1200) {
+    // At rest (the pointer does not move and every dot is back in its place): stop until the next movement
+    if (!hasMotion && Date.now() - lastMoveTime > 1200) {
       isMoving = false;
+      frameWanted = false;
+      return;
     }
-
     requestAnimationFrame(renderFrame);
   }
-
-  requestAnimationFrame(renderFrame);
 })();

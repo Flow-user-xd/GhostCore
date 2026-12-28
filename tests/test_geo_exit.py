@@ -18,8 +18,7 @@ import time
 import unittest
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-COPY = ['server.py', 'secure_store.py', 'client_hints.py', 'gpu_strings.py', 'os_support.py', 'stealth_engine.py', 'cdp_supervisor.py', 'proxy_bridge.py', 'store.py',
-        'cdp_client.py', 'cookie_ops.py', 'geo_lookup.py', 'host_info.py', 'profile_rules.py']
+COPY = sorted(n for n in os.listdir(ROOT) if n.endswith('.py'))
 UP_USER, UP_PASS = 'geo-user', 'sup3r-secret-pw-4711'
 
 DE_ANSWER = {'success': True, 'ip': '203.0.113.7', 'country_code': 'DE', 'country': 'Germany', 'city': 'Frankfurt',

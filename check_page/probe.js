@@ -1,10 +1,14 @@
-/* GhostCore mismatch probe. Runs like a website would: no automation attached, results POSTed to /report.
+/* GhostCore's test page. Runs like a website would: no automation attached, results POSTed to /report.
    Collects signals from the main page, same-origin iframe (appended and read synchronously), sandboxed iframe, srcdoc iframe,
-   blob/data iframes, window.open popup, dedicated worker, shared worker and service worker, then a few coherence checks. */
+   blob/data iframes, window.open popup, dedicated worker, shared worker and service worker, then a few coherence checks.
+   In the address: key (goes back with the report), tz (the time zone the profile should have), place=1 (ask for the position), stun=1, close=1 (close the window at the end). */
 (async function () {
+  const asked = new URLSearchParams(location.search);
   const out = { main: {}, ctx: {}, canvas: {}, media: {}, geom: {}, net: {}, ch: {} };
   const T = (f, d) => { try { const v = f(); return v === undefined ? null : v; } catch (e) { return d === undefined ? 'ERR:' + e.message : d; } };
-  const TA = async (f, d) => { try { const v = await f(); return v === undefined ? null : v; } catch (e) { return d === undefined ? 'ERR:' + e.message : d; } };
+  // A question to a part of the system that never answers (a sound driver that hangs) must not hold up the rest.
+  const late = () => new Promise((_, no) => setTimeout(() => no(new Error('no answer within 12 s')), 12000));
+  const TA = async (f, d) => { try { const v = await Promise.race([f(), late()]); return v === undefined ? null : v; } catch (e) { return d === undefined ? 'ERR:' + e.message : d; } };
 
   // ---------- core identity as read from one window/worker global ----------
   function ident(g) {
@@ -27,6 +31,8 @@
     return r;
   }
   out.main = ident(window);
+  // A zone can have two names, and a browser prints the one it knows: 'Asia/Kolkata' comes out as 'Asia/Calcutta', in an ordinary Chrome too.
+  if (asked.get('tz')) out.zoneAsPrinted = T(() => new Intl.DateTimeFormat('en', { timeZone: asked.get('tz') }).resolvedOptions().timeZone);
 
   // ---------- other contexts, read the moment they exist ----------
   const ctx = {};
@@ -208,6 +214,59 @@
     const c3 = mk(200, 120); const x3 = scene(c3); const tmp = mk(10, 10); tmp.getContext('2d').drawImage(c3, 0, 0, 10, 10); ev.afterDrawImageHash = hash(x3.getImageData(0, 0, 200, 120).data); ev.drawImageTaintEqualsDetached = (ev.afterDrawImageHash === ev.detachedHash);
     const c4 = mk(200, 120); const x4 = scene(c4); ev.firstReadVsDataUrlStable = (c4.toDataURL() === c4.toDataURL()); }
   out.evasion = ev;
+  // ---------- what a page knows must stay exact, a copy shows the same picture, colours are rounded the way this machine does it (a small and a large canvas: Chrome may draw them with different renderers) ----------
+  out.exact = await TA(async () => {
+    const r = {}, same = (a, b) => { let n = 0; for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) n++; return n; };
+    // Differences that no ordinary Chrome shows.  A half-transparent colour is kept multiplied by its transparency.  The processor divides it again for small blocks and for
+    // canvases that are read often, the graphics card for the rest.  Where the result is within an eighth of a half (127.6) they may go different ways, by one step.
+    const close = (c, a) => Math.abs(510 * ((c * a + 127) / 255 | 0) % (2 * a) - a) * 4 <= a;
+    const strange = (a, b) => { let n = 0; for (let i = 0; i < a.length; i += 4) { const t = a[i + 3]; if (t !== b[i + 3]) { n++; continue; } for (let k = i; k < i + 3; k++) if (a[k] !== b[k] && !(t && t < 255 && Math.abs(a[k] - b[k]) === 1 && (close(a[k], t) || close(b[k], t)))) n++; } return n; };
+    // the pixels in a PNG file, unpacked without a canvas
+    const unpack = async file => {
+      const d = new Uint8Array(await file.arrayBuffer()), v = new DataView(d.buffer), packed = []; let w = 0, h = 0, size = 4;
+      for (let p = 8; p < d.length;) { const n = v.getUint32(p), kind = v.getUint32(p + 4); if (kind === 0x49484452) { w = v.getUint32(p + 8); h = v.getUint32(p + 12); size = d[p + 17] === 6 ? 4 : 3; } else if (kind === 0x49444154) packed.push(d.subarray(p + 8, p + 8 + n)); p += n + 12; }
+      const raw = new Uint8Array(await new Response(new Blob(packed).stream().pipeThrough(new DecompressionStream('deflate'))).arrayBuffer()), row = w * size, out = new Uint8Array(w * h * 4).fill(255), line = new Uint8Array(row), above = new Uint8Array(row);
+      for (let y = 0; y < h; y++) {
+        const o = y * (row + 1), filter = raw[o];
+        for (let i = 0; i < row; i++) { const a = i < size ? 0 : line[i - size], b = above[i], c = i < size ? 0 : above[i - size], e = a + b - c, pa = Math.abs(e - a), pb = Math.abs(e - b), pc = Math.abs(e - c); line[i] = raw[o + 1 + i] + [0, a, b, a + b >> 1, pa <= pb && pa <= pc ? a : pb <= pc ? b : c][filter]; }
+        for (let i = 0; i < row; i++) out[(y * w + (i / size | 0)) * 4 + i % size] = line[i];
+        above.set(line);
+      }
+      return out;
+    };
+    for (const [kind, c] of [['page', mk(5, 5)], ['offscreen', new OffscreenCanvas(5, 5)]]) { const x = c.getContext('2d', { willReadFrequently: true }); for (let i = 0; i < 25; i++) { x.fillStyle = `rgb(${i * 4},${i * 4 + 1},${i * 4 + 2})`; x.fillRect(i % 5, i / 5 | 0, 1, 1); } let bad = 0; x.getImageData(0, 0, 5, 5).data.forEach((v, i) => { if (i % 4 !== 3 && v !== i) bad++; }); r['known_' + kind] = bad; }
+    for (const [size, w, h] of [['small', 240, 60], ['large', 900, 500]]) {
+      const draw = c => { const x = c.getContext('2d'); x.font = '26px Arial'; x.fillStyle = 'rgb(0, 102, 153)'; for (let y = 40; y < h; y += 46) x.fillText('Cwm fjordbank glyphs vext quiz', 6, y); return x; };
+      const c = mk(w, h), x = draw(c), whole = x.getImageData(0, 0, w, h).data, byAlpha = {}; let solid = 0;
+      for (let i = 0; i < whole.length; i += 4) { const a = whole[i + 3]; if (a === 255) { if (whole[i] !== 0 || whole[i + 1] !== 102 || whole[i + 2] !== 153) solid++; } else if (a) (byAlpha[a] = byAlpha[a] || {})[[whole[i], whole[i + 1], whole[i + 2]]] = 1; }
+      const s = { hash: hash(whole), wrongSolid: solid, levels: Object.keys(byAlpha).length, levelsWithSeveralColours: Object.values(byAlpha).filter(o => Object.keys(o).length > 1).length };
+      let parts = 0, odd = 0; for (const [bx, by, bw, bh] of [[3, 3, 60, 30], [100, 20, 9, 9], [w - 20, h - 20, 40, 40], [77, 31, 1, 1], [12, 30, 1, 1], [40, 25, 3, 7]]) { const b = x.getImageData(bx, by, bw, bh).data; for (let y = 0; y < bh; y++) for (let q = 0; q < bw; q++) if (bx + q < w && by + y < h) { const one = b.subarray((y * bw + q) * 4, (y * bw + q) * 4 + 4), other = whole.subarray(((by + y) * w + bx + q) * 4, ((by + y) * w + bx + q) * 4 + 4); parts += same(one, other); odd += strange(one, other); } } s.parts = parts;
+      const k = mk(w, h), kx = k.getContext('2d'); kx.drawImage(c, 0, 0); s.copyHash = hash(kx.getImageData(0, 0, w, h).data);
+      const m = mk(w, h), mx = m.getContext('2d'); mx.drawImage(await createImageBitmap(c), 0, 0); s.bitmapHash = hash(mx.getImageData(0, 0, w, h).data);
+      const n = new Image(); n.src = c.toDataURL(); await n.decode(); const d = mk(w, h), dx = d.getContext('2d'); dx.drawImage(n, 0, 0); const read = dx.getImageData(0, 0, w, h).data; s.fromUrl = same(read, whole); odd += strange(read, whole);
+      let last = x.getImageData(0, 0, w, h); for (let i = 0; i < 6; i++) { x.putImageData(last, 0, 0); last = x.getImageData(0, 0, w, h); } s.writtenBack = same(last.data, whole); s.strange = odd + strange(last.data, whole);
+      const named = mk(w, h); named.id = 'captcha'; s.namedHash = hash(draw(named).getImageData(0, 0, w, h).data); r[size] = s;
+    }
+    { // a picture of many colours, some of them see-through
+      const w = 500, h = 220, c = mk(w, h), x = c.getContext('2d'); x.font = 'bold 30px Arial';
+      ['rgb(0,102,153)', 'rgba(102,204,0,0.7)', '#f60', 'rgba(200,30,90,0.35)', 'rgba(17,130,201,0.9)', '#222'].forEach((f, i) => { x.fillStyle = x.strokeStyle = f; x.fillText('Cwm fjordbank glyphs vext', 4 + i * 5, 34 + i * 34); x.beginPath(); x.arc(400 - i * 60, 110, 40 + i * 6, 0, 5); x.lineWidth = 1 + i; x.stroke(); });
+      const whole = x.getImageData(0, 0, w, h).data, address = c.toDataURL(), n = new Image(); n.src = address; await n.decode(); const d = mk(w, h), dx = d.getContext('2d'); dx.drawImage(n, 0, 0);
+      const all = [dx.getImageData(0, 0, w, h).data, await unpack(await (await fetch(address)).blob()), await unpack(await new Promise(ok => c.toBlob(ok)))], s = { hash: hash(whole) };
+      const b = x.getImageData(30, 40, 60, 60).data; let parts = 0, odd = 0; for (let y = 0; y < 60; y++) { const o = ((40 + y) * w + 30) * 4, one = b.subarray(y * 240, y * 240 + 240), other = whole.subarray(o, o + 240); parts += same(one, other); odd += strange(one, other); }
+      let last = x.getImageData(0, 0, w, h); for (let i = 0; i < 6; i++) { x.putImageData(last, 0, 0); last = x.getImageData(0, 0, w, h); } all.push(last.data);
+      [s.fromUrl, s.urlFile, s.blobFile, s.writtenBack] = all.map(p => same(p, whole)); s.parts = parts; s.strange = all.reduce((k, p) => k + strange(p, whole), odd); r.colours = s; }
+    { const c = mk(300, 80), x = c.getContext('2d'); x.fillStyle = '#f60'; x.fillRect(0, 0, 300, 80); x.fillStyle = '#069'; x.font = '20px Arial'; x.fillText('Cwm fjordbank glyphs', 6, 30); const d = x.getImageData(0, 45, 300, 35).data; let bad = 0; for (let i = 0; i < d.length; i += 4) if (d[i] !== 255 || d[i + 1] !== 102 || d[i + 2] !== 0) bad++; r.evenArea = bad; }
+    return r;
+  });
+  // ---------- the text of functions, as the browser prints it in error messages; things older versions made up ----------
+  out.nativeText = T(() => {
+    const get = (P, k) => Object.getOwnPropertyDescriptor(P, k).get, msg = f => { try { f(); return ''; } catch (e) { return e.message; } };
+    const fns = { getImageData: CanvasRenderingContext2D.prototype.getImageData, toDataURL: HTMLCanvasElement.prototype.toDataURL, fillText: CanvasRenderingContext2D.prototype.fillText, getParameter: WebGLRenderingContext.prototype.getParameter, getChannelData: AudioBuffer.prototype.getChannelData, width: get(Screen.prototype, 'width'), deviceMemory: get(Navigator.prototype, 'deviceMemory'), level: get(BatteryManager.prototype, 'level'), contentWindow: get(HTMLIFrameElement.prototype, 'contentWindow'), toString: Function.prototype.toString };
+    const r = {}; for (const k in fns) r[k] = [Function.prototype.toString.call(fns[k]), msg(() => Reflect.construct(String, [], fns[k])), msg(() => { class X extends fns[k] {} }), msg(() => structuredClone(fns[k]))].join(' | '); return r;
+  });
+  out.madeUp = await TA(async () => { const r = {}; const f = document.createElement('iframe'); f.style.display = 'none'; document.body.appendChild(f); r.hiddenFrame = T(() => [f.contentWindow.innerWidth, f.contentWindow.innerHeight].join('x')); f.remove();
+    r.connection = navigator.connection ? Object.getOwnPropertyNames(navigator.connection).length : 'none'; r.keyboard = navigator.keyboard ? await navigator.keyboard.getLayoutMap().then(m => Object.prototype.toString.call(m), e => e.name) : 'none';
+    const a = new OfflineAudioContext(1, 4096, 44100).createAnalyser(), b = new Uint8Array(1024); a.getByteTimeDomainData(b); r.silence = new Set(b).size; r.focus = Object.prototype.hasOwnProperty.call(document, 'hasFocus') || Object.prototype.hasOwnProperty.call(document, 'hidden'); return r; });
   // ---------- the sizes classic canvas tests draw at (240x60 is BrowserLeaks') must carry the noise too: no size is exempt ----------
   out.canvasSizes = T(() => { const r = {}; for (const [w, h] of [[240, 60], [21, 120], [300, 60]]) { const c = mk(w, h), x = c.getContext('2d'); x.textBaseline = 'alphabetic'; x.font = "14px 'Arial'"; x.fillStyle = '#f60'; x.fillRect(125, 1, 62, 20); x.fillStyle = '#069'; x.fillText('BrowserLeaks,com <canvas> 1.0', 2, 15); x.fillStyle = 'rgba(102, 204, 0, 0.7)'; x.fillText('BrowserLeaks,com <canvas> 1.0', 4, 17); r[w + 'x' + h] = Array.from(c.toDataURL()).reduce((a, ch) => (a * 31 + ch.charCodeAt(0)) >>> 0, 7); } return r; });
   // ---------- BrowserLeaks draws its canvas in a hidden <iframe sandbox="allow-same-origin">: scripts are forbidden there, so a script the browser injects never runs in it ----------
@@ -311,7 +370,7 @@
       r.candidates = g.n; r.types = g.types; r.kinds = g.kinds;
     } catch (e) { r.constructs = false; r.error = String(e).slice(0, 120); }
     // only when the launcher asks for it (run_probe.py --stun): one request to Google's public STUN server, like any WebRTC test page
-    if (r.constructs && location.search.indexOf('stun=1') >= 0) {
+    if (r.constructs && asked.get('stun') === '1') {
       try { const g = await gather([{ urls: 'stun:stun.l.google.com:19302' }], 3500); r.stunCandidates = g.n; r.stunKinds = g.kinds; }
       catch (e) { r.stunError = String(e).slice(0, 120); }
     }
@@ -329,6 +388,23 @@
              getter: d && d.get ? d.get.toString() : null, vals: [b.level, b.charging, b.chargingTime, b.dischargingTime].map(num) };
   });
 
-  await fetch('/report', { method: 'POST', body: JSON.stringify(out) });
+  // The position a website gets once the person allows it.  Asked only when the profile has one of its own (the browser would ask the network for the real one).
+  if (asked.get('place') === '1') out.position = await TA(() => new Promise(done => {
+    const over = setTimeout(() => done({ error: 'no answer within 8 s' }), 8000), give = v => { clearTimeout(over); done(v); };
+    navigator.geolocation.getCurrentPosition(p => give({ lat: p.coords.latitude, lng: p.coords.longitude, accuracy: p.coords.accuracy }), e => give({ error: ['', 'refused', 'not available', 'too slow'][e.code] || e.message }));
+  }));
+
+  // An ordinary link that opens a new tab (target="_blank", so without an opener), last because it takes the focus.  Chromium 158 gives such a page no renderer
+  // before the DevTools supervisor lets it go; the supervisor waited for answers first, and the tab stayed empty for 50 s (found 27 Dec 2026).
+  out.newTab = await TA(() => new Promise(done => {
+    const channel = new BroadcastChannel('probe-tab'), a = document.createElement('a'), t0 = Date.now();
+    const give = v => { channel.close(); done(v); };
+    channel.onmessage = e => give(Object.assign(e.data, { ms: Date.now() - t0 }));
+    setTimeout(() => give('did not answer within 9 s'), 9000);
+    a.href = '/tab.html'; a.target = '_blank'; document.body.appendChild(a); a.click();
+  }));
+
+  try { await fetch('/report?key=' + encodeURIComponent(asked.get('key') || ''), { method: 'POST', body: JSON.stringify(out) }); } catch (e) { /* GhostCore ended in the meantime */ }
   window.__done = true;
+  if (asked.get('close') === '1') window.close();
 })();

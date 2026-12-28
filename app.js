@@ -1,36 +1,54 @@
-// GhostCore Browser Studio Engine with Real Chrome Window Launcher API Integration
+// GhostCore dashboard: everything the browser window shows.
+//
+// How it is built: `state` holds the data, renderPage() draws the page (list, proxies), renderPopup() the window on top of it (editor, cookies ...).
+// News from the server redraws the page only, never an open window, so nothing that is being typed is lost.  Changes are sent one profile at a
+// time (/api/profiles/update): a second tab, or a save that is still on its way, never writes an old list over new profiles.
 (function() {
-  
+
   let state = {
     profiles: [],
     chromeAvailable: false,
     chromePath: '',
     chromiumInstallerOpen: false,
     chromiumVersions: [],
+    chromiumListState: '',          // '' | 'loading' | an error text
     chromiumInstallProgress: null,
     nav: 'profiles',
-    activeRunningPids: {}, // profileId -> pid
+    activeRunningPids: {},          // profileId -> "Active", or "Port 9222" with the automation port switched on
+    launching: [],                  // ids of profiles that are starting right now
+    launchErrors: {},               // profileId -> { text, at }: why the last start failed
+    notes: {},                      // profileId -> [sentences]: what is not right in an open browser
+    activity: null,                 // traffic of profiles and proxies, and where each profile came out the last time
+    settings: null,                 // the switches of the Settings page
+    killSwitch: null,               // the rule in the Windows Firewall, as /api/system/kill-switch says
+    engineNews: null,               // is there a newer browser engine?
+    engineLook: 0,                  // when the server looked for one
+    revision: 0,                    // the server's change counter this window has seen
     searchQuery: '',
     modalOpen: false,
     bulkModalOpen: false,
     cookieModalProfileId: null,
-    editingProfile: null,
+    editingProfile: null,           // a COPY of the profile that is open in the editor
     cliExportProfile: null,
+    cli: null,                      // what the server made for the command line window
     showSandboxId: null,
-    showDevTools: false,
+    checkId: null,                  // the profile whose check window is open
+    check: null,                    // the check that runs, or the last one, as /api/profiles/check says
     proxies: [],
     selectedProfileIds: [],
     proxyHealthMap: {},
     proxySearchQuery: '',
     proxyFilterStatus: 'all',
     proxyFilterProtocol: 'all',
+    testingProxies: [],
+    testingAll: false,
     rowMenuId: null,
     moreMenuOpen: false,
     exportMenuOpen: false,
     cleanMenuOpen: false,
     proxyPasteText: '',
     proxyManualOpen: false,
-    editStep: 'identity'
+    editStep: 'start'
   };
   window.__GHOSTCORE_STATE__ = state;
 
@@ -42,183 +60,397 @@
       .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
   window.__GHOSTCORE_ESC__ = esc;
+  const el = id => document.getElementById(id);
+  const many = (n, one, more) => `${n} ${n === 1 ? one : (more || one + 's')}`;
+  const gcDay = seconds => new Date(seconds * 1000).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+  // 1 GB = 1000 MB, as sellers of traffic count
+  const gcSize = n => n >= 1e9 ? (n / 1e9).toFixed(2) + ' GB' : n >= 1e8 ? Math.round(n / 1e6) + ' MB' : n >= 1e6 ? (n / 1e6).toFixed(1) + ' MB' : n >= 1000 ? Math.round(n / 1000) + ' KB' : n + ' bytes';
+  const copyOf = v => JSON.parse(JSON.stringify(v));
 
-  async function openChromiumInstallerModal() {
-    state.chromiumInstallerOpen = true;
-    render();
-    try {
-      const res = await fetch('/api/system/chromium-versions');
-      const data = await res.json();
-      state.chromiumVersions = data.versions || [];
-      state.chromeAvailable = data.chromeAvailable || false;
-      state.chromePath = data.chromePath || null;
-      state.availableSeries = data.availableSeries || [];
-      state.crAdvancedMode = null;
-      state.crSpecificQuery = '';
-      if (data.installState) {
-        state.chromiumInstallProgress = data.installState;
-      }
-      render();
-    } catch(err) {
-      console.error("Error fetching chromium versions:", err);
+  // ---- Messages and questions ----------------------------------------------------------------------------------------
+  // Short messages in a corner instead of windows that stop everything.  kind: ok, info, warn, bad (the last two stay longer).
+  function gcToast(text, kind) {
+    let box = el('gc-toasts');
+    if (!box) {
+      box = document.createElement('div');
+      box.id = 'gc-toasts';
+      document.body.appendChild(box);
     }
+    const t = document.createElement('div');
+    t.className = `gc-toast gc-toast-${kind || 'ok'}`;
+    t.setAttribute('role', kind === 'bad' ? 'alert' : 'status');
+    const words = document.createElement('span');
+    words.textContent = text;
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.textContent = '✕';
+    close.setAttribute('aria-label', 'Close this message');
+    close.addEventListener('click', () => t.remove());
+    t.append(words, close);
+    while (box.children.length >= 4) box.firstElementChild.remove();
+    box.appendChild(t);
+    setTimeout(() => t.remove(), kind === 'bad' || kind === 'warn' ? 25000 : Math.max(5000, text.length * 70));
+    return t;
   }
 
-  // Fetch initial profile state & proxies from Python Backend
+  // A question with buttons that say what they do (the browser's own confirm() only knows OK and Cancel).
+  // `body` is HTML (escape what is not ours).  buttons: [{ value, label, kind, id }].  Resolves to { value, form } or null (closed, Escape).
+  // `check(form)` may return a sentence to keep the window open and show it.
+  function gcAsk({ title, body, buttons, check, wide }) {
+    return new Promise(resolve => {
+      const before = document.activeElement;
+      const shade = document.createElement('div');
+      shade.className = 'gc-ask-shade';
+      shade.innerHTML = `
+        <form class="gc-ask glass-panel" role="dialog" aria-modal="true" aria-label="${esc(title)}" tabindex="-1" style="${wide ? 'max-width: 720px;' : ''}">
+          <h3>${esc(title)}</h3>
+          <div class="gc-ask-body">${body || ''}</div>
+          <div class="gc-ask-error" role="alert" hidden></div>
+          <div class="gc-ask-buttons">
+            ${buttons.map(b => `<button type="button" class="${b.kind === 'danger' ? 'btn-danger' : b.kind === 'primary' ? 'btn-primary' : 'btn-secondary'}" id="${esc(b.id || 'gc-ask-' + b.value)}" data-value="${esc(b.value)}">${esc(b.label)}</button>`).join('')}
+          </div>
+        </form>`;
+      const form = shade.querySelector('form');
+      const read = () => {
+        const out = {};
+        form.querySelectorAll('input[name], select[name], textarea[name]').forEach(i => {
+          if (i.type === 'checkbox') { if (i.value === 'on') out[i.name] = i.checked; else { out[i.name] = out[i.name] || []; if (i.checked) out[i.name].push(i.value); } }
+          else if (i.type === 'radio') { if (i.checked) out[i.name] = i.value; }
+          else out[i.name] = i.value;
+        });
+        return out;
+      };
+      const done = value => {
+        document.removeEventListener('keydown', keys, true);
+        shade.remove();
+        if (before && before.isConnected && before.focus) before.focus();
+        resolve(value);
+      };
+      const press = value => {
+        const answer = read(), wrong = value !== 'cancel' && check ? check(answer, value) : '';
+        if (wrong) {
+          const box = form.querySelector('.gc-ask-error');
+          box.textContent = wrong; box.hidden = false;
+          return;
+        }
+        done(value === 'cancel' ? null : { value, form: answer });
+      };
+      const keys = e => {
+        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(null); }
+        if (e.key === 'Tab') {                         // the keyboard stays inside the window
+          const all = Array.from(form.querySelectorAll('button, input, select, textarea')).filter(x => !x.disabled && x.offsetParent);
+          if (!all.length) return;
+          const at = all.indexOf(document.activeElement);
+          if (e.shiftKey ? at <= 0 : at === all.length - 1) { e.preventDefault(); all[e.shiftKey ? all.length - 1 : 0].focus(); }
+        }
+      };
+      form.querySelectorAll('.gc-ask-buttons button').forEach(b => b.addEventListener('click', () => press(b.dataset.value)));
+      form.addEventListener('submit', e => { e.preventDefault(); const main = buttons.find(b => b.kind === 'primary'); if (main) press(main.value); });
+      document.addEventListener('keydown', keys, true);
+      document.body.appendChild(shade);
+      (Array.from(form.querySelectorAll('.gc-ask-body input:not([type=checkbox]):not([type=radio]), .gc-ask-body select')).find(x => x.offsetParent) || form.querySelector('.gc-ask-buttons button') || form).focus();
+    });
+  }
+
+  function gcDownload(name, text, type) {
+    const url = URL.createObjectURL(new Blob([text], { type: type || 'text/plain;charset=utf-8' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+  const gcStamp = () => new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+
+  // ---- Talking to the server -----------------------------------------------------------------------------------------
+  // One place for every call: returns the answer, or throws an Error whose message is a sentence for the person.
+  async function gcApi(path, body) {
+    let res, data = null;
+    try {
+      res = await fetch(path, body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    } catch (e) {
+      throw new Error('GhostCore does not answer. Is its window still open?');
+    }
+    try { data = await res.json(); } catch (e) {}
+    if (!res.ok || !data) {
+      const problem = new Error((data && data.error) || `GhostCore answered with an error (${res.status}).`);
+      problem.status = res.status;
+      problem.data = data || {};
+      throw problem;
+    }
+    return data;
+  }
+
+  // Profiles this window has changed and is still saving: they are shown as changed, whatever list arrives in between.
+  const gcPending = new Map();
+  function gcWithPending(list) {
+    if (!gcPending.size) return list;
+    const out = list.map(p => gcPending.get(p.id) || p);
+    const known = new Set(out.map(p => p.id));
+    gcPending.forEach((p, id) => { if (!known.has(id)) out.unshift(p); });
+    return out;
+  }
+  // Take over a list from the server; false when it is older than what this window has seen already.
+  function gcTakeProfiles(list, revision) {
+    if (typeof revision === 'number') {
+      if (revision < state.revision) return false;
+      state.revision = revision;
+    }
+    state.profiles = gcWithPending(list);
+    const ids = new Set(state.profiles.map(p => p.id));
+    state.selectedProfileIds = (state.selectedProfileIds || []).filter(id => ids.has(id));
+    return true;
+  }
+
+  // Fetch profiles, proxies and proxy health
   async function fetchProfiles() {
     try {
-      const res = await fetch('/api/profiles');
-      const data = await res.json();
-      state.profiles = data.profiles || [];
+      const [data, pool, health] = await Promise.all([gcApi('/api/profiles'), gcApi('/api/proxies').catch(() => null), gcApi('/api/proxies/health').catch(() => null)]);
+      state.revision = 0;
+      gcTakeProfiles(data.profiles || [], data.revision);
+      if (pool) {
+        state.proxies = pool.proxies || [];
+        if (typeof pool.revision === 'number' && typeof data.revision === 'number') state.revision = Math.min(pool.revision, data.revision);     // the older one: the next look then notices what changed in between
+      }
+      if (health) state.proxyHealthMap = health.health || {};
       state.chromePath = data.chromePath || '';
       state.profilesDir = data.profilesDir || '';
       state.chromeAvailable = data.chromeAvailable;
-
-      try {
-        const pxRes = await fetch('/api/proxies');
-        const pxData = await pxRes.json();
-        state.proxies = pxData.proxies || [];
-      } catch (pxErr) {}
-
-      try {
-        const healthRes = await fetch('/api/proxies/health');
-        const healthData = await healthRes.json();
-        state.proxyHealthMap = healthData.health || {};
-      } catch (hErr) {}
-      
-      // Update running PIDs
-      state.profiles.forEach(p => {
-        if (p.status === 'running' && p.pid) {
-          state.activeRunningPids[p.id] = p.pid;
-        }
-      });
-      render();
+      state.profiles.forEach(p => { if (p.status === 'running' && p.pid) state.activeRunningPids[p.id] = p.pid; });
+      gcRefreshPage();
+      pollActivity();
+      return true;
     } catch (err) {
-      console.error("Error connecting to GhostCore Backend API:", err);
+      console.error('GhostCore: the profiles could not be loaded:', err.message);
+      if (err.status !== 401 && !state.profiles.length) gcToast('The profiles could not be loaded: ' + err.message, 'bad');
+      return false;
     }
   }
 
-  async function saveProxiesBackend() {
+  // Save these profiles (complete records) and leave all others alone.  They are shown at once; when the server refuses, the list goes back to
+  // what is really stored and the reason is shown.  Returns '' or the reason.
+  async function gcSaveProfiles(changed, options) {
+    changed.forEach(p => gcPending.set(p.id, p));
+    state.profiles = gcWithPending(state.profiles);
+    renderPage();
+    const forget = () => changed.forEach(p => { if (gcPending.get(p.id) === p) gcPending.delete(p.id); });
     try {
-      await fetch('/api/proxies/save', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ proxies: state.proxies })
-      });
-    } catch (err) {
-      console.error("Error saving proxies:", err);
+      const data = await gcApi('/api/profiles/update', { upsert: changed, position: (options && options.position) || 'start' });
+      forget();
+      if (!gcTakeProfiles(data.profiles, data.revision)) await fetchProfiles();
+      gcRefreshPage();
+      return '';
+    } catch (e) {
+      forget();
+      await fetchProfiles();
+      if (!options || !options.quiet) gcToast('Not saved: ' + e.message, 'bad');
+      return e.message;
     }
   }
 
-  async function saveProfilesBackend() {
+  async function gcSaveProxies(change) {
     try {
-      const res = await fetch('/api/profiles/save', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ profiles: state.profiles })
-      });
-      const data = await res.json();
-      if (data && data.profiles && Array.isArray(data.profiles)) {
-        state.profiles = data.profiles;
-        render();
+      const data = await gcApi('/api/proxies/update', change);
+      state.proxies = data.proxies || [];
+      if (typeof data.revision === 'number') state.revision = Math.max(state.revision, data.revision);
+      renderPage();
+      return true;
+    } catch (e) {
+      gcToast('Not saved: ' + e.message, 'bad');
+      await fetchProfiles();
+      return false;
+    }
+  }
+
+  // Add proxies to the pool; one that is there already (same address, port and user name) is updated instead of added again.
+  async function gcAddProxies(found) {
+    const known = new Map(state.proxies.map(px => [GCProxy.key(px), px])), send = new Map();
+    let fresh = 0, same = 0;
+    found.forEach(f => {
+      const key = GCProxy.key(f), old = send.get(key) || known.get(key);
+      if (old) {
+        same++;
+        if ((f.password && f.password !== old.password) || (!f.guessed && f.type !== old.type)) send.set(key, { ...old, password: f.password || old.password, type: f.guessed ? old.type : f.type });
+      } else {
+        fresh++;
+        send.set(key, { id: gcNewId('px'), type: f.type, ip: f.ip, port: f.port, username: f.username, password: f.password, location: '', latency: 0 });
       }
-    } catch (err) {
-      console.error("Error saving profiles:", err);
-    }
+    });
+    if (send.size && !await gcSaveProxies({ upsert: Array.from(send.values()), position: 'end' })) return null;
+    return { fresh, same, updated: send.size - fresh };
   }
+  let gcIdCount = 0;
+  const gcNewId = kind => `${kind}-${Date.now()}-${(++gcIdCount).toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 
-  async function launchRealChrome(profileId) {
+  // ---- Starting and stopping -----------------------------------------------------------------------------------------
+  function gcIsRunning(p) { return !!state.activeRunningPids[p.id]; }
+
+  // `accept`: what the person said yes to after a start that waited for an answer (a list: 'country', 'killswitch').
+  async function launchRealChrome(profileId, accept) {
     if (!state.chromeAvailable) {
       openChromiumInstallerModal();
-      return;
+      return false;
     }
+    delete state.launchErrors[profileId];
+    if (!state.launching.includes(profileId)) state.launching = state.launching.concat(profileId);
+    renderPage();
     try {
-      const res = await fetch('/api/profiles/launch', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: profileId })
-      });
-
-      const data = await res.json();
-      if (data.success) {
-        state.activeRunningPids[profileId] = data.pid;
-        const prof = state.profiles.find(p => p.id === profileId);
-        if (prof) prof.status = 'running';
-        render();
+      await gcApi('/api/profiles/launch', accept ? { id: profileId, accept } : { id: profileId });
+      return true;                                       // it is starting; the next look at the server says how it went
+    } catch (e) {
+      state.launching = state.launching.filter(id => id !== profileId);
+      if (e.data && e.data.notInstalled) {
+        openChromiumInstallerModal();
       } else {
-        if (data.notInstalled) {
-          openChromiumInstallerModal();
-        } else {
-          alert("Failed to launch Chrome: " + (data.error || "Unknown error"));
-        }
+        state.launchErrors[profileId] = { text: e.message, at: Math.floor(Date.now() / 1000) };
+        gcSeenErrors[profileId] = state.launchErrors[profileId].at;
+        gcToast(`"${gcNameOf(profileId)}" was not started: ${e.message}`, 'bad');
       }
-    } catch (err) {
-      alert("Error launching real Chrome profile window: " + err.message);
+      renderPage();
+      return false;
     }
+  }
+
+  // Several profiles: three at a time.  All at once would make every one of them slow (each start asks the proxy for its place first).
+  async function gcLaunchMany(ids) {
+    const todo = ids.filter(id => !state.activeRunningPids[id] && !state.launching.includes(id));
+    if (!todo.length) { gcToast('The selected profiles are running already.', 'info'); return; }
+    if (!state.chromeAvailable) { openChromiumInstallerModal(); return; }
+    const worker = async () => {
+      while (todo.length) {
+        const id = todo.shift();
+        if (!await launchRealChrome(id)) continue;
+        for (let i = 0; i < 200 && state.launching.includes(id); i++) await new Promise(r => setTimeout(r, 300));
+      }
+    };
+    await Promise.all([worker(), worker(), worker()]);
   }
 
   async function stopRealChrome(profileId) {
     try {
-      await fetch('/api/profiles/stop', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: profileId })
-      });
-
+      await gcApi('/api/profiles/stop', { id: profileId });
       delete state.activeRunningPids[profileId];
-      const prof = state.profiles.find(p => p.id === profileId);
-      if (prof) prof.status = 'stopped';
-      render();
-    } catch (err) {
-      console.error("Error stopping profile:", err);
+      delete state.notes[profileId];
+      gcRefreshPage();
+    } catch (e) {
+      gcToast(`"${gcNameOf(profileId)}" could not be stopped: ${e.message}`, 'bad');
+    }
+  }
+  const gcNameOf = id => (state.profiles.find(p => p.id === id) || {}).name || id;
+
+  // ---- Looking at the server -----------------------------------------------------------------------------------------
+  const gcOpenedAt = Math.floor(Date.now() / 1000);
+  const gcSeenErrors = {}, gcSeenWarnings = {};          // which failed starts, and which warnings, have been announced
+  let gcPollBusy = false, gcMisses = 0;
+  const gcLook = () => JSON.stringify([state.activeRunningPids, state.launching, state.notes, state.launchErrors]);
+
+  function gcConnectionLost(lost) {
+    let bar = el('gc-offline');
+    if (!lost) { if (bar) bar.remove(); return; }
+    if (bar) return;
+    bar = document.createElement('div');
+    bar.id = 'gc-offline';
+    bar.setAttribute('role', 'alert');
+    bar.textContent = 'GhostCore has stopped. Start it again with start.bat; this page then goes on by itself. Open windows load nothing new until then.';
+    document.body.appendChild(bar);
+  }
+
+  async function pollActiveProfiles() {
+    if (gcPollBusy) return;
+    gcPollBusy = true;
+    try {
+      const data = await gcApi('/api/profiles/active');
+      const wasAway = gcMisses >= 3;
+      gcMisses = 0;
+      gcConnectionLost(false);
+      const before = gcLook();
+      state.activeRunningPids = data.activePids || {};
+      state.launching = data.launching || [];
+      state.notes = data.notes || {};
+      state.launchErrors = data.errors || {};
+      Object.keys(state.launchErrors).forEach(id => {
+        const e = state.launchErrors[id];
+        if (gcSeenErrors[id] === e.at) return;
+        gcSeenErrors[id] = e.at;
+        if (e.at >= gcOpenedAt - 2) gcToast(e.ask ? `"${gcNameOf(id)}" waits for your yes. ${e.text}` : `"${gcNameOf(id)}" was not started: ${e.text}`, e.ask ? 'warn' : 'bad');
+      });
+      Object.entries(data.warnings || {}).forEach(([id, w]) => {      // another country, an address two profiles share
+        if (gcSeenWarnings[id] === w.at) return;
+        gcSeenWarnings[id] = w.at;
+        if (w.at >= gcOpenedAt - 2) gcToast(`"${gcNameOf(id)}": ${w.text}`, 'warn');
+      });
+      if (data.engineLook && data.engineLook !== state.engineLook) gcLoadEngineNews(data.engineLook);
+      state.profiles.forEach(p => { p.status = state.activeRunningPids[p.id] ? 'running' : 'stopped'; });
+      if (wasAway || (typeof data.revision === 'number' && data.revision !== state.revision && !gcPending.size)) {
+        await fetchProfiles();                           // changed in another tab, by a test, or while this page was away
+      } else if (gcLook() !== before) {
+        gcRefreshPage();
+      }
+    } catch (e) {
+      if (e.status === undefined && ++gcMisses === 3) gcConnectionLost(true);
+    } finally {
+      gcPollBusy = false;
     }
   }
 
-  // Poll real-time active profiles from backend to update status instantly
-  async function pollActiveProfiles() {
+  async function pollProxyHealth() {
+    if (state.nav !== 'proxies' && !state.modalOpen) return;
     try {
-      const res = await fetch('/api/profiles/active');
-      const data = await res.json();
-      const newPids = data.activePids || {};
-      
-      let stateChanged = false;
-      
-      // Update state.activeRunningPids & prof.status
-      state.profiles.forEach(prof => {
-        if (newPids[prof.id]) {
-          if (!state.activeRunningPids[prof.id] || prof.status !== 'running') {
-            state.activeRunningPids[prof.id] = newPids[prof.id];
-            prof.status = 'running';
-            stateChanged = true;
-          }
-        } else {
-          if (state.activeRunningPids[prof.id] || prof.status === 'running') {
-            delete state.activeRunningPids[prof.id];
-            prof.status = 'stopped';
-            stateChanged = true;
-          }
-        }
-      });
-
-      if (stateChanged) {
-        render();
+      const data = await gcApi('/api/proxies/health');
+      const news = JSON.stringify(data.health || {});
+      if (news !== JSON.stringify(state.proxyHealthMap)) {
+        state.proxyHealthMap = data.health || {};
+        gcRefreshPage();
       }
     } catch (err) {}
   }
 
-  async function pollProxyHealth() {
-    try {
-      const res = await fetch('/api/proxies/health');
-      const data = await res.json();
-      state.proxyHealthMap = data.health || {};
-    } catch (err) {}
+  // ---- Traffic -------------------------------------------------------------------------------------------------------
+  // The numbers change all the time while a browser is open, so only their text is replaced, never the page around them.
+  const gcSum = pair => (pair ? pair[0] + pair[1] : 0);
+  function gcTraffic(kind, id) { return ((state.activity || {}).traffic || {})[kind] && state.activity.traffic[kind][id] || null; }
+  function gcTrafficText(kind, id) {
+    const t = gcTraffic(kind, id);
+    return t && gcSum(t.total) ? `${gcSize(gcSum(t.month))} this month` : '';
+  }
+  function gcTrafficMore(kind, id) {
+    const t = gcTraffic(kind, id);
+    return t && gcSum(t.total) ? `This month ${gcSize(t.month[0])} received and ${gcSize(t.month[1])} sent. ${gcSize(gcSum(t.total))} in all since ${gcDay(t.since)}. Counted between this PC and the proxy.` : '';
+  }
+  const gcTrafficSpan = (kind, id) => `<span class="gc-traffic" data-traffic="${kind}" data-of="${esc(id)}" title="${esc(gcTrafficMore(kind, id))}">${esc(gcTrafficText(kind, id))}</span>`;
+  function gcPaintTraffic() {
+    document.querySelectorAll('[data-traffic]').forEach(x => {
+      const text = gcTrafficText(x.dataset.traffic, x.dataset.of);
+      if (x.textContent !== text) x.textContent = text;
+      x.title = gcTrafficMore(x.dataset.traffic, x.dataset.of);
+    });
+    document.querySelectorAll('[data-traffic-total]').forEach(x => {
+      const t = gcTraffic(x.dataset.trafficTotal, x.dataset.of), text = t && gcSum(t.total) ? `${gcSize(gcSum(t.total))} since ${gcDay(t.since)}` : '';
+      if (x.textContent !== text) x.textContent = text;
+    });
+    const all = el('gc-traffic-all');
+    if (all) all.textContent = gcTrafficAll();
+  }
+  function gcTrafficAll() {
+    const t = ((state.activity || {}).traffic || {}).all;
+    return t && gcSum(t.total) ? `This month: ${gcSize(gcSum(t.month))}. In all: ${gcSize(gcSum(t.total))} since ${gcDay(t.since)}.` : 'Nothing has been counted yet.';
+  }
+  async function pollActivity() {
+    if (document.hidden) return;
+    try { state.activity = await gcApi('/api/activity'); gcPaintTraffic(); } catch (e) {}
+  }
+  async function gcResetTraffic(what, title, body) {
+    const answer = await gcAsk({ title, body, buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Set to zero', kind: 'primary' }] });
+    if (!answer) return;
+    try { state.activity = await gcApi('/api/activity/reset', what); gcPaintTraffic(); renderPage(); } catch (e) { gcToast(e.message, 'bad'); }
   }
 
-  // Start status polling
   setInterval(pollActiveProfiles, 1500);
   setInterval(pollProxyHealth, 5000);
+  setInterval(pollActivity, 10000);
 
-  // Render Engine with Input Focus & Cursor Selection Preservation
   // A popup whose drawing code throws used to leave its state flag set, so every later render() threw too and no button reacted
   // until the page was reloaded.  Draw such a popup as nothing, clear its flag and log the reason.
   function gcSafeModal(name, draw, forget) {
@@ -226,83 +458,123 @@
     catch (e) { console.error('GhostCore: the "' + name + '" popup could not be drawn', e); try { forget(); } catch (e2) {} return ''; }
   }
 
-  // Helper to parse proxy strings: ip:port, ip:port:user:pass, user:pass@ip:port, http://...
-  function parseProxyString(rawStr) {
-    let line = rawStr.trim();
-    if (!line) return null;
+  // ---- Browser engine window -----------------------------------------------------------------------------------------
+  async function openChromiumInstallerModal() {
+    state.chromiumInstallerOpen = true;
+    state.crAdvancedMode = null;
+    state.crSpecificQuery = '';
+    state.chromiumVersions = [];
+    await gcLoadVersions('');
+  }
 
-    let type = 'SOCKS5';
-
-    // Scheme detection (http://, https://, socks5://, socks4://)
-    const lower = line.toLowerCase();
-    if (lower.startsWith('http://')) {
-      type = 'HTTP';
-      line = line.substring(7);
-    } else if (lower.startsWith('https://')) {
-      type = 'HTTPS';
-      line = line.substring(8);
-    } else if (lower.startsWith('socks5://')) {
-      type = 'SOCKS5';
-      line = line.substring(9);
-    } else if (lower.startsWith('socks4://')) {
-      type = 'SOCKS4';
-      line = line.substring(9);
+  async function gcLoadVersions(query) {
+    state.chromiumListState = 'loading';
+    renderPopup();
+    try {
+      const data = await gcApi('/api/system/chromium-versions' + query);
+      state.chromiumVersions = data.versions || [];
+      state.chromiumListState = '';
+      state.chromiumListFrom = data.listFrom || '';
+      state.previousEngine = data.previousEngine === true;
+      state.chromeAvailable = data.chromeAvailable || false;
+      state.chromePath = data.chromePath || '';
+      if (data.availableSeries) state.availableSeries = data.availableSeries;
+      // (an update that has just been clicked: this answer can be from the moment before)
+      if (data.installState && !(gcInstalling() && !GC_BUSY.includes(data.installState.status))) state.chromiumInstallProgress = data.installState;
+    } catch (err) {
+      state.chromiumListState = err.message;
     }
+    if (state.chromiumInstallerOpen) renderPopup();
+    if (gcInstalling()) gcWatchInstall();
+  }
+  const GC_BUSY = ['starting', 'downloading', 'extracting'];
+  function gcInstalling() { return GC_BUSY.includes((state.chromiumInstallProgress || {}).status); }
 
-    let ip = '';
-    let port = '';
-    let username = '';
-    let password = '';
-
-    if (line.includes('@')) {
-      const [authPart, hostPart] = line.split('@');
-      if (authPart.includes(':')) {
-        [username, password] = authPart.split(':');
-      } else {
-        username = authPart;
-      }
-      if (hostPart.includes(':')) {
-        [ip, port] = hostPart.split(':');
-      }
-    } else {
-      const parts = line.split(':');
-      if (parts.length >= 4) {
-        ip = parts[0];
-        port = parts[1];
-        username = parts[2];
-        password = parts[3];
-      } else if (parts.length === 2) {
-        ip = parts[0];
-        port = parts[1];
-      } else if (parts.length === 3) {
-        ip = parts[0];
-        port = parts[1];
-        username = parts[2];
-      }
+  // ---- A newer engine ------------------------------------------------------------------------------------------------
+  async function gcLoadEngineNews(look) {
+    if (look) state.engineLook = look;                   // (set first: the next look at the server must not ask again meanwhile)
+    try { state.engineNews = await gcApi('/api/system/engine-news'); } catch (e) { return; }
+    gcRefreshPage();
+  }
+  function renderEngineNews() {
+    const n = state.engineNews;
+    if (!n || !n.newer || n.later || gcInstalling() || !state.chromeAvailable) return '';
+    return `
+      <div class="gc-news" id="gc-engine-news" role="status">
+        <div>
+          <strong>There is a newer browser engine: Chromium ${esc(n.newest.version)}</strong>
+          <p>You have ${esc(n.installed)}. New versions close security holes, and an old version number stands out a little more every week. Your engine is kept, so you can go back with one click.</p>
+          ${n.tested ? '' : `<p class="gc-news-warn">GhostCore was not tested with series ${esc(n.newest.major)} yet, only up to ${esc(n.testedMajor)}. ${n.safe ? `The safe choice today is ${esc(n.safe.version)}. ` : ''}You can also try ${esc(n.newest.version)}, run tests\\mismatch_probe\\run_probe.py, and go back if something is wrong.</p>`}
+        </div>
+        <div class="gc-news-buttons">
+          <button class="btn-primary btn-engine-update" data-tag="${esc((n.safe || n.newest).tag)}" data-version="${esc((n.safe || n.newest).version)}">${n.tested ? 'Update now' : n.safe ? `Update to ${esc(n.safe.version)}` : `Try ${esc(n.newest.version)}`}</button>
+          ${n.safe ? `<button class="btn-secondary btn-engine-update" data-tag="${esc(n.newest.tag)}" data-version="${esc(n.newest.version)}">Try ${esc(n.newest.version)}</button>` : ''}
+          <button class="btn-secondary" id="btn-engine-later" title="Hides this notice for three days">Later</button>
+        </div>
+      </div>`;
+  }
+  async function gcUpdateEngine(tag, version) {
+    const open = Object.keys(state.activeRunningPids);
+    if (open.length || state.launching.length) {
+      const answer = await gcAsk({
+        title: `Update the browser engine to ${version}?`,
+        body: `<p>${open.length === 1 ? 'One profile is open' : `${open.length || state.launching.length} profiles are open`}. The engine cannot be replaced while it is in use, so ${open.length === 1 ? 'it is' : 'they are'} closed first. Cookies and logins stay.</p>`,
+        buttons: [{ value: 'cancel', label: 'Not now' }, { value: 'ok', label: 'Close them and update', kind: 'primary' }]
+      });
+      if (!answer) return;
+      await Promise.all(open.map(stopRealChrome));
     }
-
-    if (!ip || !port) return null;
-
-    // Smart port heuristic if no explicit scheme was prefixed
-    if (!rawStr.includes('://')) {
-      const portNum = parseInt(port);
-      if ([80, 8080, 3128, 8000, 8888, 8081, 8085, 8443, 8090].includes(portNum)) {
-        type = 'HTTP';
-      } else if ([1080, 1081, 9050, 9150, 1085].includes(portNum)) {
-        type = 'SOCKS5';
-      }
+    openChromiumInstallerModal();
+    await gcInstallEngine(tag);
+  }
+  async function gcInstallEngine(version) {
+    state.chromiumInstallProgress = { status: 'starting', percent: 0 };
+    render();
+    try {
+      await gcApi('/api/system/install-chromium', { version });
+      gcWatchInstall();
+    } catch (err) {
+      state.chromiumInstallProgress = { status: 'error', error: err.message };
+      renderPopup();
     }
+  }
 
-    return {
-      id: `px-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
-      type,
-      ip: ip.trim(),
-      port: port.trim(),
-      username: username.trim(),
-      password: password.trim(),
-      location: 'Custom Proxy',
-      latency: 0
-    };
+  // The version the pages and the profiles show belongs to the installed engine: read it again after a change.
+  async function gcEngineChanged() {
+    try {
+      const v = await gcApi('/api/version');
+      window.detectedMajorVersion = v.major;
+      window.detectedFullVersion = v.full;
+    } catch (e) {}
+    await Promise.all([fetchProfiles(), gcLoadEngineNews()]);
+  }
+
+  let gcWatching = false;
+  async function gcWatchInstall() {
+    if (gcWatching) return;
+    gcWatching = true;
+    let misses = 0;
+    while (misses < 20) {
+      await new Promise(r => setTimeout(r, 700));
+      let data;
+      try { data = await gcApi('/api/system/chromium-status'); misses = 0; } catch (e) { misses++; continue; }
+      state.chromiumInstallProgress = data.installState || null;
+      state.chromeAvailable = data.chromeAvailable;
+      state.chromePath = data.chromePath || '';
+      if (state.chromiumInstallerOpen) renderPopup();
+      if (gcInstalling()) continue;
+      renderPage();
+      const how = data.installState || {};
+      if (how.status === 'ready') {
+        await gcEngineChanged();
+        gcToast(`The browser engine${how.version ? ' ' + how.version : ''} is installed.`);
+        setTimeout(() => { if (state.chromiumInstallerOpen && !gcInstalling()) { state.chromiumInstallerOpen = false; renderPopup(); } }, 2500);
+      } else if (how.status === 'error' && !state.chromiumInstallerOpen) {
+        gcToast('The browser engine was not installed: ' + (how.error || 'unknown reason'), 'bad');
+      }
+      break;
+    }
+    gcWatching = false;
   }
 
   // ---- Professional light shell: icons, menus, cloning, proxy-line hints -------------------------------------------------------------
@@ -311,6 +583,7 @@
     const d = {
       monitor: '<rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8M12 18v3"/>',
       globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/>',
+      gear: '<circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M5.5 18.5l2.1-2.1M16.4 7.6l2.1-2.1"/>',
       dots: '<circle cx="5" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="19" cy="12" r="1.5" fill="currentColor"/>',
       plus: '<path d="M12 5v14M5 12h14"/>',
       dice: '<rect x="4" y="4" width="16" height="16" rx="3"/><circle cx="9" cy="9" r="1" fill="currentColor"/><circle cx="15" cy="9" r="1" fill="currentColor"/><circle cx="12" cy="12" r="1" fill="currentColor"/><circle cx="9" cy="15" r="1" fill="currentColor"/><circle cx="15" cy="15" r="1" fill="currentColor"/>',
@@ -333,6 +606,7 @@
       if (!gcAnyMenuOpen()) return;
       gcCloseMenuState();
       document.querySelectorAll('.gc-menu').forEach(m => m.remove());
+      document.querySelectorAll('[data-menu-toggle]').forEach(b => b.setAttribute('aria-expanded', 'false'));
     };
     document.addEventListener('click', (e) => {
       const t = e.target;
@@ -352,7 +626,8 @@
       <div class="gc-menu" id="gc-row-menu" role="menu" data-for="${id}" style="position: fixed; left: 0; top: 0; right: auto; visibility: hidden; min-width: 230px;">
         <button class="gc-menu-item btn-cookies-prof" role="menuitem" data-id="${id}" title="Manage Profile Cookies & Sessions">Cookies</button>
         <button class="gc-menu-item btn-export-cli" role="menuitem" data-id="${id}" title="Export Profile CLI">Command line (CLI)</button>
-        <button class="gc-menu-item btn-sandbox-prof" role="menuitem" data-id="${id}">Virtual sandbox view</button>
+        <button class="gc-menu-item btn-sandbox-prof" role="menuitem" data-id="${id}" title="What this profile tells websites about itself">Profile summary</button>
+        <button class="gc-menu-item btn-check-prof" role="menuitem" data-id="${id}" title="What a website that looks closely finds out about it">Check this profile…</button>
         <button class="gc-menu-item btn-clone-prof" role="menuitem" data-id="${id}">Clone</button>
         <div class="gc-menu-sep"></div>
         <button class="gc-menu-item danger btn-delete-prof" role="menuitem" data-id="${id}">Delete profile…</button>
@@ -377,51 +652,300 @@
     menu.style.visibility = 'visible';
   }
 
-  function gcCloneProfiles(ids) {
-    let count = 0;
+  // ---- Things done with profiles -------------------------------------------------------------------------------------
+  const gcDirect = () => ({ enabled: false, type: 'SOCKS5', ip: '', port: '', username: '', password: '', location: 'Direct Network', timezone: '' });
+
+  // The proxy part of a profile for a proxy from the pool.  `keep`: the profile's own choices (WebRTC, typed location) that stay.
+  function gcProxyFrom(px, keep) {
+    return {
+      ...(keep || {}), enabled: true, type: px.type || 'SOCKS5', ip: px.ip, port: String(px.port), username: px.username || '', password: px.password || '',
+      ...(px.location ? { location: px.location, countryCode: px.countryCode || '', country: px.country || '', city: px.city || '', timezone: px.timezone || '', geoFor: GCProxy.address(px) } : {})
+    };
+  }
+
+  function gcCloneOf(prof, name) {
+    const c = copyOf(prof);
+    ['fingerprintSeed', 'canvasSeed', 'pid', 'isNew'].forEach(k => delete c[k]);       // its own canvas and audio noise, not the original's
+    if (c.hardware) delete c.hardware.canvasSeed;
+    c.id = gcNewId('prof');
+    c.status = 'stopped';
+    c.storage = { cookiesCount: 0 };
+    const base = String(name || prof.name || 'Profile').replace(/ \(Copy(?: \d+)?\)$/, '');
+    const names = new Set(state.profiles.map(p => p.name));
+    let n = 1;
+    c.name = `${base} (Copy)`;
+    while (names.has(c.name)) c.name = `${base} (Copy ${++n})`;
+    return c;
+  }
+  async function gcCloneProfiles(ids) {
+    const clones = [];
     (ids || []).forEach(id => {
       const prof = state.profiles.find(p => p.id === id);
-      if (prof) {
-        const cloneName = prof.name.includes('(Copy)') ? `${prof.name.replace(/ \(Copy\).*/, '')} (Copy ${Date.now().toString().slice(-4)})` : `${prof.name} (Copy)`;
-        const clonedProf = {
-          id: `prof-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
-          name: cloneName,
-          tags: [...(prof.tags || ['Custom', 'Chrome'])],
-          status: 'stopped',
-          os: prof.os,
-          browser: prof.browser,
-          useragent: prof.useragent,
-          resolution: { ...prof.resolution },
-          hardware: { ...prof.hardware },
-          proxy: JSON.parse(JSON.stringify(prof.proxy || {})),
-          customExtensions: [...(prof.customExtensions || [])],
-          storage: { cookiesCount: 0 }
-        };
-        state.profiles.push(clonedProf);
-        count++;
-      }
+      if (prof) clones.push(gcCloneOf(prof));
     });
-    if (count === 0) return;
-    saveProfilesBackend();
+    if (!clones.length) return;
     state.selectedProfileIds = [];
-    render();
-    alert(`Successfully cloned specs for ${count} profile${count === 1 ? '' : 's'}!`);
+    if (!await gcSaveProfiles(clones, { position: 'end' })) gcToast(`${many(clones.length, 'profile')} cloned: same settings and proxy, but no cookies and a canvas pattern of its own.`);
+  }
+
+  async function gcDeleteProfiles(ids) {
+    const list = ids.map(id => state.profiles.find(p => p.id === id)).filter(Boolean);
+    if (!list.length) return;
+    const running = list.filter(gcIsRunning).length;
+    const names = list.slice(0, 5).map(p => `<strong>${esc(p.name)}</strong>`).join(', ') + (list.length > 5 ? ` and ${list.length - 5} more` : '');
+    const answer = await gcAsk({
+      title: list.length === 1 ? 'Delete this profile?' : `Delete ${list.length} profiles?`,
+      body: `<p>${names}${running ? `<br>${running === 1 ? 'One browser is' : running + ' browsers are'} open and will be closed.` : ''}</p>
+        <label class="gc-ask-check"><input type="checkbox" name="erase"> <span>Also erase what ${list.length === 1 ? 'its browser' : 'their browsers'} stored on this PC: cookies, logins, history. This cannot be undone.</span></label>
+        <p class="gc-ask-hint">Without the tick the browser data stays on this PC. You find it later under ⋯, Left-over browser data.</p>`,
+      buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Delete', kind: 'danger' }]
+    });
+    if (!answer) return;
+    try {
+      const data = await gcApi('/api/profiles/delete', { ids: list.map(p => p.id), erase: answer.form.erase });
+      if (!gcTakeProfiles(data.profiles, data.revision)) await fetchProfiles();
+      renderPage();
+      const left = data.notErased || [];
+      if (left.length) gcToast(`Deleted, but the browser data of ${many(left.length, 'profile')} could not be erased (${left[0].error}). You find it under ⋯, Left-over browser data.`, 'bad');
+      else gcToast(`${many(list.length, 'profile')} deleted${answer.form.erase ? ', browser data erased' : ''}.`);
+    } catch (e) {
+      gcToast('Not deleted: ' + e.message, 'bad');
+      fetchProfiles();
+    }
+  }
+
+  // Browser folders on the disk that no profile uses any more
+  async function gcShowLeftovers() {
+    let found;
+    try { found = (await gcApi('/api/profiles/leftovers')).folders; } catch (e) { gcToast(e.message, 'bad'); return; }
+    if (!found.length) { gcToast('There is no left-over browser data on this PC.', 'info'); return; }
+    const size = mb => mb >= 1024 ? (mb / 1024).toFixed(1) + ' GB' : Math.round(mb) + ' MB';
+    const answer = await gcAsk({
+      title: 'Left-over browser data', wide: true,
+      body: `<p>These folders belong to profiles that were deleted. They still hold cookies, logins and history.</p>
+        <div class="gc-ask-list">${found.map(f => `<label class="gc-ask-check"><input type="checkbox" name="folders" value="${esc(f.folder)}" checked> <span><strong>${esc(f.folder)}</strong><br>${size(f.megabytes)}, last used ${esc(new Date(f.lastUsed * 1000).toLocaleDateString())}</span></label>`).join('')}</div>
+        <p class="gc-ask-hint">Erasing cannot be undone. Total: ${size(found.reduce((n, f) => n + f.megabytes, 0))}.</p>`,
+      buttons: [{ value: 'cancel', label: 'Keep everything' }, { value: 'ok', label: 'Erase the ticked folders', kind: 'danger' }],
+      check: form => (form.folders || []).length ? '' : 'Tick at least one folder.'
+    });
+    if (!answer) return;
+    try {
+      const data = await gcApi('/api/profiles/leftovers/erase', { folders: answer.form.folders });
+      if (data.notErased.length) gcToast(`${many(data.notErased.length, 'folder')} could not be erased: ${data.notErased[0].error}`, 'bad');
+      if (data.erased.length) gcToast(`${many(data.erased.length, 'folder')} erased.`);
+    } catch (e) { gcToast(e.message, 'bad'); }
+  }
+
+  async function gcAssignProxies(ids) {
+    const option = px => `<option value="${esc(px.id)}">[${esc(px.type)}] ${esc(GCProxy.address(px))}${px.location ? ' (' + esc(px.location) + ')' : ''}</option>`;
+    const answer = await gcAsk({
+      title: `Proxy for ${many(ids.length, 'profile')}`,
+      body: `<label class="gc-ask-field">Use<select name="proxy" class="select-field">
+          <option value="spread" ${state.proxies.length ? '' : 'disabled'}>The saved proxies in turn, one after the other (${state.proxies.length})</option>
+          <option value="direct" ${state.proxies.length ? '' : 'selected'}>No proxy (direct connection)</option>
+          ${state.proxies.length ? `<optgroup label="The same proxy for all">${state.proxies.map(option).join('')}</optgroup>` : ''}</select></label>
+        <label class="gc-ask-check"><input type="checkbox" name="working" checked> <span>In turn: leave out proxies that did not work in their last test</span></label>
+        <p class="gc-ask-hint">Browsers that are open now keep their old proxy until they are stopped and started again.</p>`,
+      buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Assign', kind: 'primary' }]
+    });
+    if (!answer) return;
+    const how = answer.form.proxy;
+    let pool = how === 'direct' ? [] : how === 'spread' ? state.proxies.filter(px => !answer.form.working || (state.proxyHealthMap[px.id] || { online: true }).online) : state.proxies.filter(px => px.id === how);
+    if (how !== 'direct' && !pool.length) { gcToast('None of the saved proxies worked in its last test. Test them on the Proxies page first.', 'bad'); return; }
+    const changed = ids.map(id => state.profiles.find(p => p.id === id)).filter(Boolean).map((p, i) => {
+      const c = copyOf(p), keep = gcProxyChoicesToKeep(p.proxy);
+      c.proxy = pool.length ? gcProxyFrom(pool[i % pool.length], keep) : { ...keep, ...gcDirect() };
+      return c;
+    });
+    if (!await gcSaveProfiles(changed)) gcToast(how === 'direct' ? `${many(changed.length, 'profile')} set to a direct connection.` : `Proxies assigned to ${many(changed.length, 'profile')}.`);
+  }
+
+  async function gcNewFingerprints(ids) {
+    const answer = await gcAsk({
+      title: `New fingerprint for ${many(ids.length, 'profile')}?`,
+      body: '<p>Each one becomes another machine this PC can honestly claim to be: graphics card, threads, memory, screen, and new canvas and audio noise.</p><p class="gc-ask-hint">Websites where such a profile is logged in will see a different computer with the same login.</p>',
+      buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Change them', kind: 'primary' }]
+    });
+    if (!answer) return;
+    const changed = ids.map(id => state.profiles.find(p => p.id === id)).filter(Boolean).map(p => {
+      const c = copyOf(p), hw = gcR().randomHardware(gcR().rng, gcHost());
+      c.fingerprintSeed = 'fp_' + Array.from(crypto.getRandomValues(new Uint32Array(4))).map(n => n.toString(36)).join('');
+      c.hardware = Object.assign({}, c.hardware || {}, hw.hardware, { canvasNoise: 'Noise' });
+      c.resolution = hw.resolution;
+      c.os = hw.os;
+      c.useragent = gcUserAgent();
+      c.browser = gcBrowserLabel();
+      return c;
+    });
+    if (!await gcSaveProfiles(changed)) gcToast(`${many(changed.length, 'profile')} got a new fingerprint. Open browsers keep the old one until they are started again.`);
+  }
+
+  // ---- Backup and restore --------------------------------------------------------------------------------------------
+  // The file holds the settings of all profiles and the proxy pool; cookies and logins stay in the browser folders.  Proxy passwords are left
+  // out, or everything is encrypted with a password of the person's choice (AES-256-GCM, key from PBKDF2-SHA-256).
+  const GC_ROUNDS = 600000;
+  const gcB64 = buffer => { let s = ''; new Uint8Array(buffer).forEach(b => { s += String.fromCharCode(b); }); return btoa(s); };
+  const gcFromB64 = text => Uint8Array.from(atob(text), c => c.charCodeAt(0));
+  async function gcBackupKey(password, salt, rounds) {
+    const raw = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']);
+    return crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: rounds }, raw, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  }
+  async function gcEncryptBackup(content, password) {
+    const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
+    const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await gcBackupKey(password, salt, GC_ROUNDS), new TextEncoder().encode(JSON.stringify(content)));
+    return { ghostcoreBackup: 2, encrypted: true, rounds: GC_ROUNDS, salt: gcB64(salt), iv: gcB64(iv), data: gcB64(data) };
+  }
+  async function gcDecryptBackup(file, password) {
+    const rounds = Math.min(5000000, Math.max(1, Number(file.rounds) || GC_ROUNDS));
+    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: gcFromB64(file.iv) }, await gcBackupKey(password, gcFromB64(file.salt), rounds), gcFromB64(file.data));
+    return JSON.parse(new TextDecoder().decode(plain));
+  }
+
+  async function gcBackup() {
+    if (!state.profiles.length && !state.proxies.length) { gcToast('There is nothing to back up yet.', 'info'); return; }
+    const canEncrypt = !!(window.crypto && crypto.subtle);
+    const answer = await gcAsk({
+      title: 'Back up all profiles',
+      body: `<p>${many(state.profiles.length, 'profile')} and ${many(state.proxies.length, 'proxy', 'proxies')} go into one file. Cookies and logins are not in it: they stay in the browser folders on this PC.</p>
+        <label class="gc-ask-check"><input type="radio" name="how" value="plain" checked> <span><strong>Without proxy passwords</strong><br>Anybody may read the file. You type the passwords in again after a restore on another PC.</span></label>
+        <label class="gc-ask-check"><input type="radio" name="how" value="secret" ${canEncrypt ? '' : 'disabled'}> <span><strong>With proxy passwords, encrypted</strong><br>${canEncrypt ? 'Choose a password for the file. Without it nobody can open the backup, also not you.' : 'Only possible when the dashboard is opened on this PC itself (localhost).'}</span></label>
+        <label class="gc-ask-field gc-ask-secret">Password for the file<input type="password" name="password" class="input-field" autocomplete="new-password"></label>
+        <label class="gc-ask-field gc-ask-secret">The same password again<input type="password" name="again" class="input-field" autocomplete="new-password"></label>`,
+      buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Save the file', kind: 'primary' }],
+      check: f => f.how !== 'secret' ? '' : f.password.length < 8 ? 'Use at least 8 characters for the password.' : f.password !== f.again ? 'The two passwords are not the same.' : ''
+    });
+    if (!answer) return;
+    const secret = answer.form.how === 'secret';
+    const clean = v => { const c = copyOf(v); [c, c.proxy].forEach(x => { if (x && x.password !== undefined && !secret) x.password = ''; }); delete c.status; delete c.pid; return c; };
+    let content = { ghostcoreBackup: 2, created: new Date().toISOString(), passwords: secret, profiles: state.profiles.map(clean), proxies: state.proxies.map(clean) };
+    try { if (secret) content = await gcEncryptBackup(content, answer.form.password); } catch (e) { gcToast('The file could not be encrypted: ' + e.message, 'bad'); return; }
+    gcDownload(`ghostcore_backup_${gcStamp()}${secret ? '_encrypted' : ''}.json`, JSON.stringify(content, null, 2), 'application/json');
+    gcToast(secret ? 'Encrypted backup saved. Keep its password in a safe place.' : 'Backup saved without proxy passwords.');
+  }
+
+  // What is in a backup file: { profiles, proxies, passwords } or an Error with a sentence.
+  async function gcReadBackup(text) {
+    let file;
+    try { file = JSON.parse(text); } catch (e) { throw new Error('This file is not a GhostCore backup.'); }
+    if (file && file.encrypted) {
+      if (!(window.crypto && crypto.subtle)) throw new Error('An encrypted backup can only be opened when the dashboard runs on this PC itself (localhost).');
+      let inside = null;
+      const answer = await gcAsk({
+        title: 'This backup is encrypted',
+        body: '<label class="gc-ask-field">Password of the file<input type="password" name="password" class="input-field" autocomplete="off"></label>',
+        buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Open', kind: 'primary' }], check: f => f.password ? '' : 'Type the password.'
+      });
+      if (!answer) return null;
+      try { inside = await gcDecryptBackup(file, answer.form.password); } catch (e) { throw new Error('The password is wrong, or the file is damaged.'); }
+      file = inside;
+    }
+    const listOf = v => (Array.isArray(v) ? v : []).filter(x => x && typeof x === 'object' && !Array.isArray(x));
+    const profiles = listOf(Array.isArray(file) ? file : file && file.profiles), proxies = listOf(file && file.proxies).filter(p => p.ip);
+    if (!profiles.length && !proxies.length) throw new Error('There are no profiles in this file.');
+    const seen = new Set();
+    profiles.forEach(p => {
+      if (typeof p.id !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(p.id) || p.id.includes('..') || seen.has(p.id)) p.id = gcNewId('prof');
+      seen.add(p.id);
+      ['resolution', 'hardware', 'proxy', 'storage'].forEach(k => { if (p[k] !== undefined && (typeof p[k] !== 'object' || p[k] === null || Array.isArray(p[k]))) delete p[k]; });
+      delete p.status; delete p.pid;
+    });
+    return { profiles, proxies };
+  }
+
+  async function gcRestore(file) {
+    let found;
+    try { found = await gcReadBackup(await file.text()); } catch (e) { gcToast(`"${file.name}": ${e.message}`, 'bad'); return; }
+    if (!found) return;
+    const have = new Map(state.profiles.map(p => [p.id, p]));
+    const fresh = found.profiles.filter(p => !have.has(p.id)), known = found.profiles.filter(p => have.has(p.id));
+    const lost = state.profiles.filter(p => !found.profiles.some(q => q.id === p.id));
+    const answer = await gcAsk({
+      title: 'Restore from a backup', wide: true,
+      body: `<p><strong>${esc(file.name)}</strong> holds ${many(found.profiles.length, 'profile')}${found.proxies.length ? ` and ${many(found.proxies.length, 'proxy', 'proxies')}` : ''}. ${fresh.length} of the profiles ${fresh.length === 1 ? 'is' : 'are'} not in your list, ${known.length} ${known.length === 1 ? 'is' : 'are'} there already.</p>
+        <label class="gc-ask-check"><input type="radio" name="how" value="add" checked> <span><strong>Add what is missing</strong><br>The ${many(fresh.length, 'missing profile')} ${fresh.length === 1 ? 'is' : 'are'} added. Your ${many(have.size, 'profile')} stay exactly as they are.</span></label>
+        <label class="gc-ask-check"><input type="radio" name="how" value="merge" ${known.length ? '' : 'disabled'}> <span><strong>Add, and set the known ones back</strong><br>${known.length ? `${many(known.length, 'profile')} you have now ${known.length === 1 ? 'gets' : 'get'} the settings from the backup.` : 'None of them is in your list.'}</span></label>
+        <label class="gc-ask-check"><input type="radio" name="how" value="replace"> <span><strong>Replace everything</strong><br>${lost.length ? `${many(lost.length, 'profile')} that ${lost.length === 1 ? 'is' : 'are'} not in the backup ${lost.length === 1 ? 'is' : 'are'} removed from the list.` : 'Your list becomes the list in the backup.'}</span></label>`,
+      buttons: [{ value: 'cancel', label: 'Cancel', id: 'gc-restore-cancel' }, { value: 'ok', label: 'Restore', kind: 'primary', id: 'gc-restore-ok' }],
+      check: f => f.how === 'replace' && lost.some(gcIsRunning) ? 'A profile that would be removed is running. Stop it first.' : ''
+    });
+    if (!answer) return;
+    const how = answer.form.how, use = how === 'add' ? fresh : found.profiles;
+    // a backup without passwords does not wipe out the ones that are stored here for the same login
+    let missing = 0;
+    use.forEach(p => {
+      if (!p.proxy || !p.proxy.enabled || p.proxy.password || !p.proxy.username) return;
+      const same = x => x && x.password && GCProxy.key(x) === GCProxy.key(p.proxy);
+      const source = [(have.get(p.id) || {}).proxy].concat(state.proxies).find(same);
+      if (source) p.proxy.password = source.password; else missing++;
+    });
+    // a file opens no door by itself: an automation port or private addresses stay closed unless this very profile has them open here already
+    const doors = use.filter(p => {
+      const mine = have.get(p.id) || {}, port = p.automationPort === true && mine.automationPort !== true, net = !!p.proxy && p.proxy.privateNetwork === true && (mine.proxy || {}).privateNetwork !== true;
+      if (port) delete p.automationPort;
+      if (net) delete p.proxy.privateNetwork;
+      return port || net;
+    }).length;
+    try {
+      let data;
+      if (how === 'replace') data = await gcApi('/api/profiles/save', { profiles: use });
+      else if (use.length) data = await gcApi('/api/profiles/update', { upsert: use, position: 'end' });
+      if (data && !gcTakeProfiles(data.profiles, data.revision)) await fetchProfiles();
+      const pool = found.proxies.length ? await gcAddProxies(found.proxies.filter(px => GCProxy.isPort(String(px.port))).map(px => ({ type: String(px.type || 'SOCKS5').toUpperCase(), ip: String(px.ip), port: String(px.port), username: String(px.username || ''), password: String(px.password || ''), guessed: false }))) : null;
+      renderPage();
+      gcToast(`Restored: ${many(use.length, 'profile')}${pool && pool.fresh ? `, ${many(pool.fresh, 'proxy', 'proxies')} added to the pool` : ''}.${missing ? ` ${many(missing, 'proxy password')} ${missing === 1 ? 'is' : 'are'} not in the file: type ${missing === 1 ? 'it' : 'them'} in again.` : ''}${doors ? ` In ${many(doors, 'profile')} the automation port or private addresses were allowed; that is switched off now, switch it on again where you need it.` : ''}`, missing || doors ? 'info' : 'ok');
+    } catch (e) {
+      gcToast('Not restored: ' + e.message, 'bad');
+      fetchProfiles();
+    }
+  }
+
+  // ---- Proxies: test -------------------------------------------------------------------------------------------------
+  function gcTestSentence(r) {
+    if (r.status !== 'online' && !r.success) return r.error || 'It does not work.';
+    const where = r.exitIp ? `websites see ${r.exitIp}${r.location ? ` (${r.location})` : ''}` : r.placeOf === 'entry' && r.location ? `its own address is in ${r.location}; where it comes out could not be looked up` : 'where it comes out could not be looked up';
+    return `Works: ${r.detectedType}, ${r.latency} ms, ${where}.${r.notice ? ' ' + r.notice : ''}`;
+  }
+  async function gcTestProxy(px) {
+    if (state.testingProxies.includes(px.id)) return;
+    state.testingProxies = state.testingProxies.concat(px.id);
+    renderPage();
+    try {
+      const r = await gcApi('/api/proxy/test', { id: px.id, type: px.type, ip: px.ip, port: px.port, username: px.username, password: px.password });
+      gcToast(`${GCProxy.address(px)}: ${gcTestSentence(r)}`, r.success ? 'ok' : 'bad');
+    } catch (e) {
+      gcToast(`${GCProxy.address(px)}: ${e.message}`, 'bad');
+    }
+    state.testingProxies = state.testingProxies.filter(id => id !== px.id);
+    await fetchProfiles();
+  }
+  async function gcTestAllProxies() {
+    if (!state.proxies.length) { gcToast('There are no proxies to test yet.', 'info'); return; }
+    state.testingAll = true;
+    renderPage();
+    try {
+      const data = await gcApi('/api/proxies/test-all', { proxies: state.proxies });
+      const good = data.results.filter(r => r.status === 'online'), changed = good.filter(r => r.typeChanged).length;
+      gcToast(`${many(data.results.length, 'proxy', 'proxies')} tested: ${good.length} working, ${data.results.length - good.length} not working.${changed ? ` The type of ${changed} was corrected.` : ''}`, good.length ? 'ok' : 'bad');
+    } catch (e) {
+      gcToast('The test did not run: ' + e.message, 'bad');
+    }
+    state.testingAll = false;
+    await fetchProfiles();
   }
 
   // What the "Add proxies" box understood: one line per pasted proxy (the same parser the Add button uses).
   function gcPasteHints(text) {
-    const lines = String(text || '').split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = String(text || '').split('\n').map(l => l.trim()).filter(l => l && l[0] !== '#');
     let ok = 0;
     const shown = lines.slice(0, 6).map(line => {
-      const parsed = parseProxyString(line);
+      const parsed = GCProxy.parse(line);
       if (parsed) {
         ok++;
-        const explicit = line.includes('://');
-        return `<div class="gc-paste-hint"><span class="tag" style="color: var(--success);">${esc(parsed.type)}</span><span style="font-family: var(--font-mono); color: var(--text-main);">${esc(parsed.ip)}:${esc(parsed.port)}</span><span style="color: var(--text-muted);">${parsed.username ? 'with login · ' : ''}${explicit ? 'type from the address' : 'type guessed from the port, Test all confirms it'}</span></div>`;
+        return `<div class="gc-paste-hint"><span class="tag" style="color: var(--success);">${esc(parsed.type)}</span><span style="font-family: var(--font-mono); color: var(--text-main);">${esc(GCProxy.address(parsed))}</span><span style="color: var(--text-muted);">${parsed.username ? 'with login · ' : ''}${parsed.guessed ? 'type guessed from the port, a test finds out' : 'type from the address'}</span></div>`;
       }
       return `<div class="gc-paste-hint"><span class="tag" style="color: var(--warning);">Cannot read</span><span style="font-family: var(--font-mono); color: var(--text-main); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 320px;">${esc(line.slice(0, 60))}</span><span style="color: var(--text-muted);">Check this line or remove it</span></div>`;
     });
-    lines.slice(6).forEach(line => { if (parseProxyString(line)) ok++; });
+    lines.slice(6).forEach(line => { if (GCProxy.parse(line)) ok++; });
     const more = lines.length > 6 ? `<div class="gc-paste-hint" style="color: var(--text-muted);">and ${lines.length - 6} more line${lines.length - 6 === 1 ? '' : 's'}</div>` : '';
     return { html: shown.join('') + more, ok: ok, total: lines.length };
   }
@@ -436,47 +960,88 @@
     if (status) status.textContent = '';
   }
 
-  function render() {
-    window.__GHOSTCORE_RENDER__ = render;
-    const activeEl = document.activeElement;
-    let activeId = activeEl ? activeEl.id : null;
-    let selStart = (activeEl && typeof activeEl.selectionStart === 'number') ? activeEl.selectionStart : null;
-    let selEnd = (activeEl && typeof activeEl.selectionEnd === 'number') ? activeEl.selectionEnd : null;
+  // ---- Drawing -------------------------------------------------------------------------------------------------------
+  // Two places that are drawn separately: the page, and the window that is open on top of it.
+  function gcRoot(id) {
+    if (!el(id)) el('app').innerHTML = '<div id="gc-page"></div><div id="gc-popup"></div>';
+    return el(id);
+  }
 
-    const app = document.getElementById('app');
-    app.innerHTML = `
+  // Replace what is in `root`, and keep what the person is doing there: focus, cursor, sideways scrolling, and fields marked data-keep.
+  function gcDraw(root, html, bind) {
+    const active = root.contains(document.activeElement) ? document.activeElement : null;
+    const at = active && active.id && { id: active.id, from: typeof active.selectionStart === 'number' ? active.selectionStart : null, to: active.selectionEnd };
+    const kept = Array.from(root.querySelectorAll('[data-keep]')).map(x => [x.id, x.value]);
+    const scrolled = Array.from(root.querySelectorAll('.gc-table-wrap')).map(x => x.scrollLeft);
+    root.innerHTML = html;
+    kept.forEach(([id, value]) => { const x = el(id); if (x) x.value = value; });
+    root.querySelectorAll('.gc-table-wrap').forEach((x, i) => { if (scrolled[i]) x.scrollLeft = scrolled[i]; });
+    bind();
+    const again = at && el(at.id);
+    if (again) {
+      again.focus({ preventScroll: true });
+      if (at.from !== null && typeof again.setSelectionRange === 'function') { try { again.setSelectionRange(at.from, at.to); } catch (e) {} }
+    }
+  }
+
+  function renderPage() {
+    gcDraw(gcRoot('gc-page'), `
       <div class="gc-shell">
         ${renderSidebar()}
         <main class="gc-main">
+          ${renderEngineNews()}
           ${renderHeader()}
           ${state.nav === 'profiles' ? renderProfileView() : ''}
           ${state.nav === 'proxies' ? renderProxyView() : ''}
+          ${state.nav === 'settings' ? renderSettingsView() : ''}
         </main>
       </div>
-
       ${state.rowMenuId ? renderRowMenu() : ''}
+    `, bindPage);
+    gcBindMenuClosers();
+    gcPositionRowMenu();
+  }
+
+  // News from the server: the page is redrawn, but not under the person's hands (an open drop-down list would close).
+  function gcRefreshPage() {
+    const at = document.activeElement;
+    if (at && at.tagName === 'SELECT' && gcRoot('gc-page').contains(at)) {
+      if (!at.dataset.waiting) { at.dataset.waiting = '1'; at.addEventListener('blur', () => setTimeout(renderPage, 0), { once: true }); }
+      return;
+    }
+    renderPage();
+  }
+
+  function gcPopupOpen() {
+    return !!(state.modalOpen || state.bulkModalOpen || state.cookieModalProfileId || state.showSandboxId || state.checkId || state.cliExportProfile || state.chromiumInstallerOpen);
+  }
+  function renderPopup() {
+    const wasOpen = !!gcRoot('gc-popup').firstElementChild, before = document.activeElement;
+    gcDraw(gcRoot('gc-popup'), `
       ${state.modalOpen ? gcSafeModal('profile editor', renderProfileModal, () => { state.modalOpen = false; state.editingProfile = null; }) : ''}
       ${state.bulkModalOpen ? gcSafeModal('bulk create', renderBulkCreateModal, () => { state.bulkModalOpen = false; }) : ''}
       ${state.cookieModalProfileId ? gcSafeModal('cookies', renderCookieModal, () => { state.cookieModalProfileId = null; }) : ''}
-      ${state.showSandboxId ? gcSafeModal('sandbox', renderVirtualSandbox, () => { state.showSandboxId = null; }) : ''}
+      ${state.showSandboxId ? gcSafeModal('summary', renderSummary, () => { state.showSandboxId = null; }) : ''}
+      ${state.checkId ? gcSafeModal('check', renderCheck, () => { state.checkId = null; }) : ''}
       ${state.cliExportProfile ? gcSafeModal('CLI export', renderCliExportModal, () => { state.cliExportProfile = null; }) : ''}
       ${state.chromiumInstallerOpen ? gcSafeModal('browser installer', renderChromiumInstallerModal, () => { state.chromiumInstallerOpen = false; }) : ''}
-    `;
-
-    bindEvents();
-    gcBindMenuClosers();
-    gcPositionRowMenu();
-
-    if (activeId) {
-      const el = document.getElementById(activeId);
-      if (el) {
-        el.focus();
-        if (selStart !== null && selEnd !== null && typeof el.setSelectionRange === 'function') {
-          try { el.setSelectionRange(selStart, selEnd); } catch (e) {}
-        }
-      }
+    `, bindPopup);
+    const shown = el('gc-popup').firstElementChild;
+    if (shown) {
+      const panel = shown.querySelector('.glass-panel') || shown;
+      panel.setAttribute('role', 'dialog');
+      panel.setAttribute('aria-modal', 'true');
+      panel.setAttribute('aria-label', ((panel.querySelector('h3') || {}).textContent || 'GhostCore').trim());
+      panel.tabIndex = -1;
+      if (!wasOpen) { gcCameFrom = before && before.id; panel.focus({ preventScroll: true }); }
+    } else if (wasOpen) {
+      const back = gcCameFrom && el(gcCameFrom);        // back to the button that opened the window
+      if (back) back.focus({ preventScroll: true });
     }
   }
+  let gcCameFrom = null;
+  function render() { renderPage(); renderPopup(); }
+  window.__GHOSTCORE_RENDER__ = render;
 
   function renderSidebar() {
     return `
@@ -499,6 +1064,9 @@
               <span class="nav-label">${gcIcon('globe')} Proxies</span>
               <span class="nav-count">${state.proxies.length}</span>
             </button>
+            <button class="nav-btn ${state.nav === 'settings' ? 'active' : ''}" data-nav="settings" ${state.nav === 'settings' ? 'aria-current="page"' : ''}>
+              <span class="nav-label">${gcIcon('gear')} Settings</span>
+            </button>
           </nav>
         </div>
 
@@ -507,11 +1075,11 @@
             <span style="color: var(--nav-muted); font-weight: 700;">Browser engine</span>
             <span class="badge ${state.chromeAvailable ? 'badge-active' : 'badge-stopped'}" style="font-size: 0.66rem;">${state.chromeAvailable ? 'Ready' : 'Not found'}</span>
           </div>
-          <div style="color: var(--nav-muted); font-size: 0.72rem; word-break: break-all; line-height: 1.4;">${esc(state.chromePath || 'Portable Chromium not found')}</div>
+          <div style="color: var(--nav-muted); font-size: 0.72rem; word-break: break-all; line-height: 1.4;">${state.chromeAvailable ? `<strong style="color: var(--nav-text);">Chromium ${esc(window.detectedFullVersion || '')}</strong><br>` : ''}${esc(state.chromePath || 'Portable Chromium not found')}</div>
           ${!state.chromeAvailable ? `
             <button id="btn-install-chromium-sidebar" class="gc-nav-btn-engine" style="border: none; background: var(--primary); color: #fff;">Install browser engine</button>
           ` : `
-            <button id="btn-install-chromium-sidebar" class="gc-nav-btn-engine" style="border: 1px solid #2a3f6b; background: transparent; color: var(--nav-text);">Switch version</button>
+            <button id="btn-install-chromium-sidebar" class="gc-nav-btn-engine" style="border: 1px solid #2a3f6b; background: transparent; color: var(--nav-text);">Switch version${state.engineNews && state.engineNews.newer ? ` <span class="gc-new-dot" title="Chromium ${esc(state.engineNews.newest.version)} is available">new</span>` : ''}</button>
           `}
         </div>
       </aside>
@@ -520,13 +1088,16 @@
 
   function renderHeader() {
     const onProfiles = state.nav === 'profiles';
+    const [title, about] = {
+      profiles: ['Profiles', 'Every profile opens as its own isolated browser, with its own fingerprint, proxy and session.'],
+      proxies: ['Proxies', 'Add proxies, check that they work, then choose one for each profile.'],
+      settings: ['Settings', 'For the whole program. Every change is stored at once.']
+    }[state.nav];
     return `
       <header class="gc-page-head">
         <div>
-          <h2>${onProfiles ? 'Profiles' : 'Proxies'}</h2>
-          <p>${onProfiles
-            ? 'Every profile opens as its own isolated browser, with its own fingerprint, proxy and session.'
-            : 'Add proxies, check that they work, then choose one for each profile.'}</p>
+          <h2>${title}</h2>
+          <p>${about}</p>
         </div>
         ${onProfiles ? `
           <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
@@ -537,8 +1108,10 @@
               <button class="btn-secondary gc-icon-btn" id="btn-more-menu" data-menu-toggle="more" aria-haspopup="menu" aria-expanded="${state.moreMenuOpen ? 'true' : 'false'}" aria-label="More actions" title="More actions">${gcIcon('dots')}</button>
               ${state.moreMenuOpen ? `
                 <div class="gc-menu" role="menu">
-                  <button class="gc-menu-item" id="btn-backup-profiles" role="menuitem" title="Export all profile configurations into a JSON backup">Back up all profiles</button>
+                  <button class="gc-menu-item" id="btn-backup-profiles" role="menuitem" title="Save the settings of all profiles in one file">Back up all profiles…</button>
                   <button class="gc-menu-item" id="btn-restore-profiles-label" role="menuitem" title="Restore profiles from a JSON backup file">Restore from a backup file…</button>
+                  <div class="gc-menu-sep"></div>
+                  <button class="gc-menu-item" id="btn-leftovers" role="menuitem" title="Cookies, logins and history of profiles that were deleted">Left-over browser data…</button>
                 </div>
               ` : ''}
             </div>
@@ -599,6 +1172,25 @@
            !!(p.proxy && (p.proxy.ip || '').toLowerCase().includes(q));
   }
 
+  // Status of one row: running (with its port), starting, stopped.
+  function gcStatusHtml(p, isRunning, isStarting) {
+    const failed = !isRunning && !isStarting && state.launchErrors[p.id];
+    const port = (/^Port (\d+)$/.exec(state.activeRunningPids[p.id] || '') || [])[1];
+    return isRunning ? `<span class="badge badge-active"${port ? ` title="Automation port for Puppeteer or Playwright: http://127.0.0.1:${esc(port)}"` : ''}><span class="pulse-dot"></span> Running</span>${port ? `<div class="gc-port">port ${esc(port)}</div>` : ''}`
+      : isStarting ? '<span class="badge badge-starting"><span class="pulse-dot"></span> Starting…</span>'
+      : failed ? `<span class="badge ${failed.ask ? 'badge-starting' : 'badge-failed'}">${failed.ask ? 'Waiting for you' : 'Not started'}</span>` : '<span class="badge badge-stopped">Stopped</span>';
+  }
+  // In words what is not right with this profile, on a line of its own under it: there is room for whole sentences.
+  function gcNoteRow(p, isRunning, isStarting) {
+    const failed = !isRunning && !isStarting && state.launchErrors[p.id];
+    const notes = isRunning ? state.notes[p.id] || [] : failed ? [failed.text] : [];
+    if (!notes.length) return '';
+    return `<tr class="gc-note-row" data-notes-of="${esc(p.id)}"><td colspan="6">
+      ${notes.map(n => `<div class="gc-row-note ${failed && !failed.ask ? 'bad' : ''}">${esc(n)}</div>`).join('')}
+      ${failed && failed.ask ? `<button class="btn-secondary btn-launch-anyway" data-id="${esc(p.id)}" data-accept="${esc((failed.accept || [failed.ask]).join(' '))}">Start anyway</button>` : ''}
+    </td></tr>`;
+  }
+
   function renderProfileView() {
     const q = (state.searchQuery || '').trim().toLowerCase();
     const filtered = state.profiles.filter(p => gcProfileMatches(p, q));
@@ -619,8 +1211,9 @@
             <strong>${selCount} selected</strong>
             <button id="bulk-run-btn" class="btn-primary">${gcIcon('play', 14)} Run</button>
             <button id="bulk-stop-btn" class="btn-secondary">${gcIcon('stop', 14)} Stop</button>
+            <button id="bulk-proxy-btn" class="btn-secondary">Assign proxy…</button>
             <button id="bulk-clone-btn" class="btn-secondary">Clone</button>
-            <button id="bulk-fingerprint-btn" class="btn-secondary" title="Give each selected profile a new fingerprint seed">New fingerprint</button>
+            <button id="bulk-fingerprint-btn" class="btn-secondary" title="Make another machine out of each selected profile">New fingerprint…</button>
             <button id="bulk-delete-btn" class="btn-danger">Delete…</button>
             <button id="bulk-clear-btn" class="btn-secondary" style="margin-left: auto; border-color: transparent; background: transparent; color: var(--text-muted);">Clear selection</button>
           </div>
@@ -647,11 +1240,11 @@
                     ? 'No profiles yet. Choose <strong>New profile</strong> to create your first one.'
                     : 'No profile matches your search.'}</td></tr>
                 ` : filtered.map(p => {
-                  const isRunning = !!state.activeRunningPids[p.id] || p.status === 'running';
-                  const pid = state.activeRunningPids[p.id] || p.pid;
-                  const isChecked = selectedSet.has(p.id);
+                  const isRunning = gcIsRunning(p);
+                  const isStarting = !isRunning && state.launching.includes(p.id);
+                  const isChecked = selectedSet.has(p.id), noteRow = gcNoteRow(p, isRunning, isStarting);
                   return `
-                    <tr class="${isChecked ? 'is-selected' : ''}">
+                    <tr class="${isChecked ? 'is-selected' : ''} ${noteRow ? 'has-notes' : ''}">
                       <td style="text-align: center; padding-left: 12px; padding-right: 12px;">
                         <input type="checkbox" class="profile-checkbox" data-id="${esc(p.id)}" aria-label="Select ${esc(p.name)}" ${isChecked ? 'checked' : ''} style="cursor: pointer; width: 18px; height: 18px; accent-color: var(--primary);">
                       </td>
@@ -689,17 +1282,20 @@
                                 <strong style="color: var(--primary); font-family: var(--font-mono);">${esc(p.proxy.ip)}:${esc(p.proxy.port)}</strong>
                                 <span style="color: var(--text-muted); max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${esc(geo.text)}</span>
                               </div>
+                              ${gcTrafficSpan('profiles', p.id)}
                             `;
                           })() : ''}
                         </div>
                       </td>
                       <td>
-                        ${isRunning ? `<span class="badge badge-active"><span class="pulse-dot"></span> Running (PID ${esc(pid)})</span>` : '<span class="badge badge-stopped">Stopped</span>'}
+                        ${gcStatusHtml(p, isRunning, isStarting)}
                       </td>
                       <td style="text-align: right;">
                         <div style="display: flex; justify-content: flex-end; align-items: center; gap: 8px;">
                           ${isRunning ? `
                             <button class="btn-danger btn-stop-prof" data-id="${esc(p.id)}" style="min-width: 92px;">${gcIcon('stop', 14)} Stop</button>
+                          ` : isStarting ? `
+                            <button class="btn-secondary" disabled style="min-width: 92px;">Starting…</button>
                           ` : `
                             <button class="btn-primary btn-launch-prof" data-id="${esc(p.id)}" style="min-width: 92px;">${gcIcon('play', 14)} Launch</button>
                           `}
@@ -707,7 +1303,7 @@
                           <button class="btn-secondary gc-icon-btn btn-row-menu" id="btn-row-menu-${esc(p.id)}" data-menu-toggle="row" data-id="${esc(p.id)}" aria-haspopup="menu" aria-expanded="${state.rowMenuId === p.id ? 'true' : 'false'}" aria-label="More actions for ${esc(p.name)}" title="More actions">${gcIcon('dots')}</button>
                         </div>
                       </td>
-                    </tr>
+                    </tr>${noteRow}
                   `;
                 }).join('')}
               </tbody>
@@ -740,12 +1336,13 @@
 
     // Filtering logic
     const q = (state.proxySearchQuery || '').trim().toLowerCase();
-    const filteredProxies = state.proxies.map((px, originalIdx) => ({ px, originalIdx })).filter(({ px }) => {
+    const filteredProxies = state.proxies.filter(px => {
       if (q) {
         const match = (px.ip || '').toLowerCase().includes(q) ||
-                      (px.port || '').toLowerCase().includes(q) ||
+                      String(px.port || '').includes(q) ||
                       (px.location || '').toLowerCase().includes(q) ||
                       (px.username || '').toLowerCase().includes(q) ||
+                      (px.exitIp || '').toLowerCase().includes(q) ||
                       (px.type || '').toLowerCase().includes(q);
         if (!match) return false;
       }
@@ -774,7 +1371,7 @@
 
         <div class="glass-panel" style="padding: 14px 18px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 14px;">
           <div style="display: flex; align-items: center; gap: 14px; flex-wrap: wrap;">
-            <button id="btn-test-all-proxies-concurrent" class="btn-primary" title="Checks every proxy and detects whether it is SOCKS5 or HTTP">Test all proxies</button>
+            <button id="btn-test-all-proxies-concurrent" class="btn-primary" ${state.testingAll ? 'disabled' : ''} title="Logs in to every proxy, opens a website through it and looks up where it comes out">${state.testingAll ? 'Testing…' : 'Test all proxies'}</button>
             <span style="font-size: 0.85rem; color: var(--text-muted);"><strong style="color: var(--text-strong);">${totalProxies}</strong> total · <strong style="color: var(--success);">${onlineCount}</strong> working · <strong style="color: ${offlineCount ? 'var(--danger)' : 'var(--text-muted)'};">${offlineCount}</strong> not working</span>
           </div>
           <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
@@ -784,8 +1381,8 @@
               <button class="btn-secondary" id="btn-export-menu" data-menu-toggle="export" aria-haspopup="menu" aria-expanded="${state.exportMenuOpen ? 'true' : 'false'}">Export ${gcIcon('chev', 14)}</button>
               ${state.exportMenuOpen ? `
                 <div class="gc-menu" role="menu">
-                  <button class="gc-menu-item" id="btn-export-txt-file" role="menuitem">Export all proxies (.txt)</button>
-                  <button class="gc-menu-item" id="btn-export-working-proxies" role="menuitem">Export working proxies only (.txt)</button>
+                  <button class="gc-menu-item" id="btn-export-txt-file" role="menuitem">Export all proxies (.txt)…</button>
+                  <button class="gc-menu-item" id="btn-export-working-proxies" role="menuitem">Export working proxies only (.txt)…</button>
                 </div>
               ` : ''}
             </div>
@@ -793,7 +1390,7 @@
               <button class="btn-secondary" id="btn-clean-menu" data-menu-toggle="clean" aria-haspopup="menu" aria-expanded="${state.cleanMenuOpen ? 'true' : 'false'}">Clean up ${gcIcon('chev', 14)}</button>
               ${state.cleanMenuOpen ? `
                 <div class="gc-menu" role="menu">
-                  <button class="gc-menu-item" id="btn-purge-dead-proxies" role="menuitem" title="Removes proxies that failed the latency test">Remove proxies that do not work</button>
+                  <button class="gc-menu-item" id="btn-purge-dead-proxies" role="menuitem" title="Removes proxies that failed the latency test">Remove proxies that do not work…</button>
                   <div class="gc-menu-sep"></div>
                   <button class="gc-menu-item danger" id="btn-delete-all-proxies" role="menuitem">Delete all proxies…</button>
                 </div>
@@ -805,9 +1402,9 @@
         <div class="glass-panel" style="padding: 18px 20px; display: flex; flex-direction: column; gap: 12px;">
           <div style="display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap;">
             <h3 style="font-size: 1rem; font-weight: 800; color: var(--text-strong); margin: 0;">Add proxies</h3>
-            <span style="font-size: 0.8rem; color: var(--text-muted);">One per line. Formats: <code>ip:port</code>, <code>ip:port:user:pass</code>, <code>user:pass@ip:port</code> or <code>socks5://…</code></span>
+            <span style="font-size: 0.8rem; color: var(--text-muted);">One per line. Formats: <code>ip:port</code>, <code>ip:port:user:pass</code>, <code>user:pass@ip:port</code>, <code>socks5://…</code>. Types: SOCKS5, SOCKS4, HTTP, HTTPS</span>
           </div>
-          <textarea id="proxy-paste-area" rows="4" class="input-field" aria-label="Paste proxies, one per line" style="font-family: var(--font-mono); font-size: 0.84rem;" placeholder="192.168.1.100:8080:myuser:mypass&#10;104.28.14.92:1080&#10;user:pass@185.220.101.5:8080">${esc(state.proxyPasteText || '')}</textarea>
+          <textarea id="proxy-paste-area" rows="4" class="input-field" aria-label="Paste proxies, one per line" style="font-family: var(--font-mono); font-size: 0.84rem;" placeholder="203.0.113.10:8080:myuser:mypass&#10;socks5://myuser:mypass@gate.example.com:1080&#10;198.51.100.7:1080">${esc(state.proxyPasteText || '')}</textarea>
           <div id="gc-paste-hints" aria-live="polite">${paste.html}</div>
           <div style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
             <button id="btn-import-all-pasted" class="btn-primary">${gcAddLabel(paste.ok)}</button>
@@ -820,27 +1417,25 @@
             <div style="display: grid; grid-template-columns: 1fr 2fr 1fr 2fr 2fr auto; gap: 10px; align-items: end; margin-top: 12px;">
               <div>
                 <label for="px-col-type" style="font-size: 0.76rem; color: var(--text-muted); display: block; margin-bottom: 4px;">Protocol</label>
-                <select id="px-col-type" class="select-field" style="height: 40px;">
-                  <option value="SOCKS5">SOCKS5</option>
-                  <option value="HTTP">HTTP</option>
-                  <option value="HTTPS">HTTPS</option>
+                <select data-keep id="px-col-type" class="select-field" style="height: 40px;">
+                  ${['SOCKS5', 'SOCKS4', 'HTTP', 'HTTPS'].map(t => `<option value="${t}">${t}</option>`).join('')}
                 </select>
               </div>
               <div>
                 <label for="px-col-ip" style="font-size: 0.76rem; color: var(--text-muted); display: block; margin-bottom: 4px;">IP address or host</label>
-                <input type="text" id="px-col-ip" class="input-field" placeholder="192.168.1.100" style="height: 40px;">
+                <input type="text" data-keep id="px-col-ip" class="input-field" placeholder="203.0.113.10" style="height: 40px;">
               </div>
               <div>
                 <label for="px-col-port" style="font-size: 0.76rem; color: var(--text-muted); display: block; margin-bottom: 4px;">Port</label>
-                <input type="text" id="px-col-port" class="input-field" placeholder="8080" style="height: 40px;">
+                <input type="text" data-keep id="px-col-port" class="input-field" placeholder="8080" style="height: 40px;">
               </div>
               <div>
                 <label for="px-col-user" style="font-size: 0.76rem; color: var(--text-muted); display: block; margin-bottom: 4px;">Username (optional)</label>
-                <input type="text" id="px-col-user" class="input-field" placeholder="Username" style="height: 40px;">
+                <input type="text" data-keep id="px-col-user" class="input-field" placeholder="Username" style="height: 40px;">
               </div>
               <div>
                 <label for="px-col-pass" style="font-size: 0.76rem; color: var(--text-muted); display: block; margin-bottom: 4px;">Password (optional)</label>
-                <input type="password" id="px-col-pass" class="input-field" placeholder="Password" autocomplete="off" style="height: 40px;">
+                <input type="password" data-keep id="px-col-pass" class="input-field" placeholder="Password" autocomplete="off" style="height: 40px;">
               </div>
               <div>
                 <button id="btn-save-col-proxy" class="btn-primary" style="height: 40px;">Save proxy</button>
@@ -859,7 +1454,7 @@
             </div>
             <div class="gc-seg" role="group" aria-label="Show proxies by protocol">
               ${segProto('all', 'All types')}
-              ${segProto('socks5', `SOCKS5 (${socksCount})`)}
+              ${segProto('socks5', `SOCKS (${socksCount})`)}
               ${segProto('http', `HTTP (${httpCount})`)}
             </div>
           </div>
@@ -868,20 +1463,22 @@
 
         <div class="glass-panel" style="overflow: hidden;">
           <div class="gc-table-wrap">
-            <table class="gc-table" style="min-width: 760px;">
+            <table class="gc-table" style="min-width: 860px;">
               <thead>
                 <tr>
                   <th>Type and address</th>
                   <th>Port</th>
                   <th>Login</th>
                   <th>Location and speed</th>
+                  <th>Traffic</th>
                   <th style="text-align: right;">Actions</th>
                 </tr>
               </thead>
               <tbody>
                 ${filteredProxies.length === 0 ? `
-                  <tr><td colspan="5" class="gc-empty">${totalProxies === 0 ? 'No proxies yet. Paste them in the box above or import a .txt file.' : 'No proxy matches your search or filter.'}</td></tr>
-                ` : filteredProxies.map(({ px, originalIdx }) => {
+                  <tr><td colspan="6" class="gc-empty">${totalProxies === 0 ? 'No proxies yet. Paste them in the box above or import a .txt file.' : 'No proxy matches your search or filter.'}</td></tr>
+                ` : filteredProxies.map(px => {
+                  const testing = state.testingAll || state.testingProxies.includes(px.id);
                   const h = state.proxyHealthMap[px.id];
                   let latencyBadge = `<span style="font-size: 0.78rem; color: var(--text-muted); font-weight: 600;">Not tested yet</span>`;
                   if (h !== undefined) {
@@ -890,7 +1487,7 @@
                       const col = ms < 250 ? 'var(--success)' : 'var(--warning)';
                       latencyBadge = `<span style="color: ${col}; font-size: 0.78rem; font-weight: 700;">${esc(ms)} ms · working</span>`;
                     } else {
-                      latencyBadge = `<span style="color: var(--danger); font-size: 0.78rem; font-weight: 700;">Not working</span>`;
+                      latencyBadge = `<span style="color: var(--danger); font-size: 0.78rem; font-weight: 700;">Not working</span>${h.error ? `<div class="gc-row-note bad" title="${esc(h.error)}">${esc(h.error)}</div>` : ''}`;
                     }
                   } else if (px.latency && px.latency > 0) {
                     latencyBadge = `<span style="color: var(--success); font-size: 0.78rem; font-weight: 700;">${esc(px.latency)} ms</span>`;
@@ -900,7 +1497,7 @@
                     <tr>
                       <td>
                         <div style="display: flex; align-items: center; gap: 10px;">
-                          <button class="btn-toggle-px-protocol" data-idx="${originalIdx}" title="Click to switch type: SOCKS5 or HTTP" style="cursor: pointer; font-family: inherit; font-size: 0.74rem; font-weight: 800; min-height: 28px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--border-strong); background: ${(px.type || '').toUpperCase().includes('HTTP') ? 'rgba(180,83,9,0.08)' : 'var(--primary-soft)'}; color: ${(px.type || '').toUpperCase().includes('HTTP') ? 'var(--warning)' : 'var(--primary)'};">
+                          <button class="btn-toggle-px-protocol" data-id="${esc(px.id)}" title="Click to switch type: SOCKS5 or HTTP (a test finds the right one by itself)" style="cursor: pointer; font-family: inherit; font-size: 0.74rem; font-weight: 800; min-height: 28px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--border-strong); background: ${(px.type || '').toUpperCase().includes('HTTP') ? 'rgba(180,83,9,0.08)' : 'var(--primary-soft)'}; color: ${(px.type || '').toUpperCase().includes('HTTP') ? 'var(--warning)' : 'var(--primary)'};">
                             ${esc(px.type || 'SOCKS5')} ⇄
                           </button>
                           <strong style="font-family: var(--font-mono); color: var(--text-strong); font-size: 0.9rem;">${esc(px.ip)}</strong>
@@ -909,13 +1506,20 @@
                       <td><span style="font-family: var(--font-mono); color: var(--text-muted); font-size: 0.88rem;">${esc(px.port)}</span></td>
                       <td><span style="font-size: 0.84rem; color: ${px.username ? 'var(--text-strong)' : 'var(--text-dim)'};">${px.username ? esc(px.username) : 'None'}</span></td>
                       <td>
-                        <div style="font-size: 0.84rem; color: var(--text-strong);">${esc(px.location || 'Custom Proxy')}</div>
+                        <div style="font-size: 0.84rem; color: var(--text-strong);">${esc(px.location || 'Place not looked up yet')}${px.exitIp ? ` <span style="color: var(--text-muted); font-family: var(--font-mono); font-size: 0.76rem;" title="The address websites see">→ ${esc(px.exitIp)}</span>` : ''}</div>
                         <div style="margin-top: 2px;">${latencyBadge}</div>
+                      </td>
+                      <td>
+                        ${gcTrafficSpan('proxies', px.id)}
+                        <div class="gc-traffic-total">
+                          <span data-traffic-total="proxies" data-of="${esc(px.id)}">${(t => t && gcSum(t.total) ? esc(`${gcSize(gcSum(t.total))} since ${gcDay(t.since)}`) : '')(gcTraffic('proxies', px.id))}</span>
+                          ${gcTraffic('proxies', px.id) ? `<button class="gc-link btn-reset-traffic" data-id="${esc(px.id)}" title="Count from zero again, for example when a new month of your plan begins">Reset</button>` : ''}
+                        </div>
                       </td>
                       <td style="text-align: right;">
                         <div style="display: flex; gap: 8px; justify-content: flex-end;">
-                          <button class="btn-secondary btn-test-px-row" data-idx="${originalIdx}">Test</button>
-                          <button class="btn-danger btn-del-px-row" data-idx="${originalIdx}">Delete</button>
+                          <button class="btn-secondary btn-test-px-row" data-id="${esc(px.id)}" ${testing ? 'disabled' : ''}>${testing ? 'Testing…' : 'Test'}</button>
+                          <button class="btn-danger btn-del-px-row" data-id="${esc(px.id)}">Delete</button>
                         </div>
                       </td>
                     </tr>
@@ -930,6 +1534,135 @@
     `;
   }
 
+
+  // ---- Settings page -------------------------------------------------------------------------------------------------
+  // [name, title, what it does].  The switches themselves live in app_settings.py.
+  const GC_SETTINGS = [
+    ['Browser engine', [
+      ['engineCheck', 'Tell me when there is a newer browser engine', 'Looks at the list of releases on GitHub twice a day at most, and only while this page is open. Nothing about you or your profiles is sent.']
+    ]],
+    ['Address of a profile', [
+      ['warnExitChange', 'Tell me when a profile comes out somewhere else than last time', 'Another country, or another address of a proxy that used to keep one. Only for profiles with a proxy. With a rotating proxy it is said once and not at every start.'],
+      ['askCountryChange', 'Do not open the browser in another country before I say yes', 'The start waits, and the profile shows a "Start anyway" button. Helps when an account must never be seen in a second country by accident.'],
+      ['warnSharedExit', 'Tell me when two profiles come out at the same address', 'Websites can connect profiles that share an address. Switch this off when you share a proxy on purpose.']
+    ]]
+  ];
+  async function gcLoadSettings() {
+    try { [state.settings, state.killSwitch] = [(await gcApi('/api/settings')).settings, await gcApi('/api/system/kill-switch')]; }
+    catch (e) { gcToast('The settings could not be loaded: ' + e.message, 'bad'); }
+    renderPage();
+    gcWatchKillSwitch();
+  }
+
+  // ---- Kill switch: a rule in the Windows Firewall (firewall.py).  Turning it on or off takes the person's yes to a question of Windows, so it has a button, not a tick box.
+  function gcKillSwitchLook() {
+    const k = state.killSwitch, t = k && k.tested, at = t ? new Date(t.at * 1000).toLocaleString() : '';
+    if (!k) return { badge: 'badge-stopped', label: '…', text: '' };
+    if (k.busy === 'asking') return { badge: 'badge-starting', label: 'Waiting for you', text: 'Windows is asking for your permission. If you do not see the question, look for a blinking symbol in the task bar.' };
+    if (k.busy === 'testing') return { badge: 'badge-starting', label: 'Testing…', text: 'The browser tries to get out directly. That takes a few seconds.' };
+    if (!k.available) return { badge: 'badge-stopped', label: 'Not available', text: k.why };
+    if (!k.on && k.there) return { badge: 'badge-failed', label: 'Not right', text: 'A rule of GhostCore is in the Windows Firewall, but it is switched off there or does not cover everything. Turn it on again to put it right, or turn it off to take it away.' };
+    if (!k.on) return k.wanted ? { badge: 'badge-failed', label: 'Missing', text: 'It is meant to be on, but the rule is not in the Windows Firewall any more. Profiles with a proxy ask you before they start. Turn it on again, or turn it off for good.' }
+      : { badge: 'badge-stopped', label: 'Off', text: 'The browser itself takes care that everything goes through the proxy. Nothing outside the browser would stop it if that ever failed.' };
+    if (k.offFor.length) return { badge: 'badge-failed', label: 'No effect', text: `The rule is there, but the Windows Firewall is switched off for ${k.offFor.join(' and ')} networks. Switch it on in Windows (Windows Security, Firewall and network protection).` };
+    if (t && t.result === 'open') return { badge: 'badge-failed', label: 'No effect', text: `The rule is there, but Windows does not apply it: a direct connection got through (${at}). Another security program may manage the firewall of this PC.` };
+    return { badge: 'badge-active', label: 'On', text: t && t.result === 'refused' ? `Windows refused a direct connection when it was tried (${at}).` : t && t.result === 'offline' ? 'The rule is in place. It could not be tried, because this PC has no network right now.' : 'The rule is in place. It was not tried yet.' };
+  }
+  function renderKillSwitch() {
+    const k = state.killSwitch, look = gcKillSwitchLook(), can = k && k.available && !k.busy;
+    return `
+      <section class="glass-panel" id="gc-kill-switch">
+        <h3>Kill switch <span class="badge ${look.badge}">${esc(look.label)}</span></h3>
+        <p>A rule in the Windows Firewall that lets GhostCore's browser talk to this PC only. A profile with a proxy then reaches the internet through GhostCore and its proxy or not at all, and Windows itself sees to that. Profiles without a proxy keep working: they start from a copy of the browser that the rule does not cover.</p>
+        ${look.text ? `<p id="gc-kill-switch-says">${esc(look.text)}</p>` : ''}
+        ${k && k.error ? `<div class="gc-row-note bad" role="alert">${esc(k.error)}</div>` : ''}
+        <div class="gc-settings-foot">
+          ${k && (k.on || k.there || k.wanted) ? `<button class="btn-secondary" id="btn-kill-switch-off" ${can ? '' : 'disabled'}>Turn off…</button>` : ''}
+          ${k && k.on ? `<button class="btn-secondary" id="btn-kill-switch-test" ${can ? '' : 'disabled'}>Test it now</button>` : `<button class="btn-primary" id="btn-kill-switch-on" ${can ? '' : 'disabled'}>Turn on…</button>`}
+          <span>Windows asks for administrator rights each time it is turned on or off.</span>
+        </div>
+      </section>`;
+  }
+  async function gcAskKillSwitch(on) {
+    const answer = await gcAsk({
+      title: on ? 'Turn the kill switch on?' : 'Turn the kill switch off?',
+      body: `<p>${on ? 'Windows will now ask whether <b>Network Command Shell</b> (netsh, from Microsoft Windows) may change your PC. Answer <b>Yes</b>: it adds one rule to the firewall, for the browser in the GhostCore folder and for no other program.'
+        : 'Windows will now ask whether <b>Network Command Shell</b> (netsh, from Microsoft Windows) may change your PC. Answer <b>Yes</b>: it takes the rule of GhostCore out of the firewall again.'}</p>
+        <p>If no question appears, look for a blinking symbol in the task bar.</p>`,
+      buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: on ? 'Turn on' : 'Turn off', kind: 'primary' }]
+    });
+    if (answer) gcKillSwitchDo('/api/system/kill-switch', { on });
+  }
+  async function gcKillSwitchDo(path, body) {
+    try { state.killSwitch = await gcApi(path, body); } catch (e) { gcToast(e.message, 'bad'); }
+    renderPage();
+    gcWatchKillSwitch();
+  }
+  let gcKillSwitchTimer = 0;
+  function gcWatchKillSwitch() {                         // while Windows waits for the person, or a test runs
+    clearTimeout(gcKillSwitchTimer);
+    if (state.nav !== 'settings' || !state.killSwitch || !state.killSwitch.busy) return;
+    gcKillSwitchTimer = setTimeout(async () => {
+      try {
+        const before = JSON.stringify(state.killSwitch);
+        state.killSwitch = await gcApi('/api/system/kill-switch');
+        if (JSON.stringify(state.killSwitch) !== before && state.nav === 'settings') renderPage();
+      } catch (e) { /* the next look at the server says so */ }
+      gcWatchKillSwitch();
+    }, 800);
+  }
+  function renderSettingsView() {
+    const s = state.settings, n = state.engineNews, exits = Object.keys((state.activity || {}).exits || {}).length;
+    const look = !n ? '' : !n.allowed ? 'Switched off for this start of GhostCore (GHOSTCORE_ENGINE_CHECK=0).'
+      : !n.lookedAt ? 'Not looked yet.' : `Last look: ${new Date(n.lookedAt * 1000).toLocaleString()}. ${n.from === 'built-in' ? 'GitHub could not be reached.' : n.newer ? `Chromium ${n.newest.version} is available, you have ${n.installed}.` : n.ours ? `You have ${n.installed}, the newest one.` : 'You use an installed browser, which updates itself.'}`;
+    return `
+      <div class="gc-settings">
+        ${renderKillSwitch()}
+        ${GC_SETTINGS.map(([heading, rows]) => `
+          <section class="glass-panel">
+            <h3>${esc(heading)}</h3>
+            ${rows.map(([name, title, about]) => `
+              <label class="gc-switch">
+                <input type="checkbox" id="set-${name}" data-setting="${name}" ${s && s[name] ? 'checked' : ''} ${s ? '' : 'disabled'}>
+                <span><strong>${esc(title)}</strong><br>${esc(about)}</span>
+              </label>`).join('')}
+            ${heading === 'Browser engine' ? `<div class="gc-settings-foot"><button class="btn-secondary" id="btn-engine-look">Look now</button><span id="gc-engine-look">${esc(look)}</span></div>`
+              : `<div class="gc-settings-foot"><button class="btn-secondary" id="btn-forget-exits" ${exits ? '' : 'disabled'}>Forget the addresses</button><span>${exits ? `The last address of ${many(exits, 'profile')} is stored on this PC (activity.json).` : 'No address is stored yet.'}</span></div>`}
+          </section>`).join('')}
+        <section class="glass-panel">
+          <h3>Traffic</h3>
+          <p>GhostCore counts what goes to and comes from each proxy, because many proxies are paid by the gigabyte. The numbers stand next to each profile and on the Proxies page. Your seller may count a few per cent more.</p>
+          <div class="gc-settings-foot"><button class="btn-secondary" id="btn-reset-all-traffic">Set all counters to zero…</button><span id="gc-traffic-all">${esc(gcTrafficAll())}</span></div>
+        </section>
+        <section class="glass-panel">
+          <h3>Help</h3>
+          <p>Something does not work? A report tells whoever helps you which versions you have, what this PC is, how the last check of a profile went and what GhostCore last warned about. Proxy logins, addresses and the names of your profiles are left out.</p>
+          <div class="gc-settings-foot"><button class="btn-secondary" id="btn-report">Copy a report…</button><span>You see the text first. Nothing is sent.</span></div>
+        </section>
+      </div>`;
+  }
+  function bindSettings() {
+    gcClick('btn-kill-switch-on', () => gcAskKillSwitch(true));
+    gcClick('btn-kill-switch-off', () => gcAskKillSwitch(false));
+    gcClick('btn-kill-switch-test', () => gcKillSwitchDo('/api/system/kill-switch/test', {}));
+    gcEach('[data-setting]', 'change', async box => {
+      const name = box.dataset.setting, value = box.checked;
+      try { state.settings = (await gcApi('/api/settings', { [name]: value })).settings; }
+      catch (e) { box.checked = !value; gcToast('Not stored: ' + e.message, 'bad'); }
+    });
+    gcClick('btn-engine-look', async () => {
+      const btn = el('btn-engine-look'), text = el('gc-engine-look');
+      btn.disabled = true;
+      text.textContent = 'Asking GitHub...';
+      try { state.engineNews = await gcApi('/api/system/engine-look', {}); state.engineLook = state.engineNews.lookedAt; } catch (e) { gcToast(e.message, 'bad'); }
+      renderPage();
+    });
+    gcClick('btn-forget-exits', async () => {
+      try { state.activity = await gcApi('/api/activity/reset', { exits: true }); renderPage(); gcToast('The addresses were forgotten.'); } catch (e) { gcToast(e.message, 'bad'); }
+    });
+    gcClick('btn-report', gcReport);
+    gcClick('btn-reset-all-traffic', () => gcResetTraffic({ all: true }, 'Set all traffic counters to zero?', '<p>The counters of every profile and every proxy start again. This cannot be undone.</p>'));
+  }
 
   // ---- Hardware rules ------------------------------------------------------------------------------------------------
   // GPU, CPU threads, RAM, screen, system and User-Agent of a profile must describe ONE real machine that this PC can honestly
@@ -1068,7 +1801,7 @@
   function gcNewProfile(hw, opts) {
     const o = opts || {};
     const prof = {
-      id: o.id || `prof-${Date.now()}-${Math.floor(Math.random() * 100000)}`,
+      id: o.id || gcNewId('prof'),
       name: o.name || hw.presetName || 'New Profile',
       tags: o.tags || ['Custom', 'Chrome'],
       status: 'stopped',
@@ -1077,7 +1810,7 @@
       useragent: gcUserAgent(),
       resolution: hw.resolution,
       hardware: hw.hardware,
-      proxy: o.proxy || { enabled: false, type: 'SOCKS5', ip: '', port: '', username: '', password: '', location: 'Direct Network', timezone: 'Asia/Kolkata' },
+      proxy: o.proxy || gcDirect(),
       storage: { cookiesCount: 0 }
     };
     gcR().normalizeProfile(prof, gcHost());
@@ -1152,21 +1885,10 @@
     Promise.resolve().then(() => { gcBeyondRender = null; });      // from then on the #modal-beyond box says
     const host = gcHost();
     const dflt = gcDefaultHardware();
-    const p = state.editingProfile || {
-      id: `prof-${Date.now()}`,
-      name: 'New Custom Profile',
-      tags: ['Custom', 'Chrome'],
-      os: dflt.os,
-      browser: gcBrowserLabel(),
-      useragent: gcUserAgent(),
-      resolution: dflt.resolution,
-      hardware: dflt.hardware,
-      proxy: { enabled: false, type: 'SOCKS5', ip: '', port: '', username: '', password: '', location: 'Direct Network', timezone: 'Asia/Kolkata' },
-      customExtensions: []
-    };
+    const p = state.editingProfile;
     if (!p.resolution) p.resolution = dflt.resolution;
     if (!p.hardware) p.hardware = dflt.hardware;
-    if (!p.proxy) p.proxy = { enabled: false, type: 'SOCKS5', ip: '', port: '', username: '', password: '', location: 'Direct Network', timezone: 'Asia/Kolkata' };
+    if (!p.proxy) p.proxy = gcDirect();
     if (!p.customExtensions) p.customExtensions = [];
 
     // The form shows a repaired COPY: whatever an old or imported profile claims that this PC cannot honestly claim is corrected
@@ -1191,7 +1913,7 @@
           <div style="padding: 18px 24px; border-bottom: 1px solid var(--border-color); display: flex; justify-content: space-between; align-items: center; background: #ffffff;">
             <div style="display: flex; align-items: center; gap: 10px;">
               <img src="assets/logo_emblem.png" style="width: 24px; height: 24px; border-radius: 4px;" alt="GhostCore Emblem">
-              <h3 style="font-size: 1.15rem; font-weight: 700; color: var(--text-strong);">${state.editingProfile ? 'Edit Profile Hardware & Navigator' : 'Create Custom Anti-Detect Profile'}</h3>
+              <h3 style="font-size: 1.15rem; font-weight: 700; color: var(--text-strong);">${p.isNew ? 'New profile' : `Edit profile: ${esc(p.name)}`}</h3>
             </div>
             <button id="close-modal" style="background: none; border: none; color: var(--text-muted); cursor: pointer; font-size: 1.3rem;">✕</button>
           </div>
@@ -1248,6 +1970,18 @@
                 <select id="modal-os" class="select-field">${lists0.osHtml}</select>
               </div>
             </div>
+            <div>
+              <label for="modal-start-url" style="font-size: 0.8rem; color: var(--text-muted); display: block; margin-bottom: 6px;">Start page (optional)</label>
+              <input type="url" id="modal-start-url" class="input-field" placeholder="https://… opens when the profile starts; empty = blank page" value="${esc(p.startUrl && p.startUrl !== 'about:blank' ? p.startUrl : '')}">
+            </div>
+            <label class="gc-switch">
+              <input type="checkbox" id="modal-keep-cache" ${p.keepCache === false ? '' : 'checked'}>
+              <span><strong>Keep the browser cache between starts</strong><br>Pages load faster and use less paid traffic, as in an ordinary Chrome (at most 256 MB). Off: pictures and scripts are deleted at every start. Cookies and logins stay either way.</span>
+            </label>
+            <label class="gc-switch">
+              <input type="checkbox" id="modal-automation" ${p.automationPort === true ? 'checked' : ''}>
+              <span><strong>Automation port, for scripts (Playwright, Puppeteer)</strong><br>Only for a profile that a program is to drive. While it is open, every program on this PC can read its cookies and use its logins through that port. Off: only GhostCore can talk to the browser, over a private line.</span>
+            </label>
 
             </div>
             <div class="gc-step" data-step="hardware" role="tabpanel" style="display: flex; flex-direction: column; gap: 20px;" ${state.editStep === 'hardware' ? '' : 'hidden'}>
@@ -1311,9 +2045,9 @@
                   <option value="direct">-- Choose Saved Proxy from Pool (Auto-fills inputs below) --</option>
                   ${state.proxies.map(px => {
                     const health = state.proxyHealthMap[px.id] || {};
-                    const isSel = p.proxy && p.proxy.enabled && (p.proxy.ip === px.ip && p.proxy.port === px.port);
-                    const healthBadge = health.online ? `🟢 ${esc(health.latency)}ms (${esc(health.location || 'Online')})` : (health.lastChecked ? '🔴 Offline' : '🟡 Unchecked');
-                    return `<option value="${esc(px.id)}" ${isSel ? 'selected' : ''}>[${esc(px.type)}] ${esc(px.ip)}:${esc(px.port)} — ${healthBadge}</option>`;
+                    const isSel = p.proxy && p.proxy.enabled && GCProxy.address(p.proxy) === GCProxy.address(px);
+                    const healthBadge = health.online ? `🟢 ${esc(health.latency)} ms${px.location ? ` (${esc(px.location)})` : ''}` : (health.lastChecked ? '🔴 not working' : '🟡 not tested');
+                    return `<option value="${esc(px.id)}" ${isSel ? 'selected' : ''}>[${esc(px.type)}] ${esc(GCProxy.address(px))} — ${healthBadge}</option>`;
                   }).join('')}
                 </select>
               </div>
@@ -1325,14 +2059,12 @@
                 <div>
                   <label style="font-size: 0.78rem; color: var(--text-muted); display: block; margin-bottom: 4px;">Protocol</label>
                   <select id="modal-proxy-type" class="select-field">
-                    <option value="SOCKS5" ${p.proxy && p.proxy.type === 'SOCKS5' ? 'selected' : ''}>SOCKS5</option>
-                    <option value="HTTP" ${p.proxy && p.proxy.type === 'HTTP' ? 'selected' : ''}>HTTP</option>
-                    <option value="HTTPS" ${p.proxy && p.proxy.type === 'HTTPS' ? 'selected' : ''}>HTTPS</option>
+                    ${['SOCKS5', 'SOCKS4', 'HTTP', 'HTTPS'].map(t => `<option value="${t}" ${String((p.proxy || {}).type || 'SOCKS5').toUpperCase() === t ? 'selected' : ''}>${t}</option>`).join('')}
                   </select>
                 </div>
                 <div>
                   <label style="font-size: 0.78rem; color: var(--text-muted); display: block; margin-bottom: 4px;">IP / Hostname Address</label>
-                  <input type="text" id="modal-proxy-ip" class="input-field" placeholder="e.g. 192.168.1.100 or myproxy.com" value="${esc(p.proxy && p.proxy.ip ? p.proxy.ip : '')}">
+                  <input type="text" id="modal-proxy-ip" class="input-field" placeholder="e.g. 203.0.113.10 or gate.example.com (or paste a whole proxy line)" value="${esc(p.proxy && p.proxy.ip ? p.proxy.ip : '')}">
                 </div>
                 <div>
                   <label style="font-size: 0.78rem; color: var(--text-muted); display: block; margin-bottom: 4px;">Port</label>
@@ -1359,6 +2091,10 @@
                   </select>
                 </div>
                 <div style="grid-column: 1 / -1; font-size: 0.72rem; color: var(--text-dim); line-height: 1.4;"><strong style="color: var(--text-muted);">WebRTC:</strong> <em>Engine default</em> is what the browser does on its own (the portable engine gathers no ICE candidates, so web calls such as Meet or Discord may not connect). <em>Public IP only</em> lets a direct profile use WebRTC through its public address (web calls can connect) and does not show this PC's local address; a normal Chrome would show a hidden .local name there, which this engine cannot do. With a proxy, UDP that would skip the proxy is always blocked, whatever is chosen.</div>
+                <label class="gc-switch" id="modal-private-row" style="grid-column: 1 / -1;" ${gcIsLocalAddress((p.proxy || {}).ip) ? '' : 'hidden'}>
+                  <input type="checkbox" id="modal-private-network" ${(p.proxy || {}).privateNetwork === true ? 'checked' : ''}>
+                  <span><strong>Pages may open private addresses</strong><br>This proxy runs on this PC or in your own network. Through it a website could reach your router and other devices, so GhostCore refuses addresses like 192.168.x.x and localhost. Tick this only if the proxy leads into a network you want to use, for example a tunnel to your office.</span>
+                </label>
                 <div id="modal-session-note" style="grid-column: 1 / -1; font-size: 0.72rem; color: var(--text-dim); line-height: 1.4;"><strong style="color: var(--text-muted);">Sticky or rotating address:</strong> your proxy provider decides this, usually through the username or the port it gives you.</div>
               </div>
             </div>
@@ -1395,40 +2131,35 @@
             <!-- Custom Extensions Loader (Feature 4) -->
             <div style="background: rgba(15,27,51,0.04); border: 1px solid var(--border-color); padding: 16px; border-radius: 8px; display: flex; flex-direction: column; gap: 12px;">
               <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
-                <h4 style="font-size: 0.88rem; font-weight: 700; color: var(--primary); margin: 0;">🧩 External & Custom Extensions (Unpacked)</h4>
-                <span style="font-size: 0.72rem; color: #15803d; background: rgba(21,128,61,0.12); padding: 2px 8px; border-radius: 4px; border: 1px solid rgba(21,128,61,0.3); font-weight: 600;">⚡ Unlocked & Developer Mode Active</span>
+                <h4 style="font-size: 0.88rem; font-weight: 700; color: var(--primary); margin: 0;">🧩 Extensions</h4>
               </div>
               <p style="font-size: 0.75rem; color: var(--text-muted); margin: 0; line-height: 1.4;">
-                Attach external extension folders here to automatically boot on profile start, or navigate to <code>chrome://extensions</code> inside your running browser profile to dynamically <strong>"Load unpacked"</strong> any extension at runtime!
+                These extensions are loaded every time the profile starts: an unpacked folder, a <code>.crx</code> or a <code>.zip</code>. You can also open <code>chrome://extensions</code> in the running browser and choose <strong>Load unpacked</strong>.
               </p>
               <div style="display: flex; gap: 8px;">
-                <input type="text" id="modal-new-ext-path" class="input-field" placeholder="Folder path, e.g. C:\Users\Username\Downloads\MyExtension" style="flex: 1;">
+                <input type="text" id="modal-new-ext-path" class="input-field" placeholder="Folder, .crx or .zip, e.g. C:\Users\Username\Downloads\MyExtension" style="flex: 1;">
                 <button type="button" id="btn-add-custom-ext" class="btn-secondary" style="padding: 6px 14px; font-size: 0.8rem; background: rgba(29,78,216,0.1); border-color: var(--primary); color: var(--primary); white-space: nowrap;">➕ Add Extension</button>
               </div>
               <div id="modal-custom-exts-list" style="display: flex; flex-direction: column; gap: 6px;">
-                ${((p.customExtensions || []).map((ext, idx) => `
-                  <div style="display: flex; justify-content: space-between; align-items: center; background: rgba(15,27,51,0.03); padding: 6px 12px; border-radius: 6px; font-size: 0.8rem; font-family: var(--font-mono);">
-                    <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 620px;">📦 ${esc(ext)}</span>
-                    <button type="button" class="btn-remove-ext" data-idx="${idx}" style="background: none; border: none; color: #b91c1c; cursor: pointer; font-size: 0.9rem;">✕</button>
-                  </div>
-                `)).join('') || '<span style="font-size: 0.75rem; color: var(--text-dim);">No custom extensions added yet. GhostCore Anti-Detect core engine is always loaded by default.</span>'}
+                ${gcExtensionRows(p.customExtensions || [])}
               </div>
             </div>
 
             <!-- Hardware Spoofing Active Summary (Feature 6) -->
             <div style="display: flex; gap: 12px; flex-wrap: wrap; background: rgba(29,78,216,0.03); border: 1px solid rgba(29,78,216,0.15); padding: 12px 16px; border-radius: 8px;">
               <span style="font-size: 0.78rem; color: var(--primary); font-weight: 600;">🎙️ Microphone, speakers, webcam: <strong>this PC's own (not changed)</strong></span>
-              <span style="font-size: 0.78rem; color: #2563eb; font-weight: 600; display: flex; align-items: center; gap: 6px;"><img src="assets/logo_emblem.png" style="width: 14px; height: 14px; border-radius: 2px;" alt="GhostCore Emblem"> WebGL & Direct3D11 Report: <strong>Hardware Matched</strong></span>
+              <span style="font-size: 0.78rem; color: #2563eb; font-weight: 600; display: flex; align-items: center; gap: 6px;"><img src="assets/logo_emblem.png" style="width: 14px; height: 14px; border-radius: 2px;" alt="GhostCore Emblem"> Graphics card name: <strong>the one you chose; its limits stay this PC's</strong></span>
               <span style="font-size: 0.78rem; color: #6d28d9; font-weight: 600;">🎨 Canvas 2D & WebAudio Noise: <strong>Per-Profile Unique</strong></span>
             </div>
 
             </div>
           </div>
 
+          <div id="modal-error" class="gc-modal-error" role="alert" hidden></div>
           <!-- Footer -->
           <div style="padding: 16px 24px; border-top: 1px solid var(--border-color); display: flex; justify-content: space-between; align-items: center; background: rgba(15,27,51,0.04);">
             <div style="display: flex; gap: 10px; align-items: center;">
-              ${p.id ? `<button class="btn-secondary" id="clone-modal-btn" style="padding: 8px 16px; font-size: 0.85rem; background: rgba(109,40,217,0.15); border-color: var(--secondary); color: #6d28d9; font-weight: 600;">👯 Clone Profile (Specs Only)</button>` : ''}
+              ${!p.isNew ? `<button class="btn-secondary" id="clone-modal-btn" style="padding: 8px 16px; font-size: 0.85rem; background: rgba(109,40,217,0.15); border-color: var(--secondary); color: #6d28d9; font-weight: 600;">👯 Clone Profile (Specs Only)</button>` : ''}
               <button type="button" class="btn-secondary" id="btn-modal-randomize-footer" style="padding: 8px 16px; font-size: 0.85rem; background: rgba(109,40,217,0.25); border-color: #6d28d9; color: #1d4ed8; font-weight: 700; display: flex; align-items: center; gap: 6px;">
                 🎲 Randomize Fingerprint
               </button>
@@ -1444,112 +2175,198 @@
     `;
   }
 
-  function renderVirtualSandbox() {
-    const profile = state.profiles.find(p => p.id === state.showSandboxId);
-    if (!profile) return '';
-
+  // What a profile tells websites, next to what this PC really is.  Nothing is tested here, and it says so.
+  function renderSummary() {
+    const p = state.profiles.find(x => x.id === state.showSandboxId);
+    if (!p) return '';
+    const R = gcR(), real = gcRawHost() || {}, px = p.proxy || {}, hw = p.hardware || {}, res = p.resolution || {}, gpu = R.gpuSpec(hw.webGlVendor, hw.webGlRenderer);
+    const where = !px.enabled ? 'not changed: this PC\'s own' : px.timezone || 'looked up through the proxy at every start';
+    const out = ((state.activity || {}).exits || {})[p.id];
+    const place = px.autoGeo === false && px.lat !== undefined && px.lat !== '' ? `${px.lat}, ${px.lng} (typed in)` : px.enabled ? `${px.location || 'the proxy\'s place'}, looked up at every start` : 'this PC\'s own, if you allow a website to ask';
+    const rows = [
+      ['Browser', `${gcBrowserLabel()} on ${p.os || 'Windows'}`, 'the installed engine; the system is this PC\'s'],
+      ['Graphics card', gpu ? gpu.name : hw.webGlRenderer, 'the name only: speed, limits and extensions stay this PC\'s'],
+      ['CPU threads', R.reportedThreads ? R.reportedThreads(p, real) : hw.cpuCores, real.threads ? `this PC: ${real.threads}` : ''],
+      ['Memory', `${hw.memoryGb} GB (websites see ${R.deviceMemory(hw.memoryGb)} GB)`, real.deviceMemory ? `this PC: ${real.deviceMemory} GB` : ''],
+      ['Screen', `${res.width} × ${res.height}`, real.screen ? `this PC: ${Math.round(real.screen[0] * (real.dpr || 1))} × ${Math.round(real.screen[1] * (real.dpr || 1))}` : ''],
+      ['Connection', px.enabled ? `${px.type} ${GCProxy.address(px)}` : 'direct, with this PC\'s own address', px.enabled ? 'pages load through the proxy or not at all' : 'websites see your real address'],
+      ...(px.enabled ? [['Address websites see', out ? `${out.ip} (${[out.city, out.country || out.countryCode].filter(Boolean).join(', ')})` : 'known after the first start', out ? `at the last start, ${gcDay(out.at)}` : ''],
+        ['Traffic', gcTrafficText('profiles', p.id) || 'nothing counted yet', gcTrafficMore('profiles', p.id)]] : []),
+      ['Time zone', where, ''],
+      ['Languages', px.acceptLanguage || p.acceptLanguage || (px.enabled ? 'from the proxy\'s country' : 'en-US'), ''],
+      ['Location', place, ''],
+      ['WebRTC', gcWebrtcInfo(p).label, ''],
+      ['Canvas and audio', 'a small noise that is this profile\'s own and stays the same', ''],
+      ['Extensions', (p.customExtensions || []).length ? p.customExtensions.join(', ') : 'none added', ''],
+      ['Browser cache', p.keepCache === false ? 'emptied at every start' : 'kept between starts (at most 256 MB)', ''],
+      ['Automation port', p.automationPort === true ? 'open while the profile runs' : 'closed', p.automationPort === true ? 'every program on this PC can use it, cookies included' : 'only GhostCore can talk to this browser']
+    ];
     return `
       <div style="position: fixed; inset: 0; z-index: 200; background: rgba(15,27,51,0.55); backdrop-filter: blur(3px); display: flex; align-items: center; justify-content: center; padding: 20px;">
-        <div className="glass-panel" style="width: 92vw; height: 88vh; max-width: 1600px; display: flex; flex-direction: column; border: 1px solid var(--border-highlight); border-radius: 12px; overflow: hidden;">
-          <div style="background: #ffffff; border-bottom: 1px solid var(--border-color); padding: 8px 14px; display: flex; justify-content: space-between; align-items: center;">
-            <span style="font-weight: 700; color: var(--primary);">Simulated Viewport Frame — ${esc(profile.name)} (${esc(profile.resolution.width)}x${esc(profile.resolution.height)})</span>
-            <button id="close-sandbox" aria-label="Close sandbox view" class="btn-secondary" style="min-height: 34px; padding: 0 14px;">Close</button>
+        <div class="glass-panel" style="width: 100%; max-width: 860px; max-height: 92vh; overflow: auto; padding: 24px; background: #fff;">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 14px;">
+            <h3 style="font-size: 1.15rem; font-weight: 700; color: var(--text-strong);">Summary: ${esc(p.name)}</h3>
+            <button id="close-sandbox" aria-label="Close the summary" class="btn-secondary">Close</button>
           </div>
-          <div style="flex: 1; padding: 24px; background: #f4f6fa; overflow-y: auto;">
-            <div style="background: rgba(29,78,216,0.1); border: 1px solid var(--primary); padding: 20px; border-radius: 12px;">
-              <h3>Anonymity Audit (100% PASS)</h3>
-              <p>WebGL: ${esc(profile.hardware.webGlRenderer)}</p>
-              <p>Resolution: ${esc(profile.resolution.width)} x ${esc(profile.resolution.height)}</p>
-              <p>Proxy: ${esc(profile.proxy.enabled ? profile.proxy.ip : 'Direct')}</p>
-            </div>
+          <table class="gc-summary"><tbody>${rows.map(r => `<tr><th scope="row">${esc(r[0])}</th><td>${esc(r[1])}</td><td>${esc(r[2])}</td></tr>`).join('')}</tbody></table>
+          <div style="margin-top: 14px; font-size: 0.82rem; line-height: 1.5;">${gcCoherenceHtml(p)}</div>
+          <div class="gc-settings-foot" style="margin-top: 14px;">
+            <button class="btn-primary btn-check-prof" data-id="${esc(p.id)}">Check this profile…</button>
+            <span>This is what the profile is set to say; nothing was tested here. The check opens it and looks at what a website really gets.</span>
           </div>
         </div>
       </div>
     `;
   }
 
-  function renderCliExportModal() {
-    const prof = state.cliExportProfile;
-    if (!prof) return '';
-
-    // Automatically trigger background preparation of profile extension on disk
-    try {
-      fetch(`/api/profile/prepare-cli?id=${prof.id}`).catch(() => {});
-    } catch(e) {}
-
-    const safeName = (prof.name || 'profile').toLowerCase().replace(/[^a-z0-9]/g, '_');
-    const baseDir = state.profilesDir || 'C:\\GhostCoreProfiles';
-    const userDataDir = `${baseDir}\\${prof.id}_${safeName}`;
-    const extDir = `${userDataDir}\\ghostcore_ext`;
-    const chromePath = state.chromePath || 'browser_core\\chrome.exe';
-
-    const hasProxy = prof.proxy && prof.proxy.enabled && prof.proxy.ip;
-    let proxyFlag = '--no-proxy-server';
-    if (hasProxy) {
-      const pType = (prof.proxy.type || 'http').toLowerCase();
-      const isSocks = pType.includes('socks');
-      proxyFlag = `--proxy-server="${pType}://${prof.proxy.ip}:${prof.proxy.port}"` + (isSocks ? ' --host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost"' : '');
+  // ---- Checking a profile (profile_check.py) -------------------------------------------------------------------------
+  // The window belongs to one profile; the check itself goes on when the window is closed, and a message then says how it went.
+  const gcCheckSays = r => r.ok ? `All ${r.passed} checks passed.` : `${r.failed} of ${r.passed + r.failed} checks failed.`;
+  function renderCheckGroup(g) {
+    const list = (title, items) => items.length ? `<h5>${title}</h5><ul>${items.map(x => `<li>${x}</li>`).join('')}</ul>` : '';
+    return `
+      <details class="gc-check-group ${g.failed ? 'bad' : 'good'}" ${g.failed ? 'open' : ''}>
+        <summary>
+          <span class="gc-check-mark" aria-hidden="true">${g.failed ? '!' : '✓'}</span>
+          <span class="gc-check-title"><strong>${esc(g.title)}</strong><br>${esc(g.about)}</span>
+          <span class="gc-check-count">${g.failed ? `${g.failed} of ${g.passed + g.failed} wrong` : many(g.passed, 'check')}</span>
+          ${gcIcon('chev', 16)}
+        </summary>
+        <div class="gc-check-more">
+          ${g.bad.map(b => `<div class="gc-check-bad"><strong>Not true: ${esc(b.text)}</strong><p>${esc(b.advice)}</p>${b.detail ? `<code>${esc(b.detail)}</code>` : ''}</div>`).join('')}
+          ${list('Passed', g.good.map(esc))}
+          ${list('Only measured', g.notes.map(n => `${esc(n.text)}${n.detail ? `: ${esc(n.detail)}` : ''}`))}
+        </div>
+      </details>`;
+  }
+  function renderCheckBody(p, c) {
+    const button = (id, text, main) => `<button class="${main ? 'btn-primary' : 'btn-secondary'}" id="${id}">${text}</button>`;
+    if (state.check && state.check.state === 'running' && !c)
+      return `<p>"${esc(state.check.name)}" is being checked right now. Two checks at a time would disturb each other, so this one has to wait until that one is finished.</p>`;
+    if (c && c.state === 'running') return `
+      <p>Browser windows open and close by themselves now. Please leave them alone.</p>
+      <ol class="gc-check-steps" aria-live="polite">${(c.steps.length ? c.steps : ['Getting ready']).map((t, i, all) => `<li class="${i === all.length - 1 ? 'now' : 'done'}">${esc(t)}</li>`).join('')}</ol>
+      <div class="gc-ask-buttons">${button('btn-check-stop', 'Stop the check')}</div>`;
+    if (c && c.state === 'done') {
+      const r = c.result, lines = (title, about, all) => all && all.length ? `<section class="gc-check-lines"><h4>${title}</h4><p>${about}</p><ul>${all.map(x => `<li>${esc(x)}</li>`).join('')}</ul></section>` : '';
+      return `
+      <div class="gc-check-head ${r.ok ? 'good' : 'bad'}" role="status"><strong>${gcCheckSays(r)}</strong><span>${esc(new Date(c.at * 1000).toLocaleString())}, ${many(c.seconds, 'second')}</span></div>
+      ${r.groups.slice().sort((a, b) => !!b.failed - !!a.failed).map(renderCheckGroup).join('')}
+      ${lines('Chosen by you', 'Nothing is wrong with this, but websites can notice it.', r.choices)}
+      ${lines('Not part of this check', 'So the check says nothing about it.', r.left_out)}
+      <p class="gc-ask-hint">The check compares this profile with an ordinary browser on this PC. It cannot tell how a website judges the address of a proxy, or what you do there.</p>
+      <div class="gc-ask-buttons">${button('btn-check-report', 'Copy a report…')}${button('btn-check-start', 'Check again', true)}</div>`;
     }
-    // WebRTC launch switches of the profile's mode (the same rule the server uses for a normal start)
-    const rtcFlags = gcR().webrtcArgs(prof.proxy && prof.proxy.webrtc, Boolean(hasProxy)).join(' ');
-    if (rtcFlags) proxyFlag += ` ${rtcFlags}`;
+    return `
+      ${c && c.state === 'failed' ? `<div class="gc-row-note bad" role="alert">${esc(c.error)}</div>` : c && c.state === 'stopped' ? '<p role="status">The check was stopped.</p>' : ''}
+      <p>GhostCore opens this profile once and compares it with an ordinary browser on this PC: what does a website that looks closely find out?</p>
+      <ul class="gc-check-facts">
+        <li>Browser windows open and close by themselves. Please leave them alone. It takes about half a minute.</li>
+        <li>The profile starts in an empty folder. Its cookies, logins and tabs are not touched, and it may stay open.</li>
+        <li>${p.proxy && p.proxy.enabled ? 'No website is opened. Your proxy is only asked where it comes out, as at every start.' : 'No website is opened, all test pages come from this PC.'}</li>
+      </ul>
+      <div class="gc-ask-buttons">${c && c.state === 'failed' ? button('btn-check-report', 'Copy a report…') : ''}${button('btn-check-start', c && c.state !== 'none' ? 'Try again' : 'Start the check', true)}</div>`;
+  }
+  function renderCheck() {
+    const p = state.profiles.find(x => x.id === state.checkId);
+    if (!p) return '';
+    return `
+      <div class="gc-ask-shade" style="z-index: 200;">
+        <div class="glass-panel gc-check" id="gc-check">
+          <div class="gc-check-top"><h3>Check: ${esc(p.name)}</h3><button id="close-check" class="btn-secondary" aria-label="Close the check">Close</button></div>
+          <div class="gc-ask-body">${renderCheckBody(p, state.check && state.check.id === p.id ? state.check : null)}</div>
+        </div>
+      </div>`;
+  }
+  async function gcOpenCheck(id) {
+    Object.assign(state, { showSandboxId: null, checkId: id });
+    renderPopup();
+    try { state.check = await gcApi('/api/profiles/check'); } catch (e) { gcToast(e.message, 'bad'); }
+    if (state.checkId === id) renderPopup();
+    gcWatchCheck();
+  }
+  async function gcCheckAtStart() {                      // a check goes on while the page is loaded again
+    try { state.check = await gcApi('/api/profiles/check'); } catch (e) { return; }
+    gcWatchCheck();
+  }
+  async function gcStartCheck(id) {
+    try { state.check = await gcApi('/api/profiles/check', { id }); }
+    catch (e) {
+      gcToast(e.message, 'bad');
+      try { state.check = await gcApi('/api/profiles/check'); } catch (again) { /* said already */ }          // (another window may have started one)
+    }
+    renderPopup();
+    gcWatchCheck();
+  }
+  let gcCheckTimer = 0;
+  function gcWatchCheck() {
+    clearTimeout(gcCheckTimer);
+    const was = state.check;
+    if (!was || was.state !== 'running') return;
+    gcCheckTimer = setTimeout(async () => {
+      try {
+        const c = await gcApi('/api/profiles/check');
+        state.check = c.state === 'none' ? { ...was, state: 'failed', error: 'GhostCore was started again in the meantime, so the check was not finished.' } : c;
+        if (JSON.stringify(state.check) !== JSON.stringify(was)) gcCheckNews();
+      } catch (e) { /* the next look at the server says so */ }
+      gcWatchCheck();
+    }, 700);
+  }
+  function gcCheckNews() {
+    const c = state.check;
+    if (state.checkId) renderPopup();
+    if (state.checkId === c.id) return;
+    if (c.state === 'done') gcToast(`The check of "${c.name}" is finished. ${gcCheckSays(c.result)}`, c.result.ok ? 'ok' : 'warn');
+    if (c.state === 'failed') gcToast(`The check of "${c.name}" was not finished. ${c.error}`, 'bad');
+  }
 
-    const w = prof.resolution?.width || 1920;
-    const h = prof.resolution?.height || 1080;
-    const ua = prof.useragent || `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${window.detectedMajorVersion || '153'}.0.0.0 Safari/537.36`;
+  // "Copy a report": the person sees what is in it before it goes anywhere.
+  async function gcReport() {
+    let text;
+    try { text = (await gcApi('/api/system/report')).text; } catch (e) { return gcToast(e.message, 'bad'); }
+    const answer = await gcAsk({
+      title: 'A report for whoever helps you', wide: true,
+      body: `<p>Nothing is sent. Copy it and paste it where you want. Proxy logins, addresses, the names of your profiles and codes are not in it.</p>
+        <textarea class="gc-report" id="gc-report" readonly rows="16" aria-label="The report">${esc(text)}</textarea>`,
+      buttons: [{ value: 'cancel', label: 'Close' }, { value: 'save', label: 'Save as a file' }, { value: 'copy', label: 'Copy', kind: 'primary' }]
+    });
+    if (!answer) return;
+    try {
+      if (answer.value === 'save') throw new Error('');
+      await navigator.clipboard.writeText(text);
+      gcToast('The report was copied.');
+    } catch (e) {
+      gcDownload(`ghostcore-report-${gcStamp()}.txt`, text);
+      gcToast(answer.value === 'save' ? 'The report was saved in your downloads.' : 'The browser did not allow copying, so the report was saved in your downloads.', 'info');
+    }
+  }
 
-    const startUrl = String(prof.startUrl || 'about:blank');
-    const targetUrl = `"${/^(https?:\/\/|about:blank$)/i.test(startUrl) && !/["\s]/.test(startUrl) ? startUrl : 'about:blank'}"`;
-
-    const commonFlags = `--user-data-dir="${userDataDir}" --remote-debugging-port=9222 --remote-allow-origins=* --load-extension="${extDir}" --extension-mime-request-handling=always-prompt-for-install --enable-features=GlobalPrivacyControlApi --enable-extensions --silent-debugger-extension-api --window-size=${w},${h} --user-agent="${ua}" ${proxyFlag} --no-first-run --no-default-browser-check ${targetUrl}`;
-
-    const cmd = `"${chromePath}" ${commonFlags}`;
-    const ps = `& "${chromePath}" ${commonFlags}`;
-
+  // The start line comes from the server (one place makes the .bat file and both texts, with the profile's real folder).
+  function renderCliExportModal() {
+    const prof = state.cliExportProfile, cli = state.cli;
+    if (!prof) return '';
     return `
       <div style="position: fixed; inset: 0; z-index: 250; background: rgba(15,27,51,0.55); backdrop-filter: blur(3px); display: flex; align-items: center; justify-content: center; padding: 20px;">
-        <div class="glass-panel" style="width: 100%; max-width: 860px; padding: 24px; display: flex; flex-direction: column; gap: 16px;">
+        <div class="glass-panel" style="width: 100%; max-width: 860px; max-height: 92vh; overflow: auto; padding: 24px; display: flex; flex-direction: column; gap: 16px;">
           <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border-color); padding-bottom: 12px;">
-            <div style="display: flex; align-items: center; gap: 10px;">
-              <span style="font-size: 1.3rem;">💻</span>
-              <div>
-                <h3 style="font-size: 1.15rem; font-weight: 700; color: var(--primary); margin: 0;">CLI Terminal Command Exporter</h3>
-                <span style="font-size: 0.76rem; color: var(--text-muted);">Launch <strong style="color: var(--text-strong);">${esc(prof.name)}</strong> directly via Windows CMD or PowerShell</span>
-              </div>
+            <div>
+              <h3 style="font-size: 1.15rem; font-weight: 700; color: var(--primary); margin: 0;">Start from the command line</h3>
+              <span style="font-size: 0.8rem; color: var(--text-muted);">Opens <strong style="color: var(--text-strong);">${esc(prof.name)}</strong> with its own folder, without the dashboard</span>
             </div>
-            <button id="close-cli-modal" style="background: none; border: none; color: var(--text-muted); cursor: pointer; font-size: 1.3rem;">✕</button>
+            <button id="close-cli-modal" aria-label="Close" style="background: none; border: none; color: var(--text-muted); cursor: pointer; font-size: 1.3rem;">✕</button>
           </div>
-
-          <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;">
-            <div style="display: flex; gap: 8px;">
-              <button id="tab-cli-cmd" class="btn-primary" style="padding: 5px 14px; font-size: 0.78rem;">Command Prompt (CMD)</button>
-              <button id="tab-cli-ps" class="btn-secondary" style="padding: 5px 14px; font-size: 0.78rem;">PowerShell</button>
-            </div>
-            <span style="font-size: 0.74rem; color: #15803d; background: rgba(21,128,61,0.1); border: 1px solid rgba(21,128,61,0.3); padding: 3px 8px; border-radius: 4px;">
-              ✓✅ Active Local Paths & Extension Sync Verified
-            </span>
+          ${!cli ? '<p style="color: var(--text-muted);">Preparing the profile…</p>' : cli.error ? `<p role="alert" style="color: var(--danger); font-weight: 600;">${esc(cli.error)}</p>` : `
+          <div style="display: flex; gap: 8px;">
+            <button id="tab-cli-cmd" class="btn-primary" style="padding: 5px 14px; font-size: 0.78rem;">Command Prompt (CMD)</button>
+            <button id="tab-cli-ps" class="btn-secondary" style="padding: 5px 14px; font-size: 0.78rem;">PowerShell</button>
           </div>
-
-          <textarea 
-            id="cli-cmd-textarea"
-            readonly
-            rows="5"
-            data-cmd="${esc(cmd)}"
-            data-ps="${esc(ps)}"
-            style="background: #f4f6fa; border: 1px solid var(--border-color); padding: 14px; border-radius: 8px; font-family: var(--font-mono); font-size: 0.8rem; color: #2563eb; outline: none; resize: none; width: 100%; line-height: 1.45;"
-          >${esc(cmd)}</textarea>
-
-          <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 4px; flex-wrap: wrap; gap: 10px;">
-            <span style="font-size: 0.75rem; color: var(--text-dim);">* Pasting this command or double-clicking the .bat boots Chrome with exact session isolation</span>
-            <div style="display: flex; gap: 10px; align-items: center;">
-              <button class="btn-secondary" id="download-cli-bat-btn" style="padding: 9px 18px; font-size: 0.88rem; border-color: #1d4ed8; color: #1d4ed8;">
-                ⬇️ Download .bat Launcher
-              </button>
-              <button class="btn-primary" id="copy-cli-btn" style="padding: 9px 22px; font-size: 0.88rem;">
-                📋 Copy to Clipboard
-              </button>
-            </div>
-          </div>
+          <textarea id="cli-cmd-textarea" readonly rows="6" aria-label="Start command"
+            style="background: #f4f6fa; border: 1px solid var(--border-color); padding: 14px; border-radius: 8px; font-family: var(--font-mono); font-size: 0.8rem; color: #2563eb; resize: vertical; width: 100%; line-height: 1.45;">${esc(cli.cmd)}</textarea>
+          ${(cli.notes || []).length ? `<ul class="gc-notes">${cli.notes.map(n => `<li>${esc(n)}</li>`).join('')}</ul>` : ''}
+          <div style="display: flex; justify-content: flex-end; gap: 10px; flex-wrap: wrap;">
+            <button class="btn-secondary" id="download-cli-bat-btn">Download as .bat file</button>
+            <button class="btn-primary" id="copy-cli-btn">Copy to clipboard</button>
+          </div>`}
         </div>
       </div>
     `;
@@ -1560,8 +2377,6 @@
     if (!p) return '';
 
     const count = (p.storage && p.storage.cookiesCount) || 0;
-    const cleanName = (p.name || 'profile').replace(/[^a-zA-Z0-9_-]/g, '_').replace(/__+/g, '_');
-
     return `
       <div style="position: fixed; inset: 0; z-index: 250; background: rgba(15,27,51,0.55); backdrop-filter: blur(3px); display: flex; align-items: center; justify-content: center; padding: 20px;">
         <div class="glass-panel" style="width: 100%; max-width: 740px; padding: 24px; display: flex; flex-direction: column; gap: 16px; border: 1px solid var(--border-highlight); box-shadow: 0 10px 40px rgba(15,27,51,0.22);">
@@ -1575,7 +2390,7 @@
                 <div style="display: flex; align-items: center; gap: 8px; margin-top: 3px; flex-wrap: wrap;">
                   <strong style="color: var(--text-strong); font-size: 0.82rem;">${esc(p.name)}</strong>
                   <span style="font-family: var(--font-mono); font-size: 0.72rem; color: var(--primary); background: rgba(29,78,216,0.08); border: 1px solid rgba(29,78,216,0.25); padding: 1px 6px; border-radius: 4px; user-select: all;" title="Unique Profile ID">🆔 ${esc(p.id)}</span>
-                  <span style="font-size: 0.76rem; color: var(--text-muted);">— <strong style="color: var(--success);">${esc(count)} Cookies Stored</strong></span>
+                  <span style="font-size: 0.76rem; color: var(--text-muted);">— <strong id="cookie-count" style="color: var(--success);">${esc(count)} Cookies Stored</strong></span>
                 </div>
               </div>
             </div>
@@ -1583,7 +2398,7 @@
           </div>
 
           <!-- Drag & Drop Zone / Local File Picker -->
-          <div id="cookie-dropzone" style="border: 2px dashed rgba(29,78,216,0.35); border-radius: 10px; padding: 18px; text-align: center; background: rgba(29,78,216,0.03); cursor: pointer; transition: all 0.2s ease;">
+          <div id="cookie-dropzone" role="button" tabindex="0" aria-label="Choose a cookie file" style="border: 2px dashed rgba(29,78,216,0.35); border-radius: 10px; padding: 18px; text-align: center; background: rgba(29,78,216,0.03); cursor: pointer; transition: all 0.2s ease;">
             <div style="font-size: 1.6rem; margin-bottom: 4px;">📁</div>
             <div style="font-size: 0.88rem; font-weight: 700; color: var(--text-strong);">
               Drag & Drop cookie file here, or <span style="color: var(--primary); text-decoration: underline;">Choose Local File</span>
@@ -1671,14 +2486,15 @@
           </div>
 
           <div id="bulk-custom-proxies-wrap" style="display: none;">
-            <label style="font-size: 0.78rem; color: var(--text-muted); display: block; margin-bottom: 4px;">Paste Proxies (one per line: ip:port:user:pass):</label>
+            <label style="font-size: 0.78rem; color: var(--text-muted); display: block; margin-bottom: 4px;">Paste proxies, one per line (ip:port:user:pass, user:pass@ip:port or socks5://…):</label>
             <textarea id="bulk-custom-proxies-area" rows="4" class="input-field" style="font-family: var(--font-mono); font-size: 0.8rem; width: 100%;" placeholder="192.168.1.1:8080:user:pass&#10;192.168.1.2:8080:user:pass"></textarea>
           </div>
 
           <div style="background: rgba(29,78,216,0.05); border: 1px solid rgba(29,78,216,0.2); padding: 12px 16px; border-radius: 8px; font-size: 0.8rem; color: var(--text-muted);">
-            ℹ️ Every generated profile receives a unique Canvas seed, audio noise offset, matching screen resolution, and genuine desktop WebGL renderer.
+            ℹ️ Every profile is a machine this PC can honestly claim to be (graphics card, threads, memory and screen fit together), with canvas and audio noise of its own.
           </div>
 
+          <div id="bulk-error" class="gc-modal-error" role="alert" hidden></div>
           <div style="display: flex; justify-content: flex-end; gap: 12px; margin-top: 4px;">
             <button id="close-bulk-modal-btn" class="btn-secondary">Cancel</button>
             <button id="btn-submit-bulk-create" class="btn-primary" style="padding: 10px 24px; font-weight: 700;">
@@ -1691,13 +2507,7 @@
   }
 
   function renderChromiumInstallerModal() {
-    // The built-in list is only for the plain view; after a series / version search an empty answer must say "No versions found"
-    // (it used to show these three old releases as if they were the result).
-    const versions = (state.chromiumVersions && state.chromiumVersions.length > 0) || state.crAdvancedMode ? (state.chromiumVersions || []) : [
-      { label: "Chromium 153 (Latest Stable - 153.0.8010.36) [Recommended / Calibrated]", version: "153.0.8010.36" },
-      { label: "Chromium 151 (Recent Stable - 151.0.7922.173)", version: "151.0.7922.173" },
-      { label: "Chromium 150 (LTS Baseline - 150.0.7871.128)", version: "150.0.7871.128" }
-    ];
+    const versions = state.chromiumVersions || [], loading = state.chromiumListState === 'loading', listError = !loading && state.chromiumListState;
     const progress = state.chromiumInstallProgress;
     const isInstalling = progress && (progress.status === 'downloading' || progress.status === 'extracting' || progress.status === 'starting');
     // The first release is pre-selected only when no engine is installed yet; otherwise nothing is picked and the button says so
@@ -1714,7 +2524,7 @@
               <img src="assets/logo_emblem.png" style="width: 28px; height: 28px; border-radius: 4px;" alt="GhostCore Emblem">
               <div>
                 <h3 style="font-size: 1.15rem; font-weight: 700; color: var(--text-strong); margin: 0;">Chromium Browser Core Setup</h3>
-                <span style="font-size: 0.78rem; color: var(--text-muted);">Ungoogled Chromium Engine calibrated for anti-detect anonymity</span>
+                <span style="font-size: 0.78rem; color: var(--text-muted);">Portable ungoogled-chromium from its official releases on GitHub. The engine you have now is kept, so you can go back.</span>
               </div>
             </div>
             ${!isInstalling ? `<button id="close-chromium-modal" style="background: none; border: none; color: var(--text-muted); cursor: pointer; font-size: 1.3rem;">✕</button>` : ''}
@@ -1730,7 +2540,7 @@
                   <input type="radio" name="cr-version-choice" value="installed" ${isInstalling ? 'disabled' : ''} style="accent-color: var(--primary);">
                   <div style="flex: 1;">
                     <div style="font-weight: 700; font-size: 0.88rem; color: var(--text-strong); display: flex; align-items: center; gap: 8px;">
-                      <span>Current Installed Engine</span>
+                      <span>Current Installed Engine: ${esc(window.detectedFullVersion || 'unknown version')}</span>
                       <span class="badge" style="font-size: 0.65rem; background: rgba(21,128,61,0.2); color: #15803d; border: 1px solid rgba(21,128,61,0.5);">INSTALLED</span>
                     </div>
                     <div style="font-size: 0.72rem; color: var(--text-dim); margin-top: 2px;">
@@ -1740,13 +2550,14 @@
                 </label>
               ` : ''}
 
-              ${versions.length === 0 ? `<div style="padding: 12px; color: var(--warning); border: 1px solid rgba(180,83,9,0.3); background: rgba(180,83,9,0.05); border-radius: 8px; font-size: 0.85rem; text-align: center;">⚠️ No versions found matching your query.</div>` : versions.map((v, i) => `
+              ${state.chromiumListFrom === 'built-in' && versions.length ? '<div class="gc-notes">GitHub could not be reached. This is the list that came with GhostCore; there may be newer versions.</div>' : ''}
+              ${loading ? '<div style="padding: 12px; color: var(--text-muted); font-size: 0.85rem; text-align: center;">Loading the list of versions…</div>' : listError ? `<div role="alert" style="padding: 12px; color: var(--danger); border: 1px solid rgba(185,28,28,0.3); border-radius: 8px; font-size: 0.85rem;">The list of versions could not be loaded: ${esc(listError)}</div>` : versions.length === 0 ? `<div style="padding: 12px; color: var(--warning); border: 1px solid rgba(180,83,9,0.3); background: rgba(180,83,9,0.05); border-radius: 8px; font-size: 0.85rem; text-align: center;">⚠️ No versions found${state.crAdvancedMode ? ' matching your query' : ''}.</div>` : versions.map((v, i) => `
                 <label style="display: flex; align-items: center; gap: 12px; padding: 12px 14px; background: rgba(15,27,51,0.03); border: 1px solid ${i === 0 && !state.crAdvancedMode ? 'rgba(29,78,216,0.4)' : 'var(--border-color)'}; border-radius: 8px; cursor: ${isInstalling ? 'not-allowed' : 'pointer'};">
-                  <input type="radio" name="cr-version-choice" value="${esc(v.version || v.label)}" ${i === 0 && !state.chromeAvailable && !state.crAdvancedMode ? 'checked' : ''} ${isInstalling ? 'disabled' : ''} style="accent-color: var(--primary);">
+                  <input type="radio" name="cr-version-choice" value="${esc(v.tag || v.version)}" ${i === 0 && !state.chromeAvailable && !state.crAdvancedMode ? 'checked' : ''} ${isInstalling ? 'disabled' : ''} style="accent-color: var(--primary);">
                   <div style="flex: 1;">
                     <div style="font-weight: 700; font-size: 0.88rem; color: var(--text-strong); display: flex; align-items: center; gap: 8px;">
                       <span>${esc(v.label || v.version)}</span>
-                      ${i === 0 && !state.crAdvancedMode ? '<span class="badge badge-active" style="font-size: 0.65rem;">LATEST</span>' : ''}
+                      ${i === 0 && !state.crAdvancedMode && state.chromiumListFrom !== 'built-in' ? '<span class="badge badge-active" style="font-size: 0.65rem;">LATEST</span>' : ''}
                     </div>
                     <div style="font-size: 0.72rem; color: var(--text-dim); margin-top: 2px;">
                       Portable standalone x64 release &bull; Isolated to browser_core\\
@@ -1762,7 +2573,7 @@
                 <input type="radio" name="cr-version-choice" value="series-trigger" ${isInstalling ? 'disabled' : ''} ${state.crAdvancedMode === 'series' ? 'checked' : ''} style="accent-color: var(--primary);" id="radio-series-trigger">
                 <div style="flex: 1;">
                   <div style="font-weight: 700; font-size: 0.88rem; color: var(--text-strong);">Show all versions for a series</div>
-                  <div style="font-size: 0.72rem; color: var(--text-dim); margin-top: 2px;">Select a major release (e.g. 150)</div>
+                  <div style="font-size: 0.72rem; color: var(--text-dim); margin-top: 2px;">Select a major release (e.g. 158)</div>
                 </div>
               </label>
               <div id="series-select-container" style="display: ${state.crAdvancedMode === 'series' ? 'flex' : 'none'}; padding-left: 28px; margin-bottom: 2px; align-items: center; gap: 8px;">
@@ -1777,11 +2588,11 @@
                 <input type="radio" name="cr-version-choice" value="specific-trigger" ${isInstalling ? 'disabled' : ''} ${state.crAdvancedMode === 'specific' ? 'checked' : ''} style="accent-color: var(--primary);" id="radio-specific-trigger">
                 <div style="flex: 1;">
                   <div style="font-weight: 700; font-size: 0.88rem; color: var(--text-strong);">Enter a specific version string</div>
-                  <div style="font-size: 0.72rem; color: var(--text-dim); margin-top: 2px;">Direct fetch (e.g. 150.0.7668.0)</div>
+                  <div style="font-size: 0.72rem; color: var(--text-dim); margin-top: 2px;">For example 151.0.7922.173</div>
                 </div>
               </label>
               <div id="specific-input-container" style="display: ${state.crAdvancedMode === 'specific' ? 'flex' : 'none'}; padding-left: 28px; margin-bottom: 2px; align-items: center; gap: 8px;">
-                  <input type="text" id="specific-version-input" class="input-field" value="${esc(state.crSpecificQuery || '')}" placeholder="e.g. 150.0.7668.0" style="width: 200px; padding: 6px 10px;">
+                  <input type="text" id="specific-version-input" class="input-field" value="${esc(state.crSpecificQuery || '')}" placeholder="e.g. 151.0.7922.173" style="width: 200px; padding: 6px 10px;">
                   <button id="btn-fetch-specific" class="btn-secondary" ${isInstalling ? 'disabled' : ''} style="padding: 6px 12px; font-size: 0.8rem; border-radius: 4px;">Fetch</button>
               </div>
             </div>
@@ -1820,6 +2631,7 @@
           ` : ''}
 
           <div style="display: flex; justify-content: flex-end; gap: 12px; margin-top: 4px;">
+            ${state.previousEngine && !isInstalling ? '<button id="btn-engine-rollback" class="btn-secondary" style="margin-right: auto;" title="The engine from before the last installation takes its place again">Go back to the previous engine</button>' : ''}
             <button id="cancel-chromium-modal-btn" class="btn-secondary" ${isInstalling ? 'disabled style="opacity:0.5;"' : ''}>
               ${isReady ? 'Close' : 'Cancel'}
             </button>
@@ -1834,1069 +2646,406 @@
     `;
   }
 
-  function bindEvents() {
-    document.querySelectorAll('.nav-btn').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        const targetNav = e.currentTarget.dataset.nav;
-        if (targetNav) {
-          state.nav = targetNav;
-          render();
-        }
-      });
+  // ---- The editor ----------------------------------------------------------------------------------------------------
+  // It works on a copy: Cancel really cancels, and what other parts of the page do meanwhile cannot get into it.
+  function gcOpenEditor(profile) {
+    const dh = profile ? null : gcDefaultHardware();
+    state.editingProfile = profile ? copyOf(profile) : {
+      id: gcNewId('prof'), name: 'New Custom Profile', tags: ['Custom', 'Chrome'], status: 'stopped', os: dh.os, browser: gcBrowserLabel(), useragent: gcUserAgent(),
+      resolution: dh.resolution, hardware: dh.hardware, proxy: gcDirect(), customExtensions: [], isNew: true
+    };
+    state.modalTest = null;
+    state.modalOpen = true;
+    state.editStep = 'start';
+    renderPopup();
+    state.editorAtFirst = gcEditorText();
+  }
+  // everything typed or chosen, as one text: tells whether something was changed
+  function gcEditorText() {
+    return JSON.stringify([Array.from(document.querySelectorAll('#gc-popup [id^="modal-"]')).filter(x => 'value' in x && x.id !== 'modal-new-ext-path').map(x => x.type === 'checkbox' ? x.checked : x.value),
+      (state.editingProfile || {}).customExtensions || []]);
+  }
+  function gcCloseEditor() {
+    state.modalOpen = false;
+    state.editingProfile = null;
+    state.modalTest = null;
+    renderPopup();
+  }
+
+  const gcExtensionRows = list => list.map((ext, idx) => `
+    <div class="gc-ext-row">
+      <span title="${esc(ext)}">📦 ${esc(ext)}</span>
+      <button type="button" class="btn-remove-ext" data-idx="${idx}" aria-label="Remove ${esc(ext)}">✕</button>
+    </div>`).join('') || '<span style="font-size: 0.75rem; color: var(--text-dim);">No extensions added. GhostCore\'s own protection is always loaded.</span>';
+
+  // Does this address mean this PC or a private network?  (The same rule as is_local_address in proxy_bridge.py, which decides.)
+  function gcIsLocalAddress(name) {
+    const h = String(name || '').trim().replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
+    if (!h) return false;
+    if (h.includes(':')) return /^(::1?$|fe[89ab]|f[cd]|ff|::ffff:(127|10|192\.168)\.)/.test(h);
+    if (/^\d+(\.\d+){3}$/.test(h)) {
+      const [a, b] = h.split('.').map(Number);
+      return a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b < 128) || (a === 169 && b === 254) || (a === 172 && b >= 16 && b < 32) || (a === 192 && b === 168) || (a >= 224 && a < 240);
+    }
+    return !h.includes('.') || /\.(localhost|local|localdomain|lan|home|home\.arpa|internal|intranet|corp)$/.test(h);
+  }
+
+  // The profile as the editor's controls describe it, or { error } (shown where it belongs).
+  function gcReadEditor() {
+    const val = id => { const x = el(id); return x ? x.value.trim() : ''; };
+    const geo = gcReadGeoControls();
+    if (geo.error) return { error: geo.error, where: 'geo' };
+    const ip = val('modal-proxy-ip').replace(/^\[|\]$/g, ''), port = val('modal-proxy-port');
+    if (ip && !GCProxy.isPort(port)) return { error: port ? `"${port}" is not a port. It must be a number from 1 to 65535.` : 'The proxy needs a port.', where: 'proxy' };
+    if (!ip && (port || val('modal-proxy-user') || val('modal-proxy-pass'))) return { error: 'The proxy address is missing. Enter it, or empty the other proxy fields for a direct connection.', where: 'proxy' };
+    if (ip && /[\s/@]/.test(ip)) return { error: `"${ip}" is not an address. Enter only the IP address or host name here; type, port and login have their own fields.`, where: 'proxy' };
+    const startUrl = val('modal-start-url');
+    if (startUrl && !/^https?:\/\/\S+$/i.test(startUrl)) return { error: 'The start page must be a full address, for example https://example.com/', where: 'start' };
+
+    // hardware: what the controls say, passed through the same rules the server applies (it can only change a value the form
+    // should not have offered)
+    const hw = gcReadHardwareControls();
+    gcR().normalizeProfile(hw, gcHost());
+    const hardware = { cpuCores: hw.hardware.cpuCores, memoryGb: hw.hardware.memoryGb, webGlVendor: hw.hardware.webGlVendor, webGlRenderer: hw.hardware.webGlRenderer, canvasNoise: 'Noise' };
+    if (hw.hardware.beyondPc === true) hardware.beyondPc = true;
+
+    let proxy = gcDirect();
+    if (ip) {
+      proxy = { enabled: true, type: val('modal-proxy-type') || 'SOCKS5', ip, port: String(Number(port)), username: val('modal-proxy-user'), password: el('modal-proxy-pass') ? el('modal-proxy-pass').value : '' };
+      // the place of this very proxy (address and port), as far as it is known: just tested here, in the pool, or stored before.  The server looks it up again.
+      const key = GCProxy.address(proxy), old = state.editingProfile.proxy || {};
+      const source = state.modalTest && state.modalTest.key === key ? state.modalTest
+        : state.proxies.find(px => GCProxy.address(px) === key && px.location && px.timezone) || (GCProxy.address(old) === key && old.enabled ? old : null);
+      if (source) {
+        ['location', 'countryCode', 'country', 'city', 'timezone'].forEach(k => { if (source[k]) proxy[k] = source[k]; });
+        proxy.geoFor = key;
+        if (source === old) ['locale', 'lat', 'lng'].forEach(k => { if (old[k] !== undefined) proxy[k] = old[k]; });
+      }
+    }
+    Object.assign(proxy, { webrtc: gcR().webrtcMode(val('modal-proxy-webrtc')) }, geo.values);
+    if (ip && gcIsLocalAddress(ip) && el('modal-private-network') && el('modal-private-network').checked) proxy.privateNetwork = true;
+    if (!geo.values.autoGeo) ['lat', 'lng'].forEach(k => { if (geo.values[k] === undefined) delete proxy[k]; });
+
+    // what the editor does not show (tags, seed, start page of an older version ...) stays as it is stored now
+    const stored = state.profiles.find(p => p.id === state.editingProfile.id);
+    const out = { ...copyOf(stored || state.editingProfile), name: val('modal-name') || 'Custom Profile', os: hw.os, useragent: gcUserAgent(), browser: gcBrowserLabel(),
+      resolution: { width: hw.resolution.width, height: hw.resolution.height, dpr: 1 }, hardware: { ...hardware }, proxy, customExtensions: (state.editingProfile.customExtensions || []).slice() };
+    if (startUrl) out.startUrl = startUrl; else delete out.startUrl;
+    if (el('modal-keep-cache') && !el('modal-keep-cache').checked) out.keepCache = false; else delete out.keepCache;
+    if (el('modal-automation') && el('modal-automation').checked) out.automationPort = true; else delete out.automationPort;
+    delete out.isNew;
+    if (!out.storage) out.storage = { cookiesCount: 0 };
+    return { profile: out };
+  }
+  function gcShowEditorError(problem) {
+    if (problem.where === 'geo') { gcShowGeoError(problem.error); return; }
+    gcShowStep(problem.where === 'proxy' ? 'network' : 'start');
+    const box = el('modal-error');
+    if (box) { box.textContent = problem.error; box.hidden = false; }
+  }
+  function gcShowStep(step) {
+    state.editStep = step;
+    document.querySelectorAll('.gc-step-tab').forEach(t => { const on = t.dataset.step === step; t.classList.toggle('active', on); t.setAttribute('aria-selected', on ? 'true' : 'false'); });
+    document.querySelectorAll('.gc-step').forEach(st => { st.hidden = st.dataset.step !== step; });
+    const body = el('gc-modal-body');
+    if (body) body.scrollTop = 0;
+  }
+
+  // Close whatever window is open.  Typed text is only thrown away after a question.
+  async function gcClosePopup() {
+    if (state.modalOpen) {
+      if (gcEditorText() !== state.editorAtFirst) {
+        const answer = await gcAsk({ title: 'Close without saving?', body: '<p>Your changes to this profile are lost.</p>', buttons: [{ value: 'cancel', label: 'Keep editing' }, { value: 'ok', label: 'Close without saving', kind: 'danger' }] });
+        if (!answer) return;
+      }
+      gcCloseEditor();
+      return;
+    }
+    if (state.chromiumInstallerOpen && gcInstalling()) return;
+    if (state.cookieModalProfileId && el('cookie-import-area') && el('cookie-import-area').value.trim()) {
+      const answer = await gcAsk({ title: 'Close this window?', body: '<p>The cookies in the box were not imported yet.</p>', buttons: [{ value: 'cancel', label: 'Stay here' }, { value: 'ok', label: 'Close', kind: 'danger' }] });
+      if (!answer) return;
+    }
+    Object.assign(state, { bulkModalOpen: false, cookieModalProfileId: null, showSandboxId: null, checkId: null, cliExportProfile: null, cli: null, chromiumInstallerOpen: false });
+    renderPopup();
+  }
+
+  // ---- What the page's buttons do ------------------------------------------------------------------------------------
+  const gcClick = (id, fn) => { const x = el(id); if (x) x.addEventListener('click', fn); };
+  const gcEach = (selector, type, fn) => document.querySelectorAll(selector).forEach(x => x.addEventListener(type, e => fn(x, e)));
+
+  function bindPage() {
+    gcEach('.nav-btn', 'click', btn => {
+      if (!btn.dataset.nav) return;
+      state.nav = btn.dataset.nav;
+      renderPage();
+      if (state.nav === 'proxies') pollProxyHealth();
+      if (state.nav === 'settings') gcLoadSettings();
     });
+    gcEach('.btn-engine-update', 'click', btn => gcUpdateEngine(btn.dataset.tag, btn.dataset.version));
+    gcClick('btn-engine-later', async () => {
+      try { state.engineNews = await gcApi('/api/system/engine-later', { version: state.engineNews.newest.version }); } catch (e) { gcToast(e.message, 'bad'); }
+      renderPage();
+    });
+    if (state.nav === 'settings') bindSettings();
 
     // Menus: header "more", row actions, proxy export / clean up.  A toggle flips its own flag and closes the others.
     const gcMenuFlags = { more: 'moreMenuOpen', export: 'exportMenuOpen', clean: 'cleanMenuOpen' };
-    document.querySelectorAll('[data-menu-toggle]').forEach(btn => {
-      btn.addEventListener('click', () => {
-        const kind = btn.dataset.menuToggle;
-        if (kind === 'row') {
-          const wasOpen = state.rowMenuId === btn.dataset.id;
-          gcCloseMenuState();
-          state.rowMenuId = wasOpen ? null : btn.dataset.id;
-        } else if (gcMenuFlags[kind]) {
-          const wasOpen = !!state[gcMenuFlags[kind]];
-          gcCloseMenuState();
-          state[gcMenuFlags[kind]] = !wasOpen;
-        }
-        render();
-      });
+    gcEach('[data-menu-toggle]', 'click', btn => {
+      const kind = btn.dataset.menuToggle;
+      if (kind === 'row') {
+        const wasOpen = state.rowMenuId === btn.dataset.id;
+        gcCloseMenuState();
+        state.rowMenuId = wasOpen ? null : btn.dataset.id;
+      } else if (gcMenuFlags[kind]) {
+        const wasOpen = !!state[gcMenuFlags[kind]];
+        gcCloseMenuState();
+        state[gcMenuFlags[kind]] = !wasOpen;
+      }
+      renderPage();
     });
 
-    const restoreLabelBtn = document.getElementById('btn-restore-profiles-label');
-    if (restoreLabelBtn) {
-      restoreLabelBtn.addEventListener('click', () => {
-        const fileInput = document.getElementById('btn-restore-profiles-file');
-        if (fileInput) fileInput.click();
-      });
-    }
+    // the list
+    const searchInput = el('search-input');
+    if (searchInput) searchInput.addEventListener('input', () => { state.searchQuery = searchInput.value; renderPage(); });
+    const selectAllCb = el('select-all-checkbox');
+    if (selectAllCb) selectAllCb.addEventListener('change', () => {
+      const q = (state.searchQuery || '').trim().toLowerCase();
+      const filtered = state.profiles.filter(p => gcProfileMatches(p, q));
+      const ids = new Set(state.selectedProfileIds || []);
+      filtered.forEach(p => { if (selectAllCb.checked) ids.add(p.id); else ids.delete(p.id); });
+      state.selectedProfileIds = Array.from(ids);
+      renderPage();
+    });
+    gcEach('.profile-checkbox', 'change', cb => {
+      const ids = new Set(state.selectedProfileIds || []);
+      if (cb.checked) ids.add(cb.dataset.id); else ids.delete(cb.dataset.id);
+      state.selectedProfileIds = Array.from(ids);
+      renderPage();
+    });
+    const chosen = () => (state.selectedProfileIds || []).slice();
+    gcClick('bulk-run-btn', () => gcLaunchMany(chosen()));
+    gcClick('bulk-stop-btn', () => chosen().filter(id => state.activeRunningPids[id]).forEach(stopRealChrome));
+    gcClick('bulk-proxy-btn', () => gcAssignProxies(chosen()));
+    gcClick('bulk-clone-btn', () => gcCloneProfiles(chosen()));
+    gcClick('bulk-fingerprint-btn', () => gcNewFingerprints(chosen()));
+    gcClick('bulk-delete-btn', () => gcDeleteProfiles(chosen()));
+    gcClick('bulk-clear-btn', () => { state.selectedProfileIds = []; renderPage(); });
 
-    document.querySelectorAll('.btn-clone-prof').forEach(btn => {
-      btn.addEventListener('click', () => gcCloneProfiles([btn.dataset.id]));
+    gcEach('.btn-launch-prof', 'click', btn => launchRealChrome(btn.dataset.id));
+    gcEach('.btn-launch-anyway', 'click', btn => launchRealChrome(btn.dataset.id, btn.dataset.accept.split(' ')));
+    gcEach('.btn-stop-prof', 'click', btn => { btn.disabled = true; stopRealChrome(btn.dataset.id); });
+    gcEach('.btn-edit-prof', 'click', btn => { const p = state.profiles.find(x => x.id === btn.dataset.id); if (p) gcOpenEditor(p); });
+    gcEach('.btn-clone-prof', 'click', btn => gcCloneProfiles([btn.dataset.id]));
+    gcEach('.btn-delete-prof', 'click', btn => gcDeleteProfiles([btn.dataset.id]));
+    gcEach('.btn-sandbox-prof', 'click', btn => { state.showSandboxId = btn.dataset.id; renderPopup(); });
+    gcEach('#gc-page .btn-check-prof', 'click', btn => gcOpenCheck(btn.dataset.id));
+    gcEach('.btn-cookies-prof', 'click', btn => { state.cookieModalProfileId = btn.dataset.id; renderPopup(); });
+    gcEach('.btn-export-cli', 'click', async btn => {
+      state.cliExportProfile = state.profiles.find(p => p.id === btn.dataset.id);
+      state.cli = null;
+      renderPopup();
+      const id = btn.dataset.id;
+      try { state.cli = await gcApi(`/api/profile/prepare-cli?id=${encodeURIComponent(id)}`); } catch (e) { state.cli = { error: e.message }; }
+      if (state.cliExportProfile && state.cliExportProfile.id === id) renderPopup();
+    });
+    gcEach('.dash-proxy-select', 'change', select => {
+      const prof = state.profiles.find(p => p.id === select.dataset.id);
+      if (!prof) return;
+      const c = copyOf(prof), keep = gcProxyChoicesToKeep(prof.proxy), px = state.proxies.find(x => x.id === select.value);
+      if (select.value !== 'direct' && !px) return;
+      c.proxy = px ? gcProxyFrom(px, keep) : { ...keep, ...gcDirect() };
+      gcSaveProfiles([c]).then(failed => { if (!failed && gcIsRunning(c)) gcToast(`"${c.name}" is open and keeps its old connection until you stop and start it again.`, 'info'); });
     });
 
-    const bulkClearBtn = document.getElementById('bulk-clear-btn');
-    if (bulkClearBtn) {
-      bulkClearBtn.addEventListener('click', () => { state.selectedProfileIds = []; render(); });
-    }
-
-    const proxyPasteArea = document.getElementById('proxy-paste-area');
-    if (proxyPasteArea) {
-      proxyPasteArea.addEventListener('input', (e) => { state.proxyPasteText = e.target.value; gcUpdatePasteUi(); });
-    }
-    const manualProxyDetails = document.getElementById('gc-manual-proxy');
-    if (manualProxyDetails) {
-      manualProxyDetails.addEventListener('toggle', () => { state.proxyManualOpen = manualProxyDetails.open; });
-    }
-
-    // Edit Profile: step tabs show one step at a time without redrawing, so nothing typed is lost.
-    document.querySelectorAll('.gc-step-tab').forEach(tab => {
-      tab.addEventListener('click', () => {
-        state.editStep = tab.dataset.step;
-        document.querySelectorAll('.gc-step-tab').forEach(t => {
-          const on = t === tab;
-          t.classList.toggle('active', on);
-          t.setAttribute('aria-selected', on ? 'true' : 'false');
-        });
-        document.querySelectorAll('.gc-step').forEach(st => { st.hidden = st.dataset.step !== state.editStep; });
-        const body = document.getElementById('gc-modal-body');
-        if (body) body.scrollTop = 0;
-      });
+    // header
+    gcClick('btn-create-modal', () => gcOpenEditor(null));
+    gcClick('btn-bulk-create-modal', () => { state.bulkModalOpen = true; renderPopup(); });
+    gcClick('btn-quick-random-profile', () => {
+      const R = gcR(), hw = R.randomHardware(R.rng, gcHost());
+      gcSaveProfiles([gcNewProfile(hw, { name: `${hw.presetName} #${Math.floor(Math.random() * 900 + 100)}`, tags: ['Randomized', 'Chrome'] })]);
     });
+    gcClick('btn-backup-profiles', gcBackup);
+    gcClick('btn-restore-profiles-label', () => { const f = el('btn-restore-profiles-file'); if (f) f.click(); });
+    gcClick('btn-leftovers', gcShowLeftovers);
+    const restoreInput = el('btn-restore-profiles-file');
+    if (restoreInput) restoreInput.addEventListener('change', () => { const f = restoreInput.files && restoreInput.files[0]; restoreInput.value = ''; if (f) gcRestore(f); });
+    gcClick('btn-install-chromium-sidebar', openChromiumInstallerModal);
 
-    // Search Input Case-Insensitive Filter Handler
-    const searchInput = document.getElementById('search-input');
-    if (searchInput) {
-      searchInput.addEventListener('input', (e) => {
-        state.searchQuery = e.target.value;
-        render();
-        const el = document.getElementById('search-input');
-        if (el) {
-          el.focus();
-          const len = el.value.length;
-          el.setSelectionRange(len, len);
-        }
-      });
-    }
-
-    // Select All Checkbox Handler
-    const selectAllCb = document.getElementById('select-all-checkbox');
-    if (selectAllCb) {
-      selectAllCb.addEventListener('change', (e) => {
-        const q = (state.searchQuery || '').trim().toLowerCase();
-        const filtered = state.profiles.filter(p => gcProfileMatches(p, q));
-
-        if (e.target.checked) {
-          const ids = new Set(state.selectedProfileIds || []);
-          filtered.forEach(p => ids.add(p.id));
-          state.selectedProfileIds = Array.from(ids);
-        } else {
-          const filterIdSet = new Set(filtered.map(p => p.id));
-          state.selectedProfileIds = (state.selectedProfileIds || []).filter(id => !filterIdSet.has(id));
-        }
-        render();
-      });
-    }
-
-    // Individual Row Checkbox Handler
-    document.querySelectorAll('.profile-checkbox').forEach(cb => {
-      cb.addEventListener('change', (e) => {
-        const id = e.currentTarget.dataset.id;
-        const set = new Set(state.selectedProfileIds || []);
-        if (e.target.checked) {
-          set.add(id);
-        } else {
-          set.delete(id);
-        }
-        state.selectedProfileIds = Array.from(set);
-        render();
-      });
+    // proxies: add
+    const pasteArea = el('proxy-paste-area');
+    if (pasteArea) pasteArea.addEventListener('input', () => { state.proxyPasteText = pasteArea.value; gcUpdatePasteUi(); });
+    const details = el('gc-manual-proxy');
+    if (details) details.addEventListener('toggle', () => { state.proxyManualOpen = details.open; });
+    const say = (text, bad) => { const s = el('paste-parse-status'); if (s) { s.style.color = bad ? 'var(--danger)' : 'var(--success)'; s.textContent = text; } };
+    const addLines = async (text, from) => {
+      const lines = text.split(/\r?\n/).map(l => l.trim()).filter(l => l && l[0] !== '#');
+      const found = lines.map(GCProxy.parse).filter(Boolean), bad = lines.length - found.length;
+      if (!found.length) { gcToast(`No proxy was found in ${from}.`, 'bad'); return false; }
+      const done = await gcAddProxies(found);
+      if (done) gcToast(`${many(done.fresh, 'proxy', 'proxies')} added${done.same ? `, ${done.same} ${done.same === 1 ? 'was' : 'were'} there already${done.updated ? ` (${done.updated} updated)` : ''}` : ''}${bad ? `, ${many(bad, 'line')} could not be read` : ''}.`, done.fresh || done.updated ? 'ok' : 'info');
+      return !!done;
+    };
+    gcClick('btn-import-all-pasted', async () => {
+      const text = state.proxyPasteText || (pasteArea ? pasteArea.value : '');
+      if (!gcPasteHints(text).ok) { say(text.trim() ? 'None of these lines is a proxy.' : 'Paste one or more proxies first.', true); return; }
+      const lines = text.split(/\r?\n/), left = lines.filter(l => l.trim() && l.trim()[0] !== '#' && !GCProxy.parse(l));
+      if (await addLines(text, 'the box')) { state.proxyPasteText = left.join('\n'); renderPage(); }
     });
-
-    // GoLogin-Style Bulk Action Handlers
-    const bulkRunBtn = document.getElementById('bulk-run-btn');
-    if (bulkRunBtn) {
-      bulkRunBtn.addEventListener('click', () => {
-        const ids = state.selectedProfileIds || [];
-        if (ids.length === 0) return;
-        ids.forEach(id => launchRealChrome(id));
-      });
-    }
-
-    const bulkStopBtn = document.getElementById('bulk-stop-btn');
-    if (bulkStopBtn) {
-      bulkStopBtn.addEventListener('click', () => {
-        const ids = state.selectedProfileIds || [];
-        if (ids.length === 0) return;
-        ids.forEach(id => stopRealChrome(id));
-      });
-    }
-
-    const bulkProxyBtn = document.getElementById('bulk-proxy-btn');
-    if (bulkProxyBtn) {
-      bulkProxyBtn.addEventListener('click', () => {
-        const ids = state.selectedProfileIds || [];
-        if (ids.length === 0) return;
-
-        let optionsStr = `Select Proxy from Pool to assign to ${ids.length} selected profiles:\n\n0: Direct Network (No Proxy)\n`;
-        state.proxies.forEach((px, i) => {
-          optionsStr += `${i + 1}: [${px.type}] ${px.ip}:${px.port} (${px.location || 'Pool'})\n`;
-        });
-        optionsStr += `\nEnter number (0-${state.proxies.length}):`;
-
-        const choice = prompt(optionsStr, "0");
-        if (choice === null) return;
-        const idx = parseInt(choice);
-        if (isNaN(idx) || idx < 0 || idx > state.proxies.length) {
-          alert('Invalid choice');
-          return;
-        }
-
-        ids.forEach(id => {
-          const prof = state.profiles.find(p => p.id === id);
-          if (prof) {
-            if (idx === 0) {
-              prof.proxy = { enabled: false, type: 'SOCKS5', ip: '', port: '', username: '', password: '', location: 'Direct Network', timezone: 'Asia/Kolkata' };
-            } else {
-              const selectedPx = state.proxies[idx - 1];
-              prof.proxy = {
-                enabled: true,
-                type: selectedPx.type || 'SOCKS5',
-                ip: selectedPx.ip,
-                port: selectedPx.port,
-                username: selectedPx.username || '',
-                password: selectedPx.password || '',
-                location: selectedPx.location || 'Proxy Pool IP',
-                timezone: 'Asia/Kolkata'
-              };
-            }
-          }
-        });
-
-        saveProfilesBackend();
-        render();
-        alert(`✓✅ Applied proxy choice to ${ids.length} profiles!`);
-      });
-    }
-
-    const bulkCloneBtn = document.getElementById('bulk-clone-btn');
-    if (bulkCloneBtn) {
-      bulkCloneBtn.addEventListener('click', () => {
-        const ids = state.selectedProfileIds || [];
-        if (ids.length === 0) return;
-        gcCloneProfiles(ids);
-      });
-    }
-
-    const bulkFingerprintBtn = document.getElementById('bulk-fingerprint-btn');
-    if (bulkFingerprintBtn) {
-      bulkFingerprintBtn.addEventListener('click', async () => {
-        const ids = state.selectedProfileIds || [];
-        if (ids.length === 0) return;
-
-        ids.forEach(id => {
-          const prof = state.profiles.find(p => p.id === id);
-          if (prof) {
-            // 1. Generate unique cryptographic fingerprint seed (changes Canvas & AudioContext noise in stealth_engine)
-            prof.fingerprintSeed = 'fp_' + Date.now() + '_' + Math.floor(Math.random() * 10000000).toString(36);
-
-            // 2. A different machine this PC can claim: GPU, threads, RAM, screen and system change together
-            const hw = gcR().randomHardware(gcR().rng, gcHost());
-            prof.hardware = Object.assign({}, prof.hardware || {}, hw.hardware);
-            prof.hardware.canvasNoise = 'Noise';
-            prof.hardware.canvasSeed = prof.fingerprintSeed;
-            prof.resolution = hw.resolution;
-            prof.os = hw.os;
-            prof.useragent = gcUserAgent();
-            prof.browser = gcBrowserLabel();
-          }
-        });
-
-        await saveProfilesBackend();
-        render();
-        alert(`🔄 Freshly regenerated Canvas, Audio & WebGL fingerprints for ${ids.length} selected profiles!\n(BrowserScan & BrowserLeaks will now detect completely new, unique fingerprint hashes)`);
-      });
-    }
-
-    const bulkDeleteBtn = document.getElementById('bulk-delete-btn');
-    if (bulkDeleteBtn) {
-      bulkDeleteBtn.addEventListener('click', () => {
-        const ids = state.selectedProfileIds || [];
-        if (ids.length === 0) return;
-
-        if (confirm(`Are you sure you want to delete ${ids.length} selected profiles permanently?`)) {
-          const idSet = new Set(ids);
-          state.profiles = state.profiles.filter(p => !idSet.has(p.id));
-          state.selectedProfileIds = [];
-          saveProfilesBackend();
-          render();
-        }
-      });
-    }
-
-
-    // Auto-fill Columns button in Proxy Pools
-    const btnParsePaste = document.getElementById('btn-parse-paste-proxy');
-    if (btnParsePaste) {
-      btnParsePaste.addEventListener('click', () => {
-        const pasteArea = document.getElementById('proxy-paste-area');
-        const statusSpan = document.getElementById('paste-parse-status');
-        if (!pasteArea) return;
-
-        const lines = pasteArea.value.split('\n').map(l => l.trim()).filter(Boolean);
-        if (lines.length === 0) {
-          if (statusSpan) {
-            statusSpan.style.color = '#b91c1c';
-            statusSpan.innerText = '⚠️ Please paste a proxy string first!';
-          }
-          return;
-        }
-
-        const parsed = parseProxyString(lines[0]);
-        if (parsed) {
-          const ipInput = document.getElementById('px-col-ip');
-          const portInput = document.getElementById('px-col-port');
-          const userInput = document.getElementById('px-col-user');
-          const passInput = document.getElementById('px-col-pass');
-
-          const manualDetails = document.getElementById('gc-manual-proxy');
-          if (manualDetails) { manualDetails.open = true; state.proxyManualOpen = true; }
-          const typeInput = document.getElementById('px-col-type');
-          if (typeInput && Array.from(typeInput.options).some(o => o.value === parsed.type)) typeInput.value = parsed.type;
-          if (ipInput) ipInput.value = parsed.ip;
-          if (portInput) portInput.value = parsed.port;
-          if (userInput) userInput.value = parsed.username;
-          if (passInput) passInput.value = parsed.password;
-
-          if (statusSpan) {
-            statusSpan.style.color = '#15803d';
-            statusSpan.innerText = `✓✅ Parsed & Auto-Filled Columns for ${parsed.ip}:${parsed.port}`;
-          }
-        } else if (statusSpan) {
-          statusSpan.style.color = '#b91c1c';
-          statusSpan.innerText = '❌ Invalid format. Use ip:port:username:password';
-        }
-      });
-    }
-
-    // Modal Quick Proxy Select listener
-    const modalQuickProxySelect = document.getElementById('modal-quick-proxy-select');
-    if (modalQuickProxySelect) {
-      modalQuickProxySelect.addEventListener('change', (e) => {
-        const val = e.target.value;
-        const typeSelect = document.getElementById('modal-proxy-type');
-        const ipInput = document.getElementById('modal-proxy-ip');
-        const portInput = document.getElementById('modal-proxy-port');
-        const userInput = document.getElementById('modal-proxy-user');
-        const passInput = document.getElementById('modal-proxy-pass');
-
-        if (val === 'direct') {
-          if (ipInput) ipInput.value = '';
-          if (portInput) portInput.value = '';
-          if (userInput) userInput.value = '';
-          if (passInput) passInput.value = '';
-        } else {
-          const px = state.proxies.find(x => x.id === val);
-          if (px) {
-            if (typeSelect) typeSelect.value = px.type || 'SOCKS5';
-            if (ipInput) ipInput.value = px.ip || '';
-            if (portInput) portInput.value = px.port || '';
-            if (userInput) userInput.value = px.username || '';
-            if (passInput) passInput.value = px.password || '';
-          }
-        }
-        gcPaintGeoControls();
-      });
-    }
-
-    // Export Proxies to .txt file
-    const btnExportTxt = document.getElementById('btn-export-txt-file');
-    if (btnExportTxt) {
-      btnExportTxt.addEventListener('click', () => {
-        if (state.proxies.length === 0) {
-          alert('No proxies available to export.');
-          return;
-        }
-        const lines = state.proxies.map(px => {
-          if (px.username && px.password) {
-            return `${px.ip}:${px.port}:${px.username}:${px.password}`;
-          } else if (px.username) {
-            return `${px.ip}:${px.port}:${px.username}`;
-          }
-          return `${px.ip}:${px.port}`;
-        });
-        const content = lines.join('\n');
-        const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `proxies_export_${Date.now()}.txt`;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
-      });
-    }
-
-    // Import Proxies from .txt file
-    const btnImportTxt = document.getElementById('btn-import-txt-file');
-    if (btnImportTxt) {
-      btnImportTxt.addEventListener('change', (e) => {
-        const file = e.target.files[0];
-        if (!file) return;
-
-        const reader = new FileReader();
-        reader.onload = (event) => {
-          const text = event.target.result;
-          const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
-          let importedCount = 0;
-
-          lines.forEach(line => {
-            const parsed = parseProxyString(line);
-            if (parsed) {
-              state.proxies.push(parsed);
-              importedCount++;
-            }
-          });
-
-          if (importedCount > 0) {
-            saveProxiesBackend();
-            alert(`✓✅ Successfully imported ${importedCount} proxies from ${file.name}!`);
-            render();
-          }
-        };
-        reader.readAsText(file);
-      });
-    }
-
-    // Import All✅ Pasted Proxies button
-    const btnImportAllPasted = document.getElementById('btn-import-all-pasted');
-    if (btnImportAllPasted) {
-      btnImportAllPasted.addEventListener('click', () => {
-        const pasteArea = document.getElementById('proxy-paste-area');
-        const statusSpan = document.getElementById('paste-parse-status');
-        if (!pasteArea) return;
-
-        const lines = pasteArea.value.split('\n').map(l => l.trim()).filter(Boolean);
-        let count = 0;
-        lines.forEach(line => {
-          const parsed = parseProxyString(line);
-          if (parsed) {
-            state.proxies.push(parsed);
-            count++;
-          }
-        });
-
-        if (count > 0) {
-          saveProxiesBackend();
-          state.proxyPasteText = '';
-          render();
-        } else if (statusSpan) {
-          statusSpan.style.color = '#b91c1c';
-          statusSpan.innerText = '❌ No valid proxies found in paste box.';
-        }
-      });
-    }
-
-    // Manual Save Proxy Columns button
-    const btnSaveCol = document.getElementById('btn-save-col-proxy');
-    if (btnSaveCol) {
-      btnSaveCol.addEventListener('click', () => {
-        const typeSelect = document.getElementById('px-col-type');
-        const ipInput = document.getElementById('px-col-ip');
-        const portInput = document.getElementById('px-col-port');
-        const userInput = document.getElementById('px-col-user');
-        const passInput = document.getElementById('px-col-pass');
-
-        const type = typeSelect ? typeSelect.value : 'SOCKS5';
-        const ip = ipInput ? ipInput.value.trim() : '';
-        const port = portInput ? portInput.value.trim() : '';
-        const username = userInput ? userInput.value.trim() : '';
-        const password = passInput ? passInput.value.trim() : '';
-
-        if (!ip || !port) {
-          alert('Please enter both IP Address and Port');
-          return;
-        }
-
-        state.proxies.push({
-          id: `px-${Date.now()}`,
-          type,
-          ip,
-          port,
-          username,
-          password,
-          location: 'Custom Proxy',
-          latency: 0
-        });
-
-        saveProxiesBackend();
-        render();
-      });
-    }
-
-    // Delete All Proxies At Once button
-    const btnDeleteAllPx = document.getElementById('btn-delete-all-proxies');
-    if (btnDeleteAllPx) {
-      btnDeleteAllPx.addEventListener('click', () => {
-        if (confirm('Are you sure you want to delete ALL proxies from the pool at once?')) {
-          state.proxies = [];
-          state.proxyHealthMap = {};
-          saveProxiesBackend();
-          render();
-        }
-      });
-    }
-
-    // 1-Click Purge Dead / Offline Proxies button
-    const btnPurgeDead = document.getElementById('btn-purge-dead-proxies');
-    if (btnPurgeDead) {
-      btnPurgeDead.addEventListener('click', () => {
-        const initialCount = state.proxies.length;
-        state.proxies = state.proxies.filter(px => {
-          const h = state.proxyHealthMap[px.id];
-          if (!h) return true; // Keep untested
-          return h.online;     // Keep verified online
-        });
-        const removed = initialCount - state.proxies.length;
-        if (removed > 0) {
-          saveProxiesBackend();
-          render();
-          alert(`🧹 Cleaned up and removed ${removed} dead/offline proxies from your pool!`);
-        } else {
-          alert('No dead/offline proxies to remove. Run "Test All & Auto-Detect" first!');
-        }
-      });
-    }
-
-    // Export Verified Working Proxies Only
-    const btnExportWorking = document.getElementById('btn-export-working-proxies');
-    if (btnExportWorking) {
-      btnExportWorking.addEventListener('click', () => {
-        const working = state.proxies.filter(px => {
-          const h = state.proxyHealthMap[px.id];
-          return h ? h.online : (px.latency && px.latency > 0);
-        });
-        if (working.length === 0) {
-          alert('No verified working proxies to export. Run "Test All & Auto-Detect" first!');
-          return;
-        }
-        const lines = working.map(px => {
-          if (px.username && px.password) return `${(px.type || 'socks5').toLowerCase()}://${px.ip}:${px.port}:${px.username}:${px.password}`;
-          return `${(px.type || 'socks5').toLowerCase()}://${px.ip}:${px.port}`;
-        });
-        const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `working_proxies_${Date.now()}.txt`;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
-      });
-    }
-
-    // Proxy Search Input Filter
-    const proxySearchInput = document.getElementById('proxy-search-input');
-    if (proxySearchInput) {
-      proxySearchInput.addEventListener('input', (e) => {
-        state.proxySearchQuery = e.target.value;
-        render();
-        const inputAfter = document.getElementById('proxy-search-input');
-        if (inputAfter) {
-          inputAfter.focus();
-          inputAfter.setSelectionRange(inputAfter.value.length, inputAfter.value.length);
-        }
-      });
-    }
-
-    // Status Filter Chips
-    document.querySelectorAll('.btn-px-filter-status').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        state.proxyFilterStatus = e.currentTarget.dataset.filter || 'all';
-        render();
-      });
+    gcClick('btn-parse-paste-proxy', () => {
+      const first = (pasteArea ? pasteArea.value : '').split('\n').map(l => l.trim()).find(Boolean), px = first && GCProxy.parse(first);
+      if (!px) { say(first ? 'The first line is not a proxy.' : 'Paste a proxy first.', true); return; }
+      if (details) { details.open = true; state.proxyManualOpen = true; }
+      [['px-col-type', px.type], ['px-col-ip', px.ip], ['px-col-port', px.port], ['px-col-user', px.username], ['px-col-pass', px.password]].forEach(([id, v]) => { const x = el(id); if (x) x.value = v; });
+      say(`Filled in from ${GCProxy.address(px)}.`);
     });
-
-    // Protocol Filter Chips
-    document.querySelectorAll('.btn-px-filter-proto').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        state.proxyFilterProtocol = e.currentTarget.dataset.proto || 'all';
-        render();
-      });
+    gcClick('btn-save-col-proxy', async () => {
+      const val = id => { const x = el(id); return x ? x.value.trim() : ''; };
+      const host = val('px-col-ip').replace(/^\[|\]$/g, ''), v6 = host.includes(':');
+      const px = GCProxy.parse(`${val('px-col-type').toLowerCase()}://${v6 ? '[' + host + ']' : host}:${val('px-col-port')}`);
+      if (!px) { gcToast(!host || !val('px-col-port') ? 'Enter the address and the port.' : 'This is not a usable address and port (1 to 65535).', 'bad'); return; }
+      Object.assign(px, { username: val('px-col-user'), password: el('px-col-pass').value });
+      const done = await gcAddProxies([px]);
+      if (!done) return;
+      ['px-col-ip', 'px-col-port', 'px-col-user', 'px-col-pass'].forEach(id => { const x = el(id); if (x) x.value = ''; });
+      gcToast(done.fresh ? `${GCProxy.address(px)} added.` : `${GCProxy.address(px)} was in the list already${done.updated ? ' and was updated' : ''}.`, done.fresh ? 'ok' : 'info');
     });
+    const importTxt = el('btn-import-txt-file');
+    if (importTxt) importTxt.addEventListener('change', async () => { const f = importTxt.files && importTxt.files[0]; importTxt.value = ''; if (f) await addLines(await f.text(), `"${f.name}"`); });
 
-    // 1-Click Protocol Switcher Badge [SOCKS5 ⇄] / [HTTP ⇄]
-    document.querySelectorAll('.btn-toggle-px-protocol').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        const idx = parseInt(e.currentTarget.dataset.idx);
-        const px = state.proxies[idx];
-        if (px) {
-          const cur = (px.type || 'SOCKS5').toUpperCase();
-          px.type = cur.startsWith('SOCKS') ? 'HTTP' : 'SOCKS5';
-          saveProxiesBackend();
-          render();
-        }
-      });
+    // proxies: list
+    const proxySearch = el('proxy-search-input');
+    if (proxySearch) proxySearch.addEventListener('input', () => { state.proxySearchQuery = proxySearch.value; renderPage(); });
+    gcEach('.btn-px-filter-status', 'click', btn => { state.proxyFilterStatus = btn.dataset.filter || 'all'; renderPage(); });
+    gcEach('.btn-px-filter-proto', 'click', btn => { state.proxyFilterProtocol = btn.dataset.proto || 'all'; renderPage(); });
+    const proxyOf = btn => state.proxies.find(px => px.id === btn.dataset.id);
+    gcEach('.btn-toggle-px-protocol', 'click', btn => {
+      const px = proxyOf(btn);
+      if (px) gcSaveProxies({ upsert: [{ ...px, type: String(px.type || 'SOCKS5').toUpperCase().startsWith('SOCKS') ? 'HTTP' : 'SOCKS5' }] });
     });
-
-    // Individual Row Delete Button
-    document.querySelectorAll('.btn-del-px-row').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        const idx = parseInt(e.currentTarget.dataset.idx);
-        if (!isNaN(idx) && state.proxies[idx]) {
-          state.proxies.splice(idx, 1);
-          saveProxiesBackend();
-          render();
-        }
-      });
+    gcEach('.btn-del-px-row', 'click', async btn => {
+      const px = proxyOf(btn);
+      if (!px || !await gcSaveProxies({ remove: [px.id] })) return;
+      const used = state.profiles.filter(p => p.proxy && p.proxy.enabled && GCProxy.address(p.proxy) === GCProxy.address(px)).length;
+      gcToast(`${GCProxy.address(px)} removed from the list.${used ? ` ${many(used, 'profile')} still ${used === 1 ? 'uses' : 'use'} it.` : ''}`, 'info');
     });
-
-    // Individual Row Test Button with Auto-Detection
-    document.querySelectorAll('.btn-test-px-row').forEach(btn => {
-      btn.addEventListener('click', async (e) => {
-        const idx = parseInt(e.currentTarget.dataset.idx);
-        const px = state.proxies[idx];
-        if (!px) return;
-
-        btn.innerText = '⚡ Testing...';
-        btn.disabled = true;
-        try {
-          const res = await fetch('/api/proxy/test', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ type: px.type, ip: px.ip, port: px.port, username: px.username, password: px.password })
-          });
-          const data = await res.json();
-          if (data.success) {
-            px.latency = data.latency;
-            if (data.detectedType) px.type = data.detectedType;
-            if (data.location) px.location = data.location;
-            state.proxyHealthMap[px.id] = {
-              online: true,
-              latency: data.latency,
-              location: data.location,
-              type: px.type,
-              lastChecked: Math.floor(Date.now() / 1000)
-            };
-            saveProxiesBackend();
-            render();
-          } else {
-            state.proxyHealthMap[px.id] = {
-              online: false,
-              latency: -1,
-              location: 'Offline',
-              type: px.type,
-              lastChecked: Math.floor(Date.now() / 1000)
-            };
-            render();
-          }
-        } catch (err) {
-          btn.innerText = '❌ Error';
-        }
-      });
+    gcEach('.btn-test-px-row', 'click', btn => { const px = proxyOf(btn); if (px) gcTestProxy(px); });
+    gcEach('.btn-reset-traffic', 'click', btn => { const px = proxyOf(btn); if (px) gcResetTraffic({ proxies: [px.id] }, 'Count this proxy from zero again?', `<p><strong>${esc(GCProxy.address(px))}</strong> has used ${esc(gcSize(gcSum(gcTraffic('proxies', px.id).total)))}. This cannot be undone.</p>`); });
+    gcClick('btn-test-all-proxies-concurrent', gcTestAllProxies);
+    const works = px => { const h = state.proxyHealthMap[px.id]; return h ? h.online : px.latency > 0; };
+    const exportList = async (list, name) => {
+      const secret = list.some(px => px.password);
+      if (secret && !await gcAsk({ title: 'Export proxies', body: `<p>${many(list.length, 'proxy', 'proxies')}, one per line: <code>socks5://user:password@host:port</code>.</p><p class="gc-ask-hint">The file holds the proxy logins in plain text. Keep it to yourself.</p>`,
+        buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Save the file', kind: 'primary' }] })) return;
+      gcDownload(`${name}_${gcStamp()}.txt`, list.map(GCProxy.format).join('\r\n') + '\r\n');
+    };
+    gcClick('btn-export-txt-file', () => { if (state.proxies.length) exportList(state.proxies, 'proxies'); else gcToast('There are no proxies to export.', 'info'); });
+    gcClick('btn-export-working-proxies', () => { const list = state.proxies.filter(works); if (list.length) exportList(list, 'working_proxies'); else gcToast('No proxy has passed a test yet. Choose "Test all proxies" first.', 'info'); });
+    gcClick('btn-purge-dead-proxies', async () => {
+      const dead = state.proxies.filter(px => { const h = state.proxyHealthMap[px.id]; return h && !h.online; });
+      if (!dead.length) { gcToast('No proxy failed its last test. Choose "Test all proxies" to check them now.', 'info'); return; }
+      const answer = await gcAsk({ title: `Remove ${many(dead.length, 'proxy', 'proxies')}?`, body: `<p>They did not work in their last test. A proxy can also be down for a short time.</p>`,
+        buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Remove them', kind: 'danger' }] });
+      if (answer && await gcSaveProxies({ remove: dead.map(px => px.id) })) gcToast(`${many(dead.length, 'proxy', 'proxies')} removed.`);
     });
-
-    document.querySelectorAll('.dash-proxy-select').forEach(select => {
-      select.addEventListener('change', (e) => {
-        const profId = e.currentTarget.dataset.id;
-        const pxId = e.currentTarget.value;
-        const prof = state.profiles.find(p => p.id === profId);
-        if (!prof) return;
-
-        const keep = gcProxyChoicesToKeep(prof.proxy);
-        if (pxId === 'direct') {
-          prof.proxy = { ...keep, enabled: false, type: 'SOCKS5', ip: '', port: '', username: '', password: '', location: 'Direct Network', timezone: 'Asia/Kolkata' };
-        } else {
-          const selectedPx = state.proxies.find(x => x.id === pxId);
-          if (selectedPx) {
-            prof.proxy = {
-              ...keep,
-              enabled: true,
-              type: selectedPx.type || 'SOCKS5',
-              ip: selectedPx.ip,
-              port: selectedPx.port,
-              username: selectedPx.username || '',
-              password: selectedPx.password || '',
-              location: selectedPx.location || '',
-              countryCode: selectedPx.countryCode || '',
-              city: selectedPx.city || '',
-              country: selectedPx.country || '',
-              timezone: selectedPx.timezone || 'Asia/Kolkata'
-            };
-          }
-        }
-
-        saveProfilesBackend();
-        render();
-      });
+    gcClick('btn-delete-all-proxies', async () => {
+      if (!state.proxies.length) return;
+      const answer = await gcAsk({ title: `Delete all ${state.proxies.length} proxies?`, body: '<p>The list is emptied. Profiles that use one of them keep their own copy.</p>',
+        buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Delete all', kind: 'danger' }] });
+      if (answer && await gcSaveProxies({ remove: state.proxies.map(px => px.id) })) state.proxyHealthMap = {};
     });
+  }
 
-    document.querySelectorAll('.btn-launch-prof').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        const id = e.currentTarget.dataset.id;
-        launchRealChrome(id);
-      });
+  // ---- What the open window's buttons do -----------------------------------------------------------------------------
+  function bindPopup() {
+    ['close-sandbox', 'close-check', 'close-cli-modal', 'close-cookie-modal', 'close-bulk-modal', 'close-bulk-modal-btn', 'close-chromium-modal', 'cancel-chromium-modal-btn'].forEach(id => gcClick(id, () => {
+      Object.assign(state, { bulkModalOpen: false, cookieModalProfileId: null, showSandboxId: null, checkId: null, cliExportProfile: null, cli: null, chromiumInstallerOpen: false });
+      renderPopup();
+    }));
+    gcEach('#gc-popup .btn-check-prof', 'click', btn => gcOpenCheck(btn.dataset.id));
+    gcClick('btn-check-start', () => gcStartCheck(state.checkId));
+    gcClick('btn-check-stop', async () => { el('btn-check-stop').disabled = true; try { await gcApi('/api/profiles/check/stop', {}); } catch (e) { gcToast(e.message, 'bad'); } });
+    gcClick('btn-check-report', gcReport);
+    if (state.modalOpen) bindEditor();
+    if (state.cliExportProfile) bindCli();
+    if (state.cookieModalProfileId) bindCookies();
+    if (state.bulkModalOpen) bindBulkCreate();
+    if (state.chromiumInstallerOpen) bindInstaller();
+  }
+
+  function bindCli() {
+    const area = el('cli-cmd-textarea'), tabs = { cmd: el('tab-cli-cmd'), powershell: el('tab-cli-ps') };
+    if (!area || !state.cli) return;
+    Object.keys(tabs).forEach(kind => { if (tabs[kind]) tabs[kind].addEventListener('click', () => {
+      area.value = state.cli[kind];
+      Object.keys(tabs).forEach(k => { tabs[k].className = k === kind ? 'btn-primary' : 'btn-secondary'; });
+    }); });
+    gcClick('copy-cli-btn', async () => {
+      area.select();
+      try { await navigator.clipboard.writeText(area.value); gcToast('The command was copied.'); } catch (e) { gcToast('The browser did not allow copying. The text is selected: press Ctrl+C.', 'info'); }
     });
+    gcClick('download-cli-bat-btn', () => { window.location.href = `/api/profile/download-launcher?id=${encodeURIComponent(state.cliExportProfile.id)}`; });
+  }
 
-    document.querySelectorAll('.btn-stop-prof').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        const id = e.currentTarget.dataset.id;
-        stopRealChrome(id);
-      });
+  function bindEditor() {
+    gcEach('.gc-step-tab', 'click', tab => gcShowStep(tab.dataset.step));
+    gcClick('close-modal', gcCloseEditor);
+    gcClick('close-modal-btn', gcCloseEditor);
+    document.querySelectorAll('#gc-modal-body input, #gc-modal-body select').forEach(x => x.addEventListener('input', () => { const box = el('modal-error'); if (box) box.hidden = true; }));
+
+    // proxy: choose from the pool, first working one, test
+    const quick = el('modal-quick-proxy-select');
+    if (quick) quick.addEventListener('change', () => {
+      const px = quick.value === 'direct' ? { type: el('modal-proxy-type').value } : state.proxies.find(x => x.id === quick.value);
+      if (!px) return;
+      [['modal-proxy-type', px.type || 'SOCKS5'], ['modal-proxy-ip', px.ip || ''], ['modal-proxy-port', px.port || ''], ['modal-proxy-user', px.username || ''], ['modal-proxy-pass', px.password || '']].forEach(([id, v]) => { const x = el(id); if (x) x.value = v; });
+      privateRow();
+      gcPaintGeoControls();
     });
-
-    document.querySelectorAll('.btn-sandbox-prof').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        state.showSandboxId = e.currentTarget.dataset.id;
-        render();
-      });
+    gcClick('btn-auto-match-proxy', () => {
+      const good = state.proxies.find(px => (state.proxyHealthMap[px.id] || {}).online);
+      if (!good) { gcToast(state.proxies.length ? 'No saved proxy has passed a test yet. Test them on the Proxies page first.' : 'There are no saved proxies yet. Add some on the Proxies page.', 'info'); return; }
+      quick.value = good.id;
+      quick.dispatchEvent(new Event('change'));
     });
-
-    const closeSandbox = document.getElementById('close-sandbox');
-    if (closeSandbox) {
-      closeSandbox.addEventListener('click', () => {
-        state.showSandboxId = null;
-        render();
-      });
-    }
-
-    document.querySelectorAll('.btn-edit-prof').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        const id = e.currentTarget.dataset.id;
-        state.editingProfile = state.profiles.find(p => p.id === id);
-        state.modalOpen = true;
-        state.editStep = 'start';
-        render();
-      });
+    const proxyIp = el('modal-proxy-ip'), privateRow = () => { if (el('modal-private-row')) el('modal-private-row').hidden = !gcIsLocalAddress(proxyIp.value); };
+    if (proxyIp) proxyIp.addEventListener('input', privateRow);
+    if (proxyIp) proxyIp.addEventListener('paste', e => {      // a whole line pasted into the address field fills all fields
+      const px = GCProxy.parse((e.clipboardData || window.clipboardData).getData('text'));
+      if (!px) return;
+      e.preventDefault();
+      [['modal-proxy-type', px.type], ['modal-proxy-ip', px.ip], ['modal-proxy-port', px.port], ['modal-proxy-user', px.username], ['modal-proxy-pass', px.password]].forEach(([id, v]) => { el(id).value = v; });
+      privateRow();
+      gcPaintGeoControls();
     });
-
-    document.querySelectorAll('.btn-export-cli').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        const id = e.currentTarget.dataset.id;
-        state.cliExportProfile = state.profiles.find(p => p.id === id);
-        render();
-      });
+    const testBtn = el('btn-test-modal-proxy');
+    if (testBtn) testBtn.addEventListener('click', async () => {
+      const box = el('proxy-test-result'), val = id => el(id).value.trim();
+      const paint = (kind, text) => { const c = { ok: 'var(--success)', bad: 'var(--danger)', wait: 'var(--primary)' }[kind]; box.style.display = 'block'; box.style.border = `1px solid ${c}`; box.style.color = c; box.textContent = text; };
+      const px = { type: val('modal-proxy-type'), ip: val('modal-proxy-ip'), port: val('modal-proxy-port'), username: val('modal-proxy-user'), password: el('modal-proxy-pass').value };
+      if (!px.ip || !px.port) { paint('bad', 'Enter the address and the port first.'); return; }
+      testBtn.disabled = true;
+      paint('wait', 'Testing: reaching the proxy, logging in, opening a website through it...');
+      try {
+        const r = await gcApi('/api/proxy/test', px);
+        if (r.success) {
+          state.modalTest = { key: GCProxy.address(px), location: r.placeOf === 'unknown' ? '' : r.location, countryCode: r.countryCode, country: r.country, city: r.city, timezone: r.placeOf === 'unknown' ? '' : r.timezone };
+          if (r.typeChanged && el('modal-proxy-type')) el('modal-proxy-type').value = r.detectedType;
+        }
+        if (el('proxy-test-result') === box) paint(r.success ? 'ok' : 'bad', gcTestSentence(r));
+      } catch (e) {
+        paint('bad', e.message);
+      }
+      testBtn.disabled = false;
     });
-
-    const copyCliBtn = document.getElementById('copy-cli-btn');
-    const tabCmd = document.getElementById('tab-cli-cmd');
-    const tabPs = document.getElementById('tab-cli-ps');
-    const cliTextarea = document.getElementById('cli-cmd-textarea');
-
-    if (tabCmd && tabPs && cliTextarea) {
-      tabCmd.addEventListener('click', () => {
-        cliTextarea.value = cliTextarea.getAttribute('data-cmd');
-        tabCmd.className = 'btn-primary';
-        tabPs.className = 'btn-secondary';
-      });
-      tabPs.addEventListener('click', () => {
-        cliTextarea.value = cliTextarea.getAttribute('data-ps');
-        tabPs.className = 'btn-primary';
-        tabCmd.className = 'btn-secondary';
-      });
-    }
-
-    if (copyCliBtn) {
-      copyCliBtn.addEventListener('click', () => {
-        const textarea = document.getElementById('cli-cmd-textarea');
-        if (textarea) {
-          textarea.select();
-          navigator.clipboard.writeText(textarea.value);
-          copyCliBtn.innerText = '✓✅ Copied to Clipboard!';
-          copyCliBtn.style.background = 'linear-gradient(135deg, #15803d 0%, #1d4ed8 100%)';
-          setTimeout(() => {
-            copyCliBtn.innerText = '📋 Copy to Clipboard';
-            copyCliBtn.style.background = 'linear-gradient(135deg, #1d4ed8 0%, #3b82f6 100%)';
-          }, 2000);
-        }
-      });
-    }
-
-    const downloadBatBtn = document.getElementById('download-cli-bat-btn');
-    if (downloadBatBtn) {
-      downloadBatBtn.addEventListener('click', () => {
-        if (state.cliExportProfile && state.cliExportProfile.id) {
-          window.location.href = `/api/profile/download-launcher?id=${state.cliExportProfile.id}`;
-        }
-      });
-    }
-
-    const closeCliModal = document.getElementById('close-cli-modal');
-    if (closeCliModal) {
-      closeCliModal.addEventListener('click', () => {
-        state.cliExportProfile = null;
-        render();
-      });
-    }
-
-    // Backup All Profiles (.json)
-    const btnBackupProfiles = document.getElementById('btn-backup-profiles');
-    if (btnBackupProfiles) {
-      btnBackupProfiles.addEventListener('click', () => {
-        if (state.profiles.length === 0) {
-          alert('No profiles available to backup. Create profiles first!');
-          return;
-        }
-        const now = new Date();
-        const timestamp = now.toISOString().replace(/[:.]/g, '-').slice(0, 19);
-        const fileName = `ghostcore_profiles_backup_${timestamp}.json`;
-        const blob = new Blob([JSON.stringify(state.profiles, null, 2)], { type: 'application/json' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = fileName;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
-        alert(`✓✅ Backup successfully generated for ${state.profiles.length} profiles!\nSaved as: ${fileName}`);
-      });
-    }
-
-    // Restore Profiles from Backup (.json)
-    const restoreInput = document.getElementById('btn-restore-profiles-file');
-    if (restoreInput) {
-      restoreInput.addEventListener('change', (e) => {
-        const file = e.target.files && e.target.files[0];
-        if (!file) return;
-
-        const reader = new FileReader();
-        reader.onload = async (event) => {
-          try {
-            const raw = event.target.result;
-            const imported = JSON.parse(raw);
-            if (!Array.isArray(imported) || imported.length === 0) {
-              alert('Invalid backup file: Must contain a valid JSON array of profiles.');
-              return;
-            }
-
-            const shouldMerge = confirm(
-              `Found ${imported.length} profiles in backup file "${file.name}".\n\n` +
-              `Click OK to MERGE them with your existing profiles.\n` +
-              `Click CANCEL to REPLACE all existing profiles with this backup.`
-            );
-
-            if (shouldMerge) {
-              const existingIds = new Set(state.profiles.map(p => p.id));
-              let addedCount = 0;
-              imported.forEach(p => {
-                if (!p.id || existingIds.has(p.id)) {
-                  p.id = `prof-${Date.now()}-${Math.floor(Math.random()*10000)}`;
-                }
-                state.profiles.unshift(p);
-                existingIds.add(p.id);
-                addedCount++;
-              });
-              await saveProfilesBackend();
-              render();
-              alert(`✓✅ Successfully merged ${addedCount} profiles from backup into GhostCore Studio!`);
-            } else {
-              state.profiles = imported;
-              await saveProfilesBackend();
-              render();
-              alert(`✓✅ Replaced profile database with ${imported.length} profiles from backup!`);
-            }
-          } catch (err) {
-            alert('Error parsing backup file: ' + err.message);
-          } finally {
-            restoreInput.value = '';
-          }
-        };
-        reader.readAsText(file);
-      });
-    }
-
-    const btnCreateModal = document.getElementById('btn-create-modal');
-    if (btnCreateModal) {
-      btnCreateModal.addEventListener('click', () => {
-        const dh = gcDefaultHardware();
-        state.editingProfile = {
-          id: `prof-${Date.now()}`,
-          name: 'New Custom Profile',
-          tags: ['Custom', 'Chrome'],
-          status: 'stopped',
-          os: dh.os,
-          browser: gcBrowserLabel(),
-          useragent: gcUserAgent(),
-          resolution: dh.resolution,
-          hardware: dh.hardware,
-          proxy: { enabled: false, type: 'SOCKS5', ip: '', port: '', username: '', password: '', location: 'Direct Network', timezone: 'Asia/Kolkata' },
-          customExtensions: [],
-          isNew: true
-        };
-        state.modalOpen = true;
-        state.editStep = 'start';
-        render();
-      });
-    }
-
-    const closeModal = document.getElementById('close-modal');
-    const closeModalBtn = document.getElementById('close-modal-btn');
-    if (closeModal) closeModal.addEventListener('click', () => { state.modalOpen = false; render(); });
-    if (closeModalBtn) closeModalBtn.addEventListener('click', () => { state.modalOpen = false; render(); });
-
-    // Chromium Installer Modal Bindings
-    const btnInstallSidebar = document.getElementById('btn-install-chromium-sidebar');
-    if (btnInstallSidebar) {
-      btnInstallSidebar.addEventListener('click', openChromiumInstallerModal);
-    }
-
-    const closeCrModal = document.getElementById('close-chromium-modal');
-    const cancelCrModal = document.getElementById('cancel-chromium-modal-btn');
-    if (closeCrModal) closeCrModal.addEventListener('click', () => { state.chromiumInstallerOpen = false; render(); });
-    if (cancelCrModal) cancelCrModal.addEventListener('click', () => { state.chromiumInstallerOpen = false; render(); });
-
-    const btnStartCrInstall = document.getElementById('btn-start-chromium-install');
-    if (btnStartCrInstall) {
-      btnStartCrInstall.addEventListener('click', async () => {
-        const checked = document.querySelector('input[name="cr-version-choice"]:checked');
-        const chosenVer = checked ? checked.value : '';
-        if (chosenVer === 'installed') {
-            state.chromiumInstallerOpen = false;
-            render();
-            return;
-        }
-        if (!chosenVer || chosenVer === 'series-trigger' || chosenVer === 'specific-trigger') return;
-
-        state.chromiumInstallProgress = { status: 'starting', percent: 0 };
-        render();
-
-        try {
-          await fetch('/api/system/install-chromium', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ version: chosenVer })
-          });
-
-          // Start polling status
-          const pollInterval = setInterval(async () => {
-            try {
-              const sRes = await fetch('/api/system/chromium-status');
-              const sData = await sRes.json();
-              if (sData.installState) {
-                state.chromiumInstallProgress = sData.installState;
-                if (sData.chromeAvailable) {
-                  state.chromeAvailable = true;
-                  state.chromePath = sData.chromePath;
-                }
-                render();
-
-                if (sData.installState.status === 'ready' || sData.installState.status === 'error') {
-                  clearInterval(pollInterval);
-                  if (sData.installState.status === 'ready') {
-                    setTimeout(() => {
-                      state.chromiumInstallerOpen = false;
-                      render();
-                    }, 2500);
-                  }
-                }
-              }
-            } catch (err) {
-              clearInterval(pollInterval);
-            }
-          }, 700);
-        } catch(err) {
-          state.chromiumInstallProgress = { status: 'error', error: err.message };
-          render();
-        }
-      });
-    }
-
-    // Radio toggle logic
-    document.querySelectorAll('input[name="cr-version-choice"]').forEach(radio => {
-        radio.addEventListener('change', (e) => {
-            const val = e.target.value;
-            const seriesContainer = document.getElementById('series-select-container');
-            const specificContainer = document.getElementById('specific-input-container');
-            if (seriesContainer) seriesContainer.style.display = (val === 'series-trigger') ? 'flex' : 'none';
-            if (specificContainer) specificContainer.style.display = (val === 'specific-trigger') ? 'flex' : 'none';
-            
-            const btn = document.getElementById('btn-start-chromium-install');
-            if (btn) {
-                if (val === 'installed') {
-                    btn.innerHTML = 'Keep Installed Version';
-                    btn.disabled = false;
-                    btn.style.opacity = '1';
-                    btn.style.cursor = 'pointer';
-                } else if (val === 'series-trigger' || val === 'specific-trigger') {
-                    btn.innerHTML = 'Select a Version First';
-                    btn.disabled = true;
-                    btn.style.opacity = '0.6';
-                    btn.style.cursor = 'not-allowed';
-                } else {
-                    btn.innerHTML = '📥 Install Selected Version';
-                    btn.disabled = false;
-                    btn.style.opacity = '1';
-                    btn.style.cursor = 'pointer';
-                }
-            }
-        });
-    });
-
-    const btnFetchSeries = document.getElementById('btn-fetch-series');
-    if (btnFetchSeries) {
-        btnFetchSeries.addEventListener('click', async () => {
-            const seriesVal = document.getElementById('series-select').value;
-            if (seriesVal) {
-                btnFetchSeries.innerHTML = 'Fetching...';
-                try {
-                    state.crAdvancedMode = 'series';
-                    const res = await fetch('/api/system/chromium-versions?series=' + seriesVal);
-                    const data = await res.json();
-                    state.chromiumVersions = data.versions || [];
-                    render();
-                } catch(e) { btnFetchSeries.innerHTML = 'Fetch Versions'; }
-            }
-        });
-    }
-
-    const btnFetchSpecific = document.getElementById('btn-fetch-specific');
-    if (btnFetchSpecific) {
-        btnFetchSpecific.addEventListener('click', async () => {
-            const specVal = document.getElementById('specific-version-input').value.trim();
-            if (specVal) {
-                btnFetchSpecific.innerHTML = 'Fetching...';
-                try {
-                    state.crAdvancedMode = 'specific';
-                    state.crSpecificQuery = specVal;
-                    const res = await fetch('/api/system/chromium-versions?query=' + encodeURIComponent(specVal));
-                    const data = await res.json();
-                    state.chromiumVersions = data.versions || [];
-                    render();
-                } catch(e) { btnFetchSpecific.innerHTML = 'Fetch'; }
-            }
-        });
-    }
-
-
-    // Proxy Connection Test Button Handler
-    const testProxyBtn = document.getElementById('btn-test-modal-proxy');
-    if (testProxyBtn) {
-      testProxyBtn.addEventListener('click', async () => {
-        const typeSelect = document.getElementById('modal-proxy-type');
-        const ipInput = document.getElementById('modal-proxy-ip');
-        const portInput = document.getElementById('modal-proxy-port');
-        const userInput = document.getElementById('modal-proxy-user');
-        const passInput = document.getElementById('modal-proxy-pass');
-        const resultBox = document.getElementById('proxy-test-result');
-
-        const type = typeSelect ? typeSelect.value : 'SOCKS5';
-        const ip = ipInput ? ipInput.value.trim() : '';
-        const port = portInput ? portInput.value.trim() : '';
-        const username = userInput ? userInput.value.trim() : '';
-        const password = passInput ? passInput.value.trim() : '';
-
-        if (!ip || !port) {
-          if (resultBox) {
-            resultBox.style.display = 'block';
-            resultBox.style.background = 'rgba(185,28,28,0.15)';
-            resultBox.style.border = '1px solid #b91c1c';
-            resultBox.style.color = '#b91c1c';
-            resultBox.innerText = '⚠️ Please enter both Proxy IP/Host and Port to test.';
-          }
-          return;
-        }
-
-        if (resultBox) {
-          resultBox.style.display = 'block';
-          resultBox.style.background = 'rgba(29,78,216,0.1)';
-          resultBox.style.border = '1px solid var(--primary)';
-          resultBox.style.color = 'var(--primary)';
-          resultBox.innerText = '⚡ Connecting & testing proxy speed...';
-        }
-
-        try {
-          const res = await fetch('/api/proxy/test', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ type, ip, port, username, password })
-          });
-          const data = await res.json();
-
-          if (resultBox) {
-            if (data.success) {
-              state.modalTestedProxyLocation = data.location;
-              state.modalTestedProxyCountryCode = data.countryCode;
-              state.modalTestedProxyTimezone = data.timezone;
-
-              resultBox.style.background = 'rgba(21,128,61,0.15)';
-              resultBox.style.border = '1px solid #15803d';
-              resultBox.style.color = '#15803d';
-              const locTxt = data.location ? ` — ${data.location}` : '';
-              resultBox.innerText = `✓✅ Connection Successful! ${data.detectedType || type} Proxy ${ip}:${port} is ONLINE (${data.latency}ms latency)${locTxt}.`;
-            } else {
-              resultBox.style.background = 'rgba(185,28,28,0.15)';
-              resultBox.style.border = '1px solid #b91c1c';
-              resultBox.style.color = '#b91c1c';
-              resultBox.innerText = `❌ ${data.error || 'Proxy Unreachable'}`;
-            }
-          }
-        } catch (err) {
-          if (resultBox) {
-            resultBox.style.background = 'rgba(185,28,28,0.15)';
-            resultBox.style.border = '1px solid #b91c1c';
-            resultBox.style.color = '#b91c1c';
-            resultBox.innerText = `❌ Error testing proxy: ${err.message}`;
-          }
-        }
-      });
-    }
 
     // ---- Hardware editor: GPU, threads, RAM, screen, system and User-Agent always describe one machine -------------------
-    const gpuSelect = document.getElementById('modal-gpu');
-    const devicePresetSelect = document.getElementById('modal-device-preset');
-    const modalOsSelect = document.getElementById('modal-os');
-    const modalCpuSelect = document.getElementById('modal-cpu');
-    const modalRamSelect = document.getElementById('modal-ram');
-    const modalResSelect = document.getElementById('modal-res-preset');
+    const gpuSelect = el('modal-gpu'), devicePresetSelect = el('modal-device-preset'), modalOsSelect = el('modal-os');
+    const modalCpuSelect = el('modal-cpu'), modalRamSelect = el('modal-ram'), modalResSelect = el('modal-res-preset');
 
     const refreshCoherence = () => {
-      const box = document.getElementById('modal-coherence');
-      const cur = gcReadHardwareControls();
+      const box = el('modal-coherence'), cur = gcReadHardwareControls(), now = el('modal-beyond-now');
       if (box && gpuSelect) box.innerHTML = gcCoherenceHtml(cur);
-      const now = document.getElementById('modal-beyond-now');
       if (now) now.innerHTML = gcBeyondNowHtml(cur);
     };
 
@@ -2911,9 +3060,7 @@
       modalRamSelect.innerHTML = lists.ramHtml;
       modalResSelect.innerHTML = lists.resHtml;
       modalOsSelect.innerHTML = lists.osHtml;
-      const vendorIn = document.getElementById('modal-webgl-vendor');
-      const rendererIn = document.getElementById('modal-webgl-renderer');
-      const uaIn = document.getElementById('modal-ua');
+      const vendorIn = el('modal-webgl-vendor'), rendererIn = el('modal-webgl-renderer'), uaIn = el('modal-ua');
       if (vendorIn) vendorIn.value = cur.gpu.vendor;
       if (rendererIn) rendererIn.value = cur.gpu.renderer;
       if (uaIn) uaIn.value = gcUserAgent();
@@ -2924,673 +3071,241 @@
       return { gpu: gcR().gpuByKey(gpuSelect.value), cores: parseInt(modalCpuSelect.value, 10), ram: parseInt(modalRamSelect.value, 10), panel: wh, os: modalOsSelect.value };
     };
 
-    const beyondBox = document.getElementById('modal-beyond');
+    const beyondBox = el('modal-beyond');
     if (beyondBox) {
       beyondBox.addEventListener('change', () => {
         // new limits: rebuild the machine list and every option list; values that are no longer allowed snap to the nearest one
         const R = gcR();
         if (devicePresetSelect && devicePresetSelect.firstElementChild) devicePresetSelect.innerHTML = devicePresetSelect.firstElementChild.outerHTML + gcPresetOptionsHtml();
-        const label = document.getElementById('modal-preset-label');
+        const label = el('modal-preset-label');
         if (label) label.textContent = `💻 Quick Hardware Preset (${R.data.presets.length} real machines, ${R.fittingPresets(gcHost()).length} ${beyondBox.checked ? 'selectable' : 'possible on this PC'})`;
         paintHardware(currentSelection());
       });
     }
     if (gpuSelect) {
       gpuSelect.addEventListener('change', () => paintHardware(currentSelection()));
-      [modalCpuSelect, modalRamSelect, modalResSelect, modalOsSelect].forEach(el => { if (el) el.addEventListener('change', refreshCoherence); });
+      [modalCpuSelect, modalRamSelect, modalResSelect, modalOsSelect].forEach(x => { if (x) x.addEventListener('change', refreshCoherence); });
     }
 
     let lastAutoName = null;
     if (devicePresetSelect) {
       devicePresetSelect.addEventListener('change', (e) => {
-        const R = gcR();
-        const item = R.presetById(e.target.value);
+        const R = gcR(), item = R.presetById(e.target.value);
         if (!item) return;
         const hw = R.profileFromPreset(item, gcHost());
         paintHardware({ gpu: R.gpuByKey(item.gpu), cores: hw.hardware.cpuCores, ram: hw.hardware.memoryGb, panel: [hw.resolution.width, hw.resolution.height], os: hw.os });
-        const nameInput = document.getElementById('modal-name');
+        const nameInput = el('modal-name');
         if (nameInput && (!nameInput.value || nameInput.value === 'New Custom Profile' || nameInput.value === lastAutoName)) {
           nameInput.value = item.name;
           lastAutoName = item.name;
         }
       });
     }
-
-    const footerRandomBtn = document.getElementById('btn-modal-randomize-footer');
-
     // Inside the editor: one Randomize action. It picks a machine this PC can claim and a RAM size and screen that machine comes with.
-    const triggerRandomizeModal = () => {
-      const R = gcR();
-      const hw = R.randomHardware(R.rng, gcHost());
+    gcClick('btn-modal-randomize-footer', () => {
+      const R = gcR(), hw = R.randomHardware(R.rng, gcHost());
       paintHardware({ gpu: R.gpuSpec(hw.hardware.webGlVendor, hw.hardware.webGlRenderer), cores: hw.hardware.cpuCores, ram: hw.hardware.memoryGb, panel: [hw.resolution.width, hw.resolution.height], os: hw.os });
-    };
-    if (footerRandomBtn) footerRandomBtn.addEventListener('click', triggerRandomizeModal);
+      gcToast('Another machine was chosen. Look at it under 2. Hardware; it is stored when you save.', 'info');
+    });
 
-    // Dashboard Quick Random Profile Button
-    const quickRandomBtn = document.getElementById('btn-quick-random-profile');
-    if (quickRandomBtn) {
-      quickRandomBtn.addEventListener('click', async () => {
-        const R = gcR();
-        const hw = R.randomHardware(R.rng, gcHost());
-        const newProf = gcNewProfile(hw, { name: `${hw.presetName} #${Math.floor(Math.random() * 900 + 100)}`, tags: ['Randomized', 'Chrome'] });
-        state.profiles.unshift(newProf);
-        await saveProfilesBackend();
-        render();
-      });
-    }
-
-    if (document.getElementById('modal-auto-match-geo')) {
+    if (el('modal-auto-match-geo')) {
       ['modal-auto-match-geo', 'modal-lat', 'modal-lng', 'modal-languages', 'modal-proxy-ip'].forEach(id => {
-        const el = document.getElementById(id);
-        if (el) el.addEventListener(id === 'modal-auto-match-geo' ? 'change' : 'input', gcPaintGeoControls);
+        const x = el(id);
+        if (x) x.addEventListener(id === 'modal-auto-match-geo' ? 'change' : 'input', gcPaintGeoControls);
       });
       gcPaintGeoControls();
     }
 
-    const autoMatchProxyBtn = document.getElementById('btn-auto-match-proxy');
-    if (autoMatchProxyBtn) {
-      autoMatchProxyBtn.addEventListener('click', () => {
-        if (state.proxies.length === 0) {
-          alert('No proxies found in your Saved Proxy Pool. Add proxies under the Proxies tab first!');
-          return;
-        }
-        let match = state.proxies.find(px => {
-          const h = state.proxyHealthMap[px.id] || {};
-          return h.online;
-        }) || state.proxies[0];
-
-        const quickSelect = document.getElementById('modal-quick-proxy-select');
-        if (quickSelect && match) {
-          quickSelect.value = match.id;
-          quickSelect.dispatchEvent(new Event('change'));
-        }
-      });
-    }
-
-    const saveModalBtn = document.getElementById('save-modal-btn');
-    if (saveModalBtn) {
-      saveModalBtn.addEventListener('click', () => {
-        const nameInput = document.getElementById('modal-name');
-        const proxyTypeSelect = document.getElementById('modal-proxy-type');
-        const proxyIpInput = document.getElementById('modal-proxy-ip');
-        const proxyPortInput = document.getElementById('modal-proxy-port');
-        const proxyUserInput = document.getElementById('modal-proxy-user');
-        const proxyPassInput = document.getElementById('modal-proxy-pass');
-        const proxyWebrtcSelect = document.getElementById('modal-proxy-webrtc');
-
-        const name = nameInput ? nameInput.value || 'Custom Profile' : 'Custom Profile';
-        // hardware: what the controls say, passed through the same rules the server applies (it can only change a value the form
-        // should not have offered)
-        const hwProfile = gcReadHardwareControls();
-        gcR().normalizeProfile(hwProfile, gcHost());
-        const width = hwProfile.resolution.width;
-        const height = hwProfile.resolution.height;
-        const os = hwProfile.os;
-        const cpuCores = hwProfile.hardware.cpuCores;
-        const memoryGb = hwProfile.hardware.memoryGb;
-        const webGlVendor = hwProfile.hardware.webGlVendor;
-        const webGlRenderer = hwProfile.hardware.webGlRenderer;
-        const hwObj = { cpuCores, memoryGb, webGlVendor, webGlRenderer, canvasNoise: 'Noise' };
-        if (hwProfile.hardware.beyondPc === true) hwObj.beyondPc = true;
-        const useragent = gcUserAgent();
-        const proxyType = proxyTypeSelect ? proxyTypeSelect.value : 'SOCKS5';
-        const proxyIp = proxyIpInput ? proxyIpInput.value.trim() : '';
-        const proxyPort = proxyPortInput ? proxyPortInput.value.trim() : '';
-        const proxyUser = proxyUserInput ? proxyUserInput.value.trim() : '';
-        const proxyPass = proxyPassInput ? proxyPassInput.value.trim() : '';
-        const webrtc = proxyWebrtcSelect ? gcR().webrtcMode(proxyWebrtcSelect.value) : 'Engine';
-        const geoChoice = gcReadGeoControls();
-        if (geoChoice.error) { gcShowGeoError(geoChoice.error); return; }
-
-        const existingTz = state.editingProfile && state.editingProfile.proxy ? state.editingProfile.proxy.timezone : '';
-        const matchedPoolPx = state.proxies.find(px => px.ip === proxyIp);
-        const loc = state.modalTestedProxyLocation || (matchedPoolPx ? matchedPoolPx.location : (state.editingProfile && state.editingProfile.proxy && state.editingProfile.proxy.location ? state.editingProfile.proxy.location : (proxyIp ? 'Proxy IP' : 'Direct Network')));
-        const cc = state.modalTestedProxyCountryCode || (matchedPoolPx ? matchedPoolPx.countryCode : (state.editingProfile && state.editingProfile.proxy ? state.editingProfile.proxy.countryCode : ''));
-        const tz = state.modalTestedProxyTimezone || (matchedPoolPx ? matchedPoolPx.timezone : (existingTz || 'Asia/Kolkata'));
-
-        state.modalTestedProxyLocation = null;
-        state.modalTestedProxyCountryCode = null;
-        state.modalTestedProxyTimezone = null;
-
-        const proxyObj = {
-          enabled: Boolean(proxyIp),
-          type: proxyType,
-          ip: proxyIp,
-          port: proxyPort,
-          username: proxyUser,
-          password: proxyPass,
-          location: loc,
-          countryCode: cc,
-          timezone: tz,
-          webrtc,
-          ...geoChoice.values
-        };
-
-        const customExtensions = (state.editingProfile && state.editingProfile.customExtensions) ? state.editingProfile.customExtensions : [];
-
-        if (state.editingProfile && !state.editingProfile.isNew) {
-          state.editingProfile.name = name;
-          state.editingProfile.os = os;
-          state.editingProfile.useragent = useragent;
-          state.editingProfile.browser = gcBrowserLabel();
-          state.editingProfile.resolution = { width, height, dpr: 1 };
-          state.editingProfile.hardware = hwObj;
-          state.editingProfile.proxy = proxyObj;
-          state.editingProfile.customExtensions = customExtensions;
-        } else {
-          const newId = (state.editingProfile && state.editingProfile.id) ? state.editingProfile.id : `prof-${Date.now()}`;
-          const newProf = {
-            id: newId,
-            name,
-            tags: ['Custom', 'Chrome'],
-            status: 'stopped',
-            os,
-            browser: ('Chrome ' + (window.detectedMajorVersion || '153')),
-            useragent,
-            resolution: { width, height, dpr: 1 },
-            hardware: hwObj,
-            proxy: proxyObj,
-            customExtensions: customExtensions,
-            storage: { cookiesCount: 0 }
-          };
-          state.profiles.push(newProf);
-        }
-
-        saveProfilesBackend();
-        state.modalOpen = false;
-        state.editingProfile = null;
-        render();
-      });
-    }
-
-    const cloneModalBtn = document.getElementById('clone-modal-btn');
-    if (cloneModalBtn) {
-      cloneModalBtn.addEventListener('click', () => {
-        const geoChoice = gcReadGeoControls();
-        if (geoChoice.error) { gcShowGeoError(geoChoice.error); return; }
-        const cloneRtc = document.getElementById('modal-proxy-webrtc');
-        const nameInput = document.getElementById('modal-name');
-        const proxyTypeSelect = document.getElementById('modal-proxy-type');
-        const proxyIpInput = document.getElementById('modal-proxy-ip');
-        const proxyPortInput = document.getElementById('modal-proxy-port');
-        const proxyUserInput = document.getElementById('modal-proxy-user');
-        const proxyPassInput = document.getElementById('modal-proxy-pass');
-
-        const baseName = nameInput ? nameInput.value || 'Profile' : 'Profile';
-        const cloneName = baseName.includes('(Copy)') ? `${baseName.replace(/ \(Copy\).*/, '')} (Copy ${Date.now().toString().slice(-4)})` : `${baseName} (Copy)`;
-        const hwProfile = gcReadHardwareControls();
-        gcR().normalizeProfile(hwProfile, gcHost());
-        const width = hwProfile.resolution.width;
-        const height = hwProfile.resolution.height;
-        const os = hwProfile.os;
-        const cpuCores = hwProfile.hardware.cpuCores;
-        const memoryGb = hwProfile.hardware.memoryGb;
-        const webGlVendor = hwProfile.hardware.webGlVendor;
-        const webGlRenderer = hwProfile.hardware.webGlRenderer;
-        const hwObj = { cpuCores, memoryGb, webGlVendor, webGlRenderer, canvasNoise: 'Noise' };
-        if (hwProfile.hardware.beyondPc === true) hwObj.beyondPc = true;
-        const useragent = gcUserAgent();
-        const proxyType = proxyTypeSelect ? proxyTypeSelect.value : 'SOCKS5';
-        const proxyIp = proxyIpInput ? proxyIpInput.value.trim() : '';
-        const proxyPort = proxyPortInput ? proxyPortInput.value.trim() : '';
-        const proxyUser = proxyUserInput ? proxyUserInput.value.trim() : '';
-        const proxyPass = proxyPassInput ? proxyPassInput.value.trim() : '';
-
-        const matchedPoolPx = state.proxies.find(px => px.ip === proxyIp);
-        const loc = matchedPoolPx ? matchedPoolPx.location : (proxyIp ? 'Proxy IP' : 'Direct Network');
-        const cc = matchedPoolPx ? matchedPoolPx.countryCode : (proxyIp ? 'IN' : '');
-        const tz = matchedPoolPx ? matchedPoolPx.timezone : 'Asia/Kolkata';
-
-        const proxyObj = {
-          enabled: Boolean(proxyIp),
-          type: proxyType,
-          ip: proxyIp,
-          port: proxyPort,
-          username: proxyUser,
-          password: proxyPass,
-          location: loc,
-          countryCode: cc,
-          timezone: tz,
-          webrtc: cloneRtc ? gcR().webrtcMode(cloneRtc.value) : 'Engine',
-          ...geoChoice.values
-        };
-
-        const clonedProf = {
-          id: `prof-${Date.now()}`,
-          name: cloneName,
-          tags: ['Custom', 'Chrome'],
-          status: 'stopped',
-          os,
-          browser: gcBrowserLabel(),
-          useragent,
-          resolution: { width, height, dpr: 1 },
-          hardware: hwObj,
-          proxy: proxyObj,
-          customExtensions: [...((state.editingProfile && state.editingProfile.customExtensions) || [])],
-          storage: { cookiesCount: 0 }
-        };
-
-        state.profiles.push(clonedProf);
-        saveProfilesBackend();
-        state.modalOpen = false;
-        state.editingProfile = null;
-        render();
-        alert(`👯 Cloned specs as a new profile: "${clonedProf.name}"!\n\n(Note: Only hardware/OS specs & proxy configuration were cloned. Storage, cookies, and browsing data start 100% clean/fresh.)`);
-      });
-    }
-
-    document.querySelectorAll('.btn-delete-prof').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        const id = e.currentTarget.dataset.id;
-        if (confirm('Delete this profile?')) {
-          state.profiles = state.profiles.filter(p => p.id !== id);
-          saveProfilesBackend();
-          render();
-        }
-      });
-    });
-
-    // Cookie Modal Handlers (Feature 1)
-    document.querySelectorAll('.btn-cookies-prof').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        state.cookieModalProfileId = e.currentTarget.dataset.id;
-        render();
-      });
-    });
-
-    const closeCookieModal = document.getElementById('close-cookie-modal');
-    if (closeCookieModal) {
-      closeCookieModal.addEventListener('click', () => {
-        state.cookieModalProfileId = null;
-        render();
-      });
-    }
-
-    // Cookie Drag & Drop + Local File Picker
-    const cookieDropzone = document.getElementById('cookie-dropzone');
-    const cookieFileInput = document.getElementById('cookie-file-input');
-    const cookieBadge = document.getElementById('cookie-file-badge');
-    const cookieArea = document.getElementById('cookie-import-area');
-
-    const handleCookieFile = (file) => {
-      if (!file) return;
-      const reader = new FileReader();
-      reader.onload = (event) => {
-        const text = event.target.result || '';
-        if (cookieArea) cookieArea.value = text;
-        if (cookieBadge) {
-          cookieBadge.style.display = 'inline-flex';
-          cookieBadge.innerText = `✓✅ Loaded ${file.name} (${(file.size / 1024).toFixed(1)} KB)`;
-        }
-      };
-      reader.readAsText(file);
+    // extensions: only their list is redrawn, everything else in the editor stays as it is
+    const extensions = state.editingProfile.customExtensions || (state.editingProfile.customExtensions = []);
+    const paintExtensions = () => {
+      el('modal-custom-exts-list').innerHTML = gcExtensionRows(extensions);
+      gcEach('.btn-remove-ext', 'click', btn => { extensions.splice(Number(btn.dataset.idx), 1); paintExtensions(); });
     };
+    paintExtensions();
+    const addExtension = () => {
+      const input = el('modal-new-ext-path'), path = input.value.trim().replace(/^"|"$/g, '');
+      if (!path) return;
+      if (path.includes(',')) { gcToast('The browser cannot load an extension from a folder with a comma in its name. Rename the folder first.', 'bad'); return; }
+      if (!extensions.includes(path)) extensions.push(path);
+      input.value = '';
+      paintExtensions();
+    };
+    gcClick('btn-add-custom-ext', addExtension);
+    const extInput = el('modal-new-ext-path');
+    if (extInput) extInput.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); addExtension(); } });
 
-    if (cookieDropzone && cookieFileInput) {
-      cookieDropzone.addEventListener('click', () => cookieFileInput.click());
-
-      cookieFileInput.addEventListener('change', (e) => {
-        const file = e.target.files && e.target.files[0];
-        handleCookieFile(file);
-      });
-
-      cookieDropzone.addEventListener('dragover', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        cookieDropzone.style.borderColor = 'var(--primary)';
-        cookieDropzone.style.background = 'rgba(29,78,216,0.12)';
-      });
-
-      const resetDropzoneStyle = (e) => {
-        e.preventDefault();
-        cookieDropzone.style.borderColor = 'rgba(29,78,216,0.35)';
-        cookieDropzone.style.background = 'rgba(29,78,216,0.03)';
-      };
-
-      cookieDropzone.addEventListener('dragleave', resetDropzoneStyle);
-      cookieDropzone.addEventListener('dragend', resetDropzoneStyle);
-
-      cookieDropzone.addEventListener('drop', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        resetDropzoneStyle(e);
-        const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-        handleCookieFile(file);
-      });
-    }
-
-    // Paste from Clipboard Button
-    const btnPasteClipboard = document.getElementById('btn-paste-clipboard-cookies');
-    if (btnPasteClipboard && cookieArea) {
-      btnPasteClipboard.addEventListener('click', async () => {
-        try {
-          const text = await navigator.clipboard.readText();
-          if (text) {
-            cookieArea.value = text;
-            if (cookieBadge) {
-              cookieBadge.style.display = 'inline-flex';
-              cookieBadge.innerText = `✓✅ Pasted ${(text.length / 1024).toFixed(1)} KB from Clipboard`;
-            }
-          }
-        } catch (e) {
-          alert('Could not read clipboard. Please paste directly into the box with Ctrl+V.');
-        }
-      });
-    }
-
-    // Clear Textarea Button
-    const btnClearTextarea = document.getElementById('btn-clear-cookie-textarea');
-    if (btnClearTextarea && cookieArea) {
-      btnClearTextarea.addEventListener('click', () => {
-        cookieArea.value = '';
-        if (cookieBadge) cookieBadge.style.display = 'none';
-      });
-    }
-
-    const btnImportCookies = document.getElementById('btn-import-cookies');
-    if (btnImportCookies) {
-      btnImportCookies.addEventListener('click', async () => {
-        const area = document.getElementById('cookie-import-area');
-        const msgBox = document.getElementById('cookie-modal-msg');
-        if (!area || !area.value.trim()) return;
-        btnImportCookies.innerText = 'Injecting...';
-        try {
-          const res = await fetch('/api/profiles/cookies/import', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: state.cookieModalProfileId, cookies: area.value.trim() })
-          });
-          const data = await res.json();
-          if (data.success) {
-            const prof = state.profiles.find(p => p.id === state.cookieModalProfileId);
-            if (prof) {
-              if (!prof.storage) prof.storage = {};
-              prof.storage.cookiesCount = (typeof data.total === 'number') ? data.total : (prof.storage.cookiesCount || 0) + data.count;
-            }
-            if (msgBox) {
-              const notes = [];
-              if (data.failed) notes.push(`${data.failed} could not be imported${data.errors && data.errors.length ? ' (' + data.errors.slice(0, 2).join('; ') + ')' : ''}`);
-              if (data.persistedSession) notes.push(`${data.persistedSession} session cookie(s) had no expiry and were saved for one year`);
-              msgBox.style.display = 'block';
-              msgBox.style.background = data.failed ? 'rgba(180,83,9,0.15)' : 'rgba(29,78,216,0.15)';
-              msgBox.style.color = data.failed ? '#b45309' : '#1d4ed8';
-              msgBox.innerText = `✓ Imported ${data.count} cookies into the Chromium profile.` + (notes.length ? ' Note: ' + notes.join('; ') + '.' : '');
-            }
-            area.value = '';
-            setTimeout(() => { render(); }, 1200);
-          } else {
-            if (msgBox) {
-              msgBox.style.display = 'block';
-              msgBox.style.background = 'rgba(185,28,28,0.15)';
-              msgBox.style.color = '#b91c1c';
-              msgBox.innerText = `⚠️ ${data.error || 'Failed to import cookies'}`;
-            }
-          }
-        } catch (e) {
-          alert('Error importing cookies: ' + e.message);
-        } finally {
-          btnImportCookies.innerText = '📥 Inject & Save Cookies';
-        }
-      });
-    }
-
-    const btnExportCookies = document.getElementById('btn-export-cookies');
-    if (btnExportCookies) {
-      btnExportCookies.addEventListener('click', async () => {
-        try {
-          const res = await fetch(`/api/profiles/cookies/export?id=${state.cookieModalProfileId}`);
-          const data = await res.json();
-          if (!data || data.success === false) {
-            alert('Could not export cookies: ' + ((data && data.error) || 'Unknown error'));
-            return;
-          }
-          const cookies = data.cookies || [];
-          const prof = state.profiles.find(p => p.id === state.cookieModalProfileId);
-          const rawName = (data && data.profileName) || (prof ? prof.name : 'profile');
-          const cleanName = rawName.trim().replace(/[^a-zA-Z0-9_-]/g, '_').replace(/__+/g, '_').replace(/^_|_$/g, '');
-          const safeId = state.cookieModalProfileId;
-          const fileName = `cookies_${cleanName}_${safeId}.json`;
-
-          const blob = new Blob([JSON.stringify(cookies, null, 2)], { type: 'application/json' });
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement('a');
-          a.href = url;
-          a.download = fileName;
-          document.body.appendChild(a);
-          a.click();
-          document.body.removeChild(a);
-          URL.revokeObjectURL(url);
-        } catch (e) {
-          alert('Error exporting cookies: ' + e.message);
-        }
-      });
-    }
-
-    const btnClearCookies = document.getElementById('btn-clear-cookies');
-    if (btnClearCookies) {
-      btnClearCookies.addEventListener('click', async () => {
-        if (!confirm('Clear all stored cookies for this profile?')) return;
-        try {
-          const res = await fetch('/api/profiles/cookies/clear', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: state.cookieModalProfileId })
-          });
-          const data = await res.json();
-          if (data.success) {
-            const prof = state.profiles.find(p => p.id === state.cookieModalProfileId);
-            if (prof && prof.storage) prof.storage.cookiesCount = 0;
-            render();
-          } else {
-            alert('Could not clear cookies: ' + (data.error || 'Unknown error'));
-          }
-        } catch (e) {
-          alert('Error clearing cookies: ' + e.message);
-        }
-      });
-    }
-
-    // Bulk Create Modal Handlers (Feature 2)
-    const btnBulkCreate = document.getElementById('btn-bulk-create-modal');
-    if (btnBulkCreate) {
-      btnBulkCreate.addEventListener('click', () => {
-        state.bulkModalOpen = true;
-        render();
-      });
-    }
-    const closeBulk = document.getElementById('close-bulk-modal');
-    const closeBulkBtn = document.getElementById('close-bulk-modal-btn');
-    if (closeBulk) closeBulk.addEventListener('click', () => { state.bulkModalOpen = false; render(); });
-    if (closeBulkBtn) closeBulkBtn.addEventListener('click', () => { state.bulkModalOpen = false; render(); });
-
-    const bulkProxyMode = document.getElementById('bulk-proxy-mode');
-    if (bulkProxyMode) {
-      bulkProxyMode.addEventListener('change', (e) => {
-        const wrap = document.getElementById('bulk-custom-proxies-wrap');
-        if (wrap) wrap.style.display = (e.target.value === 'custom') ? 'block' : 'none';
-      });
-    }
-
-    const btnSubmitBulk = document.getElementById('btn-submit-bulk-create');
-    if (btnSubmitBulk) {
-      btnSubmitBulk.addEventListener('click', async () => {
-        const countInput = document.getElementById('bulk-count');
-        const catSelect = document.getElementById('bulk-category');
-        const modeSelect = document.getElementById('bulk-proxy-mode');
-        const customArea = document.getElementById('bulk-custom-proxies-area');
-
-        const count = Math.min(50, Math.max(1, parseInt(countInput?.value) || 5));
-        const category = catSelect?.value || 'all';
-        const proxyMode = modeSelect?.value || 'direct';
-
-        let proxyPool = [];
-        if (proxyMode === 'pool') {
-          proxyPool = [...state.proxies];
-        } else if (proxyMode === 'custom' && customArea && customArea.value.trim()) {
-          proxyPool = customArea.value.trim().split('\n').map(l => parseProxyString(l)).filter(Boolean);
-        }
-
-        btnSubmitBulk.innerText = '⚡ Generating...';
-
-        for (let i = 0; i < count; i++) {
-          const hw = gcR().randomHardware(gcR().rng, gcHost(), category === 'all' ? null : category);
-
-          let assignedProxy = { enabled: false, type: 'SOCKS5', ip: '', port: '', username: '', password: '', location: 'Direct Network', timezone: 'Asia/Kolkata' };
-          if (proxyPool.length > 0) {
-            const px = proxyPool[i % proxyPool.length];
-            assignedProxy = {
-              enabled: true,
-              type: px.type || 'SOCKS5',
-              ip: px.ip,
-              port: px.port,
-              username: px.username || '',
-              password: px.password || '',
-              location: px.location || 'Assigned Proxy',
-              timezone: 'UTC'
-            };
-          }
-
-          const newProf = gcNewProfile(hw, {
-            id: `prof-${Date.now()}-${i}-${Math.floor(Math.random()*1000)}`,
-            name: `${hw.presetName} #${Math.floor(Math.random() * 900 + 100)}`,
-            tags: ['Bulk', hw.os.split(' ')[0]],
-            proxy: assignedProxy
-          });
-          state.profiles.unshift(newProf);
-        }
-
-        await saveProfilesBackend();
-        state.bulkModalOpen = false;
-        render();
-        alert(`✓✅ Successfully generated ${count} authentic desktop profiles!`);
-      });
-    }
-
-    // Proxy Manager Pro: Concurrent Latency Ping & Protocol Auto-Detection (Feature 3)
-    const btnTestAllPx = document.getElementById('btn-test-all-proxies-concurrent');
-    if (btnTestAllPx) {
-      btnTestAllPx.addEventListener('click', async () => {
-        if (state.proxies.length === 0) {
-          alert('No proxies in pool to test. Add or paste proxies first!');
-          return;
-        }
-        btnTestAllPx.innerText = '⚡ Probing & Testing...';
-        btnTestAllPx.disabled = true;
-        try {
-          const res = await fetch('/api/proxies/test-all', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ proxies: state.proxies })
-          });
-          const data = await res.json();
-          if (data.success && Array.isArray(data.results)) {
-            let autoUpdatedCount = 0;
-            let onlineCount = 0;
-
-            data.results.forEach((r, idx) => {
-              const px = state.proxies[idx];
-              if (px) {
-                px.latency = r.latency;
-                if (r.location) px.location = r.location;
-                if (r.detectedType && r.detectedType !== px.type) {
-                  px.type = r.detectedType;
-                  autoUpdatedCount++;
-                }
-                state.proxyHealthMap[px.id] = {
-                  online: r.status === 'online',
-                  latency: r.latency,
-                  lastChecked: Math.floor(Date.now() / 1000),
-                  location: r.location || 'Online',
-                  type: px.type
-                };
-                if (r.status === 'online') onlineCount++;
-              }
-            });
-
-            await saveProxiesBackend();
-            render();
-
-            let msg = `⚡ Tested ${data.results.length} proxies: ${onlineCount} Online, ${data.results.length - onlineCount} Offline.`;
-            if (autoUpdatedCount > 0) {
-              msg += `\n\n🔄 Automatically detected & updated protocol for ${autoUpdatedCount} proxies to their real categories (SOCKS5 / HTTP)!`;
-            }
-            alert(msg);
-          }
-        } catch (e) {
-          alert('Error testing proxies: ' + e.message);
-        } finally {
-          btnTestAllPx.innerText = '⚡ Test All & Auto-Detect';
-          btnTestAllPx.disabled = false;
-        }
-      });
-    }
-
-    // Custom Extension Loader in Profile Modal (Feature 4)
-    function syncModalInputs() {
-      if (!state.editingProfile) return;
-      const nameIn = document.getElementById('modal-name');
-      if (nameIn) state.editingProfile.name = nameIn.value;
-      if (document.getElementById('modal-gpu')) {
-        const hw = gcReadHardwareControls();
-        state.editingProfile.os = hw.os;
-        state.editingProfile.resolution = hw.resolution;
-        state.editingProfile.hardware = Object.assign({}, state.editingProfile.hardware || {}, hw.hardware);
-        state.editingProfile.useragent = hw.useragent;
+    // save, clone
+    const save = el('save-modal-btn');
+    if (save) save.addEventListener('click', async () => {
+      const read = gcReadEditor();
+      if (read.error) { gcShowEditorError(read); return; }
+      const isNew = !!state.editingProfile.isNew, wasRunning = gcIsRunning(read.profile);
+      save.disabled = true;
+      save.textContent = 'Saving...';
+      const failed = await gcSaveProfiles([read.profile], { position: isNew ? 'end' : 'start', quiet: true });
+      if (!failed) {
+        gcCloseEditor();
+        if (wasRunning) gcToast('Saved. The open browser keeps its old settings until you stop and start the profile.', 'info');
+        return;
       }
-
-      const pxType = document.getElementById('modal-proxy-type');
-      const pxIp = document.getElementById('modal-proxy-ip');
-      const pxPort = document.getElementById('modal-proxy-port');
-      const pxUser = document.getElementById('modal-proxy-user');
-      const pxPass = document.getElementById('modal-proxy-pass');
-      if (state.editingProfile.proxy) {
-        if (pxType) state.editingProfile.proxy.type = pxType.value;
-        if (pxIp) state.editingProfile.proxy.ip = pxIp.value.trim();
-        if (pxPort) state.editingProfile.proxy.port = pxPort.value.trim();
-        if (pxUser) state.editingProfile.proxy.username = pxUser.value.trim();
-        if (pxPass) state.editingProfile.proxy.password = pxPass.value.trim();
+      if (el('save-modal-btn') === save) {               // the window stays open with everything in it
+        save.disabled = false;
+        save.textContent = 'Save Profile Configuration';
+        const box = el('modal-error');
+        box.textContent = 'Not saved: ' + failed;
+        box.hidden = false;
       }
-    }
-
-    const btnAddExt = document.getElementById('btn-add-custom-ext');
-    if (btnAddExt) {
-      btnAddExt.addEventListener('click', () => {
-        const extInput = document.getElementById('modal-new-ext-path');
-        const path = extInput ? extInput.value.trim() : '';
-        if (!path) return;
-        syncModalInputs();
-        if (!state.editingProfile) state.editingProfile = {};
-        if (!state.editingProfile.customExtensions) state.editingProfile.customExtensions = [];
-        state.editingProfile.customExtensions.push(path);
-        render();
-      });
-    }
-    document.querySelectorAll('.btn-remove-ext').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        const idx = parseInt(e.currentTarget.dataset.idx);
-        syncModalInputs();
-        if (state.editingProfile && state.editingProfile.customExtensions) {
-          state.editingProfile.customExtensions.splice(idx, 1);
-          render();
-        }
-      });
+    });
+    gcClick('clone-modal-btn', async () => {
+      const read = gcReadEditor();
+      if (read.error) { gcShowEditorError(read); return; }
+      const clone = gcCloneOf(read.profile);
+      const failed = await gcSaveProfiles([clone], { position: 'end', quiet: true });
+      if (failed) { const box = el('modal-error'); if (box) { box.textContent = 'Not cloned: ' + failed; box.hidden = false; } return; }
+      gcCloseEditor();
+      gcToast(`"${clone.name}" was created: same settings and proxy, but no cookies and a canvas pattern of its own.`);
     });
   }
 
-  // Initialize
-  document.addEventListener('DOMContentLoaded', fetchProfiles);
-  if (document.readyState === 'complete' || document.readyState === 'interactive') {
-    fetchProfiles();
+  function bindCookies() {
+    const id = state.cookieModalProfileId, zone = el('cookie-dropzone'), input = el('cookie-file-input'), badge = el('cookie-file-badge'), area = el('cookie-import-area');
+    if (!zone) return;
+    const label = text => { badge.style.display = 'inline-flex'; badge.textContent = text; };
+    const take = async file => { if (file) { area.value = await file.text(); label(`Loaded ${file.name} (${(file.size / 1024).toFixed(1)} KB)`); } };
+    zone.addEventListener('click', () => input.click());
+    zone.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); input.click(); } });
+    input.addEventListener('click', e => e.stopPropagation());
+    input.addEventListener('change', () => take(input.files && input.files[0]));
+    const mark = on => { zone.style.borderColor = on ? 'var(--primary)' : 'rgba(29,78,216,0.35)'; zone.style.background = on ? 'rgba(29,78,216,0.12)' : 'rgba(29,78,216,0.03)'; };
+    zone.addEventListener('dragover', e => { e.preventDefault(); mark(true); });
+    ['dragleave', 'dragend'].forEach(t => zone.addEventListener(t, () => mark(false)));
+    zone.addEventListener('drop', e => { e.preventDefault(); mark(false); take(e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]); });
+    gcClick('btn-paste-clipboard-cookies', async () => {
+      try { const text = await navigator.clipboard.readText(); if (text) { area.value = text; label(`Pasted ${(text.length / 1024).toFixed(1)} KB from the clipboard`); } }
+      catch (e) { gcToast('The browser did not allow reading the clipboard. Click into the box and press Ctrl+V.', 'info'); area.focus(); }
+    });
+    gcClick('btn-clear-cookie-textarea', () => { area.value = ''; badge.style.display = 'none'; });
+
+    const message = (text, bad) => { const box = el('cookie-modal-msg'); if (!box) return; box.style.display = 'block'; box.style.background = bad ? 'rgba(185,28,28,0.12)' : 'rgba(21,128,61,0.12)'; box.style.color = bad ? 'var(--danger)' : 'var(--success)'; box.textContent = text; };
+    const count = n => {
+      const prof = state.profiles.find(p => p.id === id);
+      if (prof) prof.storage = { ...(prof.storage || {}), cookiesCount: n };
+      const shown = el('cookie-count');
+      if (shown) shown.textContent = `${n} Cookies Stored`;
+    };
+    const busy = (btn, text, work) => async () => {
+      const was = btn.innerHTML;
+      btn.disabled = true; btn.textContent = text;
+      try { await work(); } catch (e) { message(e.message, true); }
+      btn.disabled = false; btn.innerHTML = was;
+    };
+    const importBtn = el('btn-import-cookies'), exportBtn = el('btn-export-cookies'), clearBtn = el('btn-clear-cookies');
+    importBtn.addEventListener('click', busy(importBtn, 'Importing...', async () => {
+      if (!area.value.trim()) { message('Choose a file or paste cookies first.', true); return; }
+      const data = await gcApi('/api/profiles/cookies/import', { id, cookies: area.value.trim() });
+      if (!data.success) { message(data.error || 'The cookies could not be imported.', true); return; }
+      if (!data.count && !data.failed) { message('No cookies were found in this text. JSON and Netscape cookies.txt are understood.', true); return; }
+      const notes = [];
+      if (data.failed) notes.push(`${data.failed} could not be imported${data.errors && data.errors.length ? ' (' + data.errors.slice(0, 2).join('; ') + ')' : ''}`);
+      if (data.persistedSession) notes.push(`${many(data.persistedSession, 'session cookie')} had no end date and ${data.persistedSession === 1 ? 'was' : 'were'} saved for one year`);
+      message(`Imported ${many(data.count, 'cookie')} into the profile.` + (notes.length ? ' Note: ' + notes.join('; ') + '.' : ''), !!data.failed);
+      if (typeof data.total === 'number') count(data.total);
+      area.value = '';
+      badge.style.display = 'none';
+    }));
+    exportBtn.addEventListener('click', busy(exportBtn, 'Exporting...', async () => {
+      const data = await gcApi(`/api/profiles/cookies/export?id=${encodeURIComponent(id)}`);
+      if (data.success === false) { message('The cookies could not be exported: ' + (data.error || 'unknown reason'), true); return; }
+      const cookies = data.cookies || [];
+      if (!cookies.length) { message('This profile has no cookies yet.', true); return; }
+      const clean = String(data.profileName || 'profile').trim().replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || 'profile';
+      gcDownload(`cookies_${clean}_${id}.json`, JSON.stringify(cookies, null, 2), 'application/json');
+      count(cookies.length);
+      message(`${many(cookies.length, 'cookie')} exported. Whoever has this file is logged in to these websites: keep it to yourself.`);
+    }));
+    clearBtn.addEventListener('click', async () => {
+      const answer = await gcAsk({ title: 'Delete all cookies of this profile?', body: '<p>It is logged out everywhere. This cannot be undone.</p>', buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Delete them', kind: 'danger' }] });
+      if (answer) await busy(clearBtn, 'Deleting...', async () => {
+        const data = await gcApi('/api/profiles/cookies/clear', { id });
+        if (data.success) { count(0); message('All cookies were deleted.'); } else message('The cookies could not be deleted: ' + (data.error || 'unknown reason'), true);
+      })();
+    });
   }
 
-  // Ensure white rabbit cursor companion is active
-  if (!document.getElementById('omni-rabbit-cursor-companion')) {
-    const rScript = document.createElement('script');
-    rScript.src = 'rabbit.js?v=28.0';
-    document.body.appendChild(rScript);
+  function bindBulkCreate() {
+    const mode = el('bulk-proxy-mode');
+    if (mode) mode.addEventListener('change', () => { el('bulk-custom-proxies-wrap').style.display = mode.value === 'custom' ? 'block' : 'none'; });
+    const go = el('btn-submit-bulk-create');
+    if (go) go.addEventListener('click', async () => {
+      const count = Math.min(50, Math.max(1, parseInt(el('bulk-count').value, 10) || 5)), category = el('bulk-category').value || 'all';
+      const problem = text => { const box = el('bulk-error'); box.textContent = text; box.hidden = !text; };
+      let pool = [];
+      if (mode.value === 'pool') pool = state.proxies;
+      if (mode.value === 'custom') {
+        const lines = el('bulk-custom-proxies-area').value.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+        pool = lines.map(GCProxy.parse).filter(Boolean);
+        if (!pool.length || pool.length < lines.length) { problem(pool.length ? `Line ${lines.findIndex(l => !GCProxy.parse(l)) + 1} is not a proxy.` : 'Paste at least one proxy, or choose another assignment.'); return; }
+      }
+      go.disabled = true;
+      go.textContent = 'Creating...';
+      const made = [];
+      for (let i = 0; i < count; i++) {
+        const hw = gcR().randomHardware(gcR().rng, gcHost(), category === 'all' ? null : category);
+        made.push(gcNewProfile(hw, { name: `${hw.presetName} #${Math.floor(Math.random() * 900 + 100)}`, tags: ['Bulk', hw.os.split(' ')[0]], proxy: pool.length ? gcProxyFrom(pool[i % pool.length]) : gcDirect() }));
+      }
+      const failed = await gcSaveProfiles(made, { quiet: true });
+      if (failed) { go.disabled = false; go.textContent = '⚡ Generate Profiles'; problem('Not saved: ' + failed); return; }
+      state.bulkModalOpen = false;
+      renderPopup();
+      gcToast(`${many(count, 'profile')} created.`);
+    });
   }
+
+  function bindInstaller() {
+    const start = el('btn-start-chromium-install');
+    if (start) start.addEventListener('click', async () => {
+      const checked = document.querySelector('input[name="cr-version-choice"]:checked'), version = checked ? checked.value : '';
+      if (version === 'installed') { state.chromiumInstallerOpen = false; renderPopup(); return; }
+      if (!version || version === 'series-trigger' || version === 'specific-trigger') return;
+      await gcInstallEngine(version);
+    });
+    gcClick('btn-engine-rollback', async () => {
+      try {
+        const data = await gcApi('/api/system/engine-rollback', {});
+        state.chromiumInstallProgress = null;
+        await gcEngineChanged();
+        gcToast(`The engine from before is back: ${data.version}.`);
+        renderPopup();
+      } catch (e) {
+        state.chromiumInstallProgress = { status: 'error', error: e.message };
+        renderPopup();
+      }
+    });
+
+    // Radio toggle logic
+    gcEach('input[name="cr-version-choice"]', 'change', radio => {
+      const val = radio.value, series = el('series-select-container'), specific = el('specific-input-container'), btn = el('btn-start-chromium-install');
+      if (series) series.style.display = val === 'series-trigger' ? 'flex' : 'none';
+      if (specific) specific.style.display = val === 'specific-trigger' ? 'flex' : 'none';
+      if (!btn) return;
+      const search = val === 'series-trigger' || val === 'specific-trigger';
+      btn.textContent = val === 'installed' ? 'Keep Installed Version' : search ? 'Select a Version First' : '📥 Install Selected Version';
+      btn.disabled = search;
+    });
+    gcClick('btn-fetch-series', () => { const v = el('series-select').value; if (v) { state.crAdvancedMode = 'series'; gcLoadVersions('?series=' + encodeURIComponent(v)); } });
+    const askSpecific = () => { const v = el('specific-version-input').value.trim(); if (v) { state.crAdvancedMode = 'specific'; state.crSpecificQuery = v; gcLoadVersions('?query=' + encodeURIComponent(v)); } };
+    gcClick('btn-fetch-specific', askSpecific);
+    const specificInput = el('specific-version-input');
+    if (specificInput) specificInput.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); askSpecific(); } });
+  }
+
+  // ---- Start ---------------------------------------------------------------------------------------------------------
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !e.defaultPrevented && !gcAnyMenuOpen() && !document.querySelector('.gc-ask') && gcPopupOpen()) { e.preventDefault(); gcClosePopup(); }
+  });
+  const gcStart = () => { renderPage(); fetchProfiles(); gcLoadEngineNews(); gcCheckAtStart(); };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', gcStart);
+  else gcStart();
 
 })();
-
-
-

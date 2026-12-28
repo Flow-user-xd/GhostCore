@@ -9,6 +9,7 @@
  */
 (function() {
   if (window.top !== window.self) return;
+  if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;      // Windows: "Animation effects" off
 
   // Clean up any previously running loop or instance
   if (typeof window.__omniRabbitCleanup === 'function') {
@@ -223,6 +224,7 @@
     let hasCollided = false;
     let currentSpeed = 0;
     let lastFrameTime = performance.now();
+    let animId = null;
 
     tracker.style.transform = `translate3d(${rabbitX}px, ${rabbitY}px, 0) scaleX(${facing})`;
 
@@ -238,6 +240,7 @@
       lastMoveTime = now;
       hasMovedCursor = true;
       hasCollided = false;
+      if (!animId) { lastFrameTime = now; animId = requestAnimationFrame(loop); }
     }
 
     window.addEventListener('mousemove', onPointerMove, { passive: true, capture: true });
@@ -334,8 +337,6 @@
         console.log(`[GhostCore] Rabbit speed set to: ${SPEED_PRESETS[resolved].label}`);
       }
     };
-
-    let animId = null;
 
     window.__omniRabbitCleanup = function() {
       if (animId) cancelAnimationFrame(animId);
@@ -536,7 +537,8 @@
         }
       }
 
-      animId = requestAnimationFrame(loop);
+      // sitting next to a pointer that does not move: nothing to compute until it moves again (the breathing is done by the style sheet)
+      animId = !isRunning && now - lastMoveTime > 3000 ? null : requestAnimationFrame(loop);
     }
 
     animId = requestAnimationFrame(loop);

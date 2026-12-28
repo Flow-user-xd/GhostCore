@@ -8,12 +8,14 @@ import hashlib
 import secrets
 import shutil
 import subprocess
-import urllib.request
 
+import cdp_client
+import cdp_pipe
 import client_hints
 import gpu_strings
 import host_info
 import profile_rules
+from proxy_bridge import split_host_port
 try:
     import websockets
 except ImportError:
@@ -186,35 +188,23 @@ def _detect_installed_chromium_version(chrome_path):
             return ver.split('.')[0], ver
     return _VERSION_FALLBACK
 
-OLD_PROFILES_DIR = os.path.join(os.path.expanduser('~'), 'GhostCoreProfiles')
-NEW_PROFILES_DIR = os.path.join(os.path.expanduser('~'), 'GhostCoreProfiles')
-PROFILES_DIR = NEW_PROFILES_DIR if (os.path.exists(NEW_PROFILES_DIR) or not os.path.exists(OLD_PROFILES_DIR)) else OLD_PROFILES_DIR
+PROFILES_DIR = os.path.join(os.path.expanduser('~'), 'GhostCoreProfiles')
 os.makedirs(PROFILES_DIR, exist_ok=True)
 
-GHOST_EXT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ghostcore_extension')
-OMNI_EXT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ghostcore_extension')
-EXTENSION_TEMPLATE_DIR = GHOST_EXT_DIR if os.path.exists(GHOST_EXT_DIR) else OMNI_EXT_DIR
+EXTENSION_TEMPLATE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ghostcore_extension')
+
+
+class LaunchError(Exception):
+    """A profile was not started, with the reason in words for the person."""
 
 
 def compute_profile_fingerprint_seeds(seed_str):
-    """Compute unique fingerprint noise seeds from seed string or profile ID using SHA256."""
+    """The numbers behind a profile's canvas and audio noise, from its fingerprint seed (or its id): the same in every tab, frame and worker, always.
+    One position in `canvasStride` is a candidate, `canvasPhase` says which, and the 32-bit salt decides position by position (inject.js, coverGraphics)."""
     hash_val = int(hashlib.sha256(str(seed_str).encode('utf-8')).hexdigest(), 16)
-    # Generate -1, 0, or +1 micro-noise delta per channel: subtle, zero visual artifacts, non-wrapping
-    r_delta = ((hash_val) % 3) - 1
-    g_delta = ((hash_val >> 8) % 3) - 1
-    b_delta = ((hash_val >> 16) % 3) - 1
-    if r_delta == 0 and g_delta == 0 and b_delta == 0:
-        r_delta = 1
-    stride = ((hash_val >> 24) % 8) + 4                # 4-11 (pixel stride)
+    stride = ((hash_val >> 24) % 3) + 1                # 1-3: the noise goes only to soft edges, and a small picture has few of them
     return {
-        'canvasR': r_delta,
-        'canvasG': g_delta,
-        'canvasB': b_delta,
         'canvasStride': stride,
-        # Where the noise starts and a 32-bit salt that decides, pixel by pixel, whether the +-1 goes up or down.
-        # Delta / stride alone gave only 208 different patterns (two profiles in 20 shared one more often than not);
-        # the salt makes the pattern effectively unique per profile while staying identical for the same profile
-        # in every tab, iframe and worker.
         'canvasSalt': (hash_val >> 40) & 0xFFFFFFFF,
         'canvasPhase': (hash_val >> 72) % stride,
         'audioNoise': ((hash_val >> 32) % 9000000 + 1000000) / 1e14,   # 1e-8 .. 1e-7, about 9 million values
@@ -222,227 +212,271 @@ def compute_profile_fingerprint_seeds(seed_str):
 
 
 def _canvas_dict(seeds):
-    """The canvas-noise parameters as one object (page extension, worker shim and native workers all use the same one)."""
-    return {"r": seeds['canvasR'], "g": seeds['canvasG'], "b": seeds['canvasB'], "stride": seeds['canvasStride'],
-            "salt": seeds['canvasSalt'], "phase": seeds['canvasPhase']}
+    """The canvas-noise parameters as one object, for the worker script."""
+    return {"stride": seeds['canvasStride'], "salt": seeds['canvasSalt'], "phase": seeds['canvasPhase']}
+
+
+MAX_EXTENSION_BYTES = 300 * 1024 * 1024      # unpacked size and number of files a real extension stays far below; more is a "zip bomb"
+MAX_EXTENSION_FILES = 20000
+
+
+def _archive_folder(unpack_base, ext_path):
+    """(folder for this archive, True when it already holds exactly this file).  Chrome derives an unpacked extension's id from its folder, and
+    the extension's own data hangs on that id: an archive therefore keeps its folder for good, also after an update, and a second archive
+    that happens to have the same file name gets its own one."""
+    index_path = os.path.join(unpack_base, 'index.json')
+    try:
+        with open(index_path, 'r', encoding='utf-8') as f:
+            index = json.load(f)
+        index = index if isinstance(index, dict) else {}
+    except (OSError, ValueError):
+        index = {}
+    st = os.stat(ext_path)
+    source, stamp = os.path.normcase(os.path.abspath(ext_path)), [st.st_size, int(st.st_mtime)]
+    name = next((n for n, r in index.items() if isinstance(r, dict) and r.get('source') == source), None)
+    if name is None:
+        name = "".join(c if c.isalnum() else "_" for c in os.path.splitext(os.path.basename(ext_path))[0])[:60] or 'extension'
+        if name in index:
+            name += '_' + hashlib.sha256(source.encode('utf-8')).hexdigest()[:8]
+    target = os.path.join(unpack_base, name)
+    current = isinstance(index.get(name), dict) and index[name].get('stamp') == stamp and os.path.isdir(target)
+    index[name] = {'source': source, 'stamp': stamp}
+    return target, current, lambda: _write_json(index_path, index)
+
+
+def _write_json(path, value):
+    """Whole or not at all: a crash in the middle never leaves half a file."""
+    tmp = f'{path}.{os.getpid()}.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(value, f)                         # plain ASCII with \u escapes: also right for odd characters in a browser's own file
+    os.replace(tmp, path)
+
+
+def _unpack_archive(ext_path, user_data_dir):
+    """Unpack a .crx (version 2 or 3) or .zip into the profile's folder and return where it is.  Raises ValueError / OSError / BadZipFile."""
+    import io
+    import zipfile
+    with open(ext_path, 'rb') as f:
+        header = f.read(16)
+        if header.startswith(b'Cr24') and len(header) == 16:
+            version, first = struct.unpack('<II', header[4:12])
+            if version == 3:
+                offset = 12 + first
+            elif version == 2:
+                offset = 16 + first + struct.unpack('<I', header[12:16])[0]
+            else:
+                raise ValueError(f'unknown CRX version {version}')
+            f.seek(offset)
+            source = io.BytesIO(f.read())
+        elif header.startswith(b'PK'):
+            source = ext_path
+        else:
+            raise ValueError('not a .crx or .zip archive')
+    unpack_base = os.path.join(user_data_dir, 'unpacked_extensions')
+    os.makedirs(unpack_base, exist_ok=True)
+    target, current, remember = _archive_folder(unpack_base, ext_path)
+    if current:
+        return target
+    fresh, old = target + '.new', target + '.old'
+    for leftover in (fresh, old):
+        shutil.rmtree(leftover, ignore_errors=True)
+    with zipfile.ZipFile(source) as zf:
+        infos = zf.infolist()
+        if len(infos) > MAX_EXTENSION_FILES or sum(i.file_size for i in infos) > MAX_EXTENSION_BYTES:
+            raise ValueError('the archive unpacks to far more than an extension needs')
+        zf.extractall(fresh)                       # zipfile removes "..", drive letters and leading slashes from the names
+    if os.path.isdir(target):
+        os.rename(target, old)
+    os.rename(fresh, target)
+    shutil.rmtree(old, ignore_errors=True)
+    remember()
+    return target
 
 
 def resolve_and_unpack_extension(ext_path, user_data_dir):
-    """
-    Ensures an extension path points to a valid directory containing manifest.json.
-    Automatically handles:
-    - Direct extension folders with manifest.json.
-    - Subdirectories (dist/, build/, extension/, etc.).
-    - ZIP archives (.zip) extracted into unpacked_extensions.
-    - CRX packages (.crx CRX2/CRX3) extracted into unpacked_extensions.
-    """
+    """The folder with manifest.json for an extension the person added: a folder (also one level down: dist, build ...), a .zip or a .crx.
+    None when it cannot be used."""
     if not ext_path or not isinstance(ext_path, str):
         return None
-    ext_path = ext_path.strip()
+    ext_path = ext_path.strip().strip('"')
     if not os.path.exists(ext_path):
         return None
-
-    import zipfile, struct, io
-
-    # 1. Unpack CRX or ZIP files
     if os.path.isfile(ext_path):
-        unpack_base = os.path.join(user_data_dir, 'unpacked_extensions')
-        os.makedirs(unpack_base, exist_ok=True)
-        base_name = "".join(c if c.isalnum() else "_" for c in os.path.splitext(os.path.basename(ext_path))[0])
-        target_dir = os.path.join(unpack_base, base_name)
-
         try:
-            with open(ext_path, 'rb') as f:
-                header = f.read(16)
-
-            zip_bytes = None
-            if header.startswith(b'Cr24'):
-                # CRX file parsing
-                version = struct.unpack('<I', header[4:8])[0]
-                with open(ext_path, 'rb') as f:
-                    full_data = f.read()
-                if version == 3:
-                    header_len = struct.unpack('<I', full_data[8:12])[0]
-                    zip_offset = 12 + header_len
-                    zip_bytes = io.BytesIO(full_data[zip_offset:])
-                elif version == 2:
-                    pub_len = struct.unpack('<I', full_data[8:12])[0]
-                    sig_len = struct.unpack('<I', full_data[12:16])[0]
-                    zip_offset = 16 + pub_len + sig_len
-                    zip_bytes = io.BytesIO(full_data[zip_offset:])
-            elif header.startswith(b'PK\x03\x04') or ext_path.lower().endswith('.zip'):
-                zip_bytes = ext_path
-
-            if zip_bytes is not None:
-                os.makedirs(target_dir, exist_ok=True)
-                with zipfile.ZipFile(zip_bytes) as zf:
-                    zf.extractall(target_dir)
-                ext_path = target_dir
+            ext_path = _unpack_archive(ext_path, user_data_dir)
         except Exception as ex:
-            print(f"[Stealth Engine] Error unpacking extension archive {ext_path}: {ex}", flush=True)
+            print(f"[Stealth Engine] Extension archive {ext_path} cannot be used: {ex}", flush=True)
             return None
-
-    # 2. Locate directory with manifest.json
-    if os.path.isdir(ext_path):
-        if os.path.exists(os.path.join(ext_path, 'manifest.json')):
-            return ext_path
-
-        for sub in ['dist', 'build', 'extension', 'src']:
-            sub_path = os.path.join(ext_path, sub)
-            if os.path.exists(os.path.join(sub_path, 'manifest.json')):
-                return sub_path
-
-        try:
-            for item in os.listdir(ext_path):
-                sub_path = os.path.join(ext_path, item)
-                if os.path.isdir(sub_path) and os.path.exists(os.path.join(sub_path, 'manifest.json')):
-                    return sub_path
-        except Exception:
-            pass
-
+    if os.path.exists(os.path.join(ext_path, 'manifest.json')):
+        return ext_path
+    try:
+        inside = sorted(e for e in os.listdir(ext_path) if os.path.isdir(os.path.join(ext_path, e)))
+    except OSError:
+        return None
+    for sub in [d for d in ('dist', 'build', 'extension', 'src') if d in inside] + inside:
+        if os.path.exists(os.path.join(ext_path, sub, 'manifest.json')):
+            return os.path.join(ext_path, sub)
     return None
 
-def prepare_profile_extension(profile_id, user_data_dir, webgl_vendor, webgl_renderer, cpu_cores, memory_gb, timezone_id="", width=1920, height=1080, useragent="", fingerprint_seed=None, locale="", accept_language="", webrtc="Engine", cdp_workers=None, os_name=None, beyond_pc=False):
-    """
-    Create a per-profile copy of the GhostCore extension with unique config.js.
-    Returns the path to the per-profile extension directory.
-    """
-    ext_dir = os.path.join(user_data_dir, 'ghostcore_ext')
+
+def on_the_network(path):
+    """A path on another computer.  Not even looked at: Windows sends the account's name and password hash to a server as soon as a program asks
+    whether something exists there, and a profile that came with a backup file may name any server."""
+    return str(path or '').strip().strip('"').replace('/', '\\').startswith('\\\\')
+
+
+def usable_extensions(paths, user_data_dir):
+    """(folders for --load-extension, notes for the person about the ones that cannot be used)."""
+    good, notes = [], []
+    for p in paths or []:
+        if on_the_network(p):
+            notes.append(f'The extension "{str(p)[:120]}" was not loaded: it is on another computer. Copy it to this PC and add it again.')
+            continue
+        found = resolve_and_unpack_extension(p, user_data_dir)
+        if not found:
+            notes.append(f'The extension "{os.path.basename(str(p).rstrip(chr(92) + "/")) or p}" was not loaded: no usable extension at that place.')
+        elif ',' in found:                          # Chrome separates the folders with commas and knows no way to write one
+            notes.append(f'The extension in "{found}" was not loaded: its folder name contains a comma, which the browser cannot take.')
+        elif found not in good:
+            good.append(found)
+    return good, notes
+
+
+WRITTEN_AT_LAUNCH = ('config.js', 'proxy_auth.js', 'inject.js')      # files of the extension that GhostCore writes itself
+
+
+def _copy_extension(ext_dir):
+    """The page protection's files, fresh from the program's folder.  A file that cannot be copied stops the launch: with an old or missing page script the
+    profile would show this PC.  Files that no longer belong to the extension are removed."""
     os.makedirs(ext_dir, exist_ok=True)
-
-    # Copy all template files reliably, overwriting existing files
-    for item in os.listdir(EXTENSION_TEMPLATE_DIR):
-        src_item = os.path.join(EXTENSION_TEMPLATE_DIR, item)
-        dst_item = os.path.join(ext_dir, item)
-        if os.path.isdir(src_item):
-            shutil.copytree(src_item, dst_item, dirs_exist_ok=True)
-        else:
+    wanted = os.listdir(EXTENSION_TEMPLATE_DIR)
+    try:
+        for item in wanted:
+            src, dst = os.path.join(EXTENSION_TEMPLATE_DIR, item), os.path.join(ext_dir, item)
+            if os.path.isdir(src):
+                shutil.copytree(src, dst, dirs_exist_ok=True)
+            elif item not in WRITTEN_AT_LAUNCH or (item != 'inject.js' and not os.path.exists(dst)):
+                shutil.copy2(src, dst)
+    except (OSError, shutil.Error) as e:
+        raise LaunchError(f"The page protection could not be copied into the profile's folder ({e}). Nothing was started.") from e
+    for item in os.listdir(ext_dir):
+        if item not in wanted and os.path.isfile(os.path.join(ext_dir, item)):
             try:
-                shutil.copy2(src_item, dst_item)
-            except Exception:
+                os.unlink(os.path.join(ext_dir, item))
+            except OSError:
                 pass
+    _renew_version(ext_dir)
 
-    # Clean any stale legacy flags in existing user_data_dir/launch.bat
-    bat_path = os.path.join(user_data_dir, 'launch.bat')
-    if os.path.exists(bat_path):
-        try:
-            with open(bat_path, 'r', encoding='utf-8') as bf:
-                bat_txt = bf.read()
-            if '--extensions-on-chrome-urls' in bat_txt or '--disable-popup-blocking' in bat_txt:
-                bat_txt = bat_txt.replace('--extensions-on-chrome-urls', '').replace('--disable-popup-blocking', '')
-                with open(bat_path, 'w', encoding='utf-8') as bf:
-                    bf.write(bat_txt)
-        except Exception:
-            pass
 
-    # Clear temporary browser cache only (never wipe user extensions or their Service Worker storage)
-    default_dir = os.path.join(user_data_dir, 'Default')
-    for dname in ['Cache']:
-        target_cache = os.path.join(default_dir, dname)
-        if os.path.exists(target_cache):
-            try:
-                shutil.rmtree(target_cache, ignore_errors=True)
-            except Exception:
-                pass
+def _renew_version(ext_dir):
+    """Make the browser take the extension's files of THIS start.  It stores the service worker of an extension, with every file that one reads, at the first start and goes on
+    using that copy as long as the extension's version and the worker's file name are the same.  So from the second start on, the worker had the bridge password of the first
+    one: it never reported in, the first page waited three seconds for it, and tabs opened by a script did not load.  Its code was the one from the first start as well,
+    whatever a newer GhostCore had put into the folder."""
+    try:
+        with open(os.path.join(ext_dir, 'manifest.json'), encoding='utf-8') as f:
+            manifest = json.load(f)
+        own, worker = str(manifest['version']), str(manifest['background']['service_worker'])
+        stamp = int(time.time() * 1000) - 1577836800000                                      # milliseconds since 2020; a part of a version number ends at 65535
+        manifest['version'] = '.'.join([own.split('.')[0]] + [str(stamp >> bits & 0xFFFF) for bits in (32, 16, 0)])
+        manifest['version_name'] = own                                                       # what chrome://extensions shows
+        manifest['background']['service_worker'] = f'{stamp}_{worker}'
+        with open(os.path.join(ext_dir, worker), encoding='utf-8') as f:
+            code = f.read()
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise LaunchError(f"The page protection's own files cannot be read ({e}). Nothing was started.") from e
+    _write_extension_file(ext_dir, f'{stamp}_{worker}', code)
+    _write_extension_file(ext_dir, 'manifest.json', json.dumps(manifest, indent=2))
+
+
+def prepare_profile_extension(profile_id, user_data_dir, webgl_vendor, webgl_renderer, cpu_cores, memory_gb, timezone_id="", width=1920, height=1080, useragent="", fingerprint_seed=None, locale="", accept_language="", webrtc="Engine", cdp_workers=None, os_name=None, beyond_pc=False, proxied=False):
+    """Create this profile's own copy of the extension with its settings (config.js); returns the folder."""
+    ext_dir = os.path.join(user_data_dir, 'ghostcore_ext')
+    _copy_extension(ext_dir)
 
     webgpu_vendor, webgpu_arch = gpu_strings.webgpu_adapter(webgl_renderer)
-    # Compute unique seeds for this profile using fingerprint_seed if available
     seed_str = fingerprint_seed or profile_id
     seeds = compute_profile_fingerprint_seeds(seed_str)
     major_v, full_v = get_installed_chromium_version()
 
-    # Workers: with the DevTools supervisor every worker gets the shim natively; without it the extension has to
-    # prepend a (more limited) copy to the blob workers a page creates.
+    # Workers: with the DevTools supervisor every worker gets its script natively; without it the page script has to
+    # put a copy in front of the blob workers a page creates.
     use_cdp_workers = _supervisor_enabled() if cdp_workers is None else bool(cdp_workers)
     threads, dev_mem = claimed_hardware(cpu_cores, memory_gb, beyond_pc)
     css_w, css_h = claimed_screen(width, height)
     inset_w, inset_h = host_info.avail_inset(os_name or (_host(limits=False) or {}).get('os') or 'Windows 10', _host(limits=False))
-    ua_for_workers = build_ua_override_params(useragent or '', webgl_vendor, webgl_renderer, accept_language, locale, fingerprint_seed, profile_id, os_name)
-    plain_langs = [l for l in ua_for_workers.get('acceptLanguage', '').split(',') if l]
-    ua_meta = ua_for_workers.get('userAgentMetadata', {})
-    worker_shim_fallback = '' if use_cdp_workers else build_worker_shim(
-        dev_mem, webgl_vendor, webgl_renderer, ua_for_workers.get('platform', ''),
-        extra={"hardwareConcurrency": threads,
-               "userAgent": useragent or '', "appVersion": re.sub(r'^Mozilla/', '', useragent or ''), "languages": plain_langs,
-               "language": (locale or (plain_langs[0] if plain_langs else ''))},
-        canvas=_canvas_dict(seeds), rtc_off=profile_rules.webrtc_mode(webrtc) == 'Disabled')
+    ua_override = build_ua_override_params(useragent or '', webgl_vendor, webgl_renderer, accept_language, locale, fingerprint_seed, profile_id, os_name)
+    languages = [l for l in ua_override.get('acceptLanguage', '').split(',') if l]
+    ua_meta = ua_override.get('userAgentMetadata', {})
+    mode = profile_rules.webrtc_mode(webrtc)
+    worker_script = '' if use_cdp_workers else build_worker_shim(
+        dev_mem, webgl_vendor, webgl_renderer, ua_override.get('platform', ''),
+        extra={"hardwareConcurrency": threads, "userAgent": useragent or '', "appVersion": re.sub(r'^Mozilla/', '', useragent or ''),
+               "languages": languages, "language": languages[0] if languages else ''},
+        canvas=_canvas_dict(seeds), rtc_off=mode == 'Disabled')
 
-    # Generate the per-profile config.js inside an IIFE (zero top-level variable leaks)
-    config_content = f"""// GhostCore Profile Config - Auto-generated for: {profile_id}
-(function() {{
-  const cfg = {{
-    profileId: {json.dumps(profile_id)},
-    userAgent: {json.dumps(useragent)},
-    chromeMajorVersion: {json.dumps(major_v)},
-    chromeFullVersion: {json.dumps(full_v)},
-    uaBrands: {json.dumps(ua_meta.get('brands', []))},
-    uaFullVersionList: {json.dumps(ua_meta.get('fullVersionList', []))},
-    webgpuVendor: {json.dumps(webgpu_vendor)},
-    webgpuArch: {json.dumps(webgpu_arch)},
-    width: {int(css_w)},     // the screen a page sees, in CSS pixels: the claimed panel divided by this PC's real Windows scale
-    height: {int(css_h)},
-    availInsetW: {int(inset_w)},     // screen.width - screen.availWidth / screen.height - screen.availHeight: the taskbar (real value on this PC's own system)
-    availInsetH: {int(inset_h)},
-    canvasR: {seeds['canvasR']},
-    canvasG: {seeds['canvasG']},
-    canvasB: {seeds['canvasB']},
-    canvasStride: {seeds['canvasStride']},
-    canvasSalt: {seeds['canvasSalt']},
-    canvasPhase: {seeds['canvasPhase']},
-    webglVendor: {json.dumps(webgl_vendor)},
-    webglRenderer: {json.dumps(webgl_renderer)},
-    cpuCores: {int(threads)},  // what navigator.hardwareConcurrency reports: the claimed thread count, never more than this PC has
-    memoryGb: {int(dev_mem)},  // what navigator.deviceMemory reports: this PC's own Chrome value (the Device-Memory header is the real one)
-    machineClass: {json.dumps(machine_class(webgl_vendor, webgl_renderer))},  // 'laptop' or 'desktop', from the claimed GPU: decides what navigator.getBattery() reports
-    uaPlatformVersion: {json.dumps(ua_meta.get('platformVersion', '10.0.0'))},
-    audioNoise: {seeds['audioNoise']:.16f},
-    timezone: {json.dumps(timezone_id)},
-    locale: {json.dumps(locale)},
-    acceptLanguage: {json.dumps(accept_language)},
-    webrtc: {json.dumps(profile_rules.webrtc_mode(webrtc))},
-    cdpWorkers: {json.dumps(bool(use_cdp_workers))},
-    workerShim: {json.dumps(worker_shim_fallback)},
-    searchEngine: "duckduckgo"
-  }};
-  if (typeof self !== 'undefined' && typeof window === 'undefined') {{
-    self.__GHOST_CONFIG = cfg;
-    self.__OMNI_CONFIG = cfg;
-  }}
-  if (typeof window !== 'undefined') {{
-    try {{
-      Object.defineProperty(window, '__ghost_tmp_cfg__', {{
-        value: cfg,
-        configurable: true,
-        enumerable: false,
-        writable: true
-      }});
-      Object.defineProperty(window, '__omni_tmp_cfg__', {{
-        value: cfg,
-        configurable: true,
-        enumerable: false,
-        writable: true
-      }});
-    }} catch (e) {{
-      window.__GHOST_CONFIG = cfg;
-      window.__OMNI_CONFIG = cfg;
-    }}
-  }}
-}})();
-"""
-
-    config_path = os.path.join(ext_dir, 'config.js')
-    with open(config_path, 'w', encoding='utf-8') as f:
-        f.write(config_content)
+    _write_extension_file(ext_dir, 'inject.js', page_script(with_devtools=use_cdp_workers))
+    write_profile_config(ext_dir, {
+        'profileId': profile_id,
+        'seedKey': hashlib.sha256(str(seed_str).encode('utf-8')).hexdigest()[:16],     # battery state and audio positions: a new fingerprint changes them too
+        'userAgent': useragent,
+        'chromeMajorVersion': major_v,
+        'chromeFullVersion': full_v,
+        'uaBrands': ua_meta.get('brands', []),
+        'uaFullVersionList': ua_meta.get('fullVersionList', []),
+        'uaPlatformVersion': ua_meta.get('platformVersion', '10.0.0'),
+        'width': int(css_w),                           # the screen a page sees, in CSS pixels: the claimed panel divided by this PC's real Windows scale
+        'height': int(css_h),
+        'availInsetW': int(inset_w),                   # screen.width - availWidth, screen.height - availHeight: the taskbar (the real one on this PC's own system)
+        'availInsetH': int(inset_h),
+        'canvasStride': seeds['canvasStride'],
+        'canvasSalt': seeds['canvasSalt'],
+        'canvasPhase': seeds['canvasPhase'],
+        'audioNoise': seeds['audioNoise'],
+        'webglVendor': webgl_vendor,
+        'webglRenderer': webgl_renderer,
+        'webgpuVendor': webgpu_vendor,
+        'webgpuArch': webgpu_arch,
+        'cpuCores': int(threads),                      # what navigator.hardwareConcurrency reports: the claimed thread count, never more than this PC has
+        'memoryGb': int(dev_mem),                      # what navigator.deviceMemory reports: this PC's own value (the Device-Memory header is the real one)
+        'machineClass': machine_class(webgl_vendor, webgl_renderer),       # 'laptop' or 'desktop', from the claimed GPU: decides what the battery says
+        'timezone': timezone_id,
+        'locale': languages[0] if languages else (locale or ''),
+        'languages': languages,
+        'webrtc': mode,
+        'proxied': bool(proxied),                      # only shown in the extension's own window
+        'cdpWorkers': bool(use_cdp_workers),
+        'workerShim': worker_script,
+        'searchUrl': GOOGLE_SEARCH['url'],             # for words typed into the address bar while the engine has no search engine of its own (background.js)
+    })
 
     print(f"[Stealth Engine] Extension prepared for {profile_id}:", flush=True)
-    print(f"  Canvas noise: R={seeds['canvasR']}, G={seeds['canvasG']}, B={seeds['canvasB']}, stride={seeds['canvasStride']}", flush=True)
     print(f"  WebGL: {webgl_vendor} / {webgl_renderer}", flush=True)
     print(f"  Hardware: {threads} threads, reports {dev_mem} GB RAM (profile claims {cpu_cores} threads, {memory_gb} GB)", flush=True)
-    print(f"  Audio noise: {seeds['audioNoise']:.16f}", flush=True)
     print(f"  Timezone: {timezone_id}", flush=True)
 
     return ext_dir
 
+
+def write_profile_config(ext_dir, config):
+    """config.js: the profile's settings for the page script (which deletes them before the page runs), the service worker and the extension's window."""
+    text = ("// Written by GhostCore at every start of this profile.\n"
+            "(function () {\n"
+            "  const cfg = " + json.dumps(config, indent=2).replace('\n', '\n  ') + ";\n"
+            "  const name = typeof window === 'undefined' ? '__GHOST_CONFIG' : '__ghost_tmp_cfg__';\n"
+            "  Object.defineProperty(self, name, { value: cfg, configurable: true, writable: true, enumerable: false });\n"
+            "})();\n")
+    _write_extension_file(ext_dir, 'config.js', text)
+
+
+def _write_extension_file(ext_dir, name, text):
+    path = os.path.join(ext_dir, name)
+    try:
+        with open(path + '.tmp', 'w', encoding='utf-8', newline='\n') as f:
+            f.write(text)
+        os.replace(path + '.tmp', path)
+    except OSError as e:
+        raise LaunchError(f"The page protection could not be written into the profile's folder ({name}: {e}). Nothing was started.") from e
 
 
 def plain_language_list(accept_language="", locale=""):
@@ -508,168 +542,94 @@ def build_ua_override_params(ua_str, webgl_vendor, webgl_renderer, accept_langua
     }
 
 
-def _supervisor_enabled():
-    return bool(websockets) and os.environ.get('GHOSTCORE_CDP_SUPERVISOR', '1').strip() != '0'
+def _supervisor_enabled(port=None):
+    """`port`: this browser is reached over a DevTools port, which takes the 'websockets' package (a private line does not)."""
+    return (bool(websockets) or port is None) and os.environ.get('GHOSTCORE_CDP_SUPERVISOR', '1').strip() != '0'
 
 
-# JavaScript evaluated in every worker before it starts (natively through the DevTools supervisor, or prepended to blob
-# workers by the extension when the supervisor is off).  It repeats, for worker scope, exactly what ghostcore_extension/
-# inject.js does for pages: the unmasked WebGL strings, the WebGPU vendor/architecture, WorkerNavigator values, and the
-# position-keyed pixel noise for OffscreenCanvas (getImageData, convertToBlob) and WebGL readPixels.  The noise function
-# below must stay identical to pixelNoise() in inject.js: tests/test_pixel_noise_parity.py runs both and compares them.
+# JavaScript that every worker gets before it starts (natively through the DevTools supervisor, or put in front of blob workers by the page script when the
+# supervisor is off).  The tools and everything about canvas and WebGL are the page script's own lines (__SHARED__, see shared_script), so a page and its
+# workers cannot drift apart; only what a worker has of its own is written here.
 _WORKER_SHIM = r"""(function () {
   try {
-    var G = self, TOKEN = '__GC_SHIM__';
-    var V = __VENDOR__, R = __RENDERER__, MEM = __MEM__, PLATFORM = __PLATFORM__, EXTRA = __EXTRA__, CANVAS = __CANVAS__, GPU = __GPU__, RTC_OFF = __RTC_OFF__;
-    var natives = new WeakMap(), nativeToString = Function.prototype.toString;
-    function clean(e) {
-      try { if (e && typeof e.stack === 'string') Object.defineProperty(e, 'stack', { value: e.stack.split('\n').filter(function (l) { return l.indexOf(TOKEN) < 0; }).join('\n'), writable: true, configurable: true, enumerable: false }); } catch (x) {}
-      return e;
-    }
-    function reg(fn, name, len) {
-      try { Object.defineProperty(fn, 'name', { value: name, configurable: true }); Object.defineProperty(fn, 'length', { value: len, configurable: true }); } catch (x) {}
-      natives.set(fn, name); return fn;
-    }
-    var tsw = { toString() { if (typeof this === 'function' && natives.has(this)) return 'function ' + natives.get(this) + '() { [native code] }'; try { return nativeToString.call(this); } catch (e) { throw clean(e); } } }.toString;
-    reg(tsw, 'toString', 0);
-    Object.defineProperty(Function.prototype, 'toString', { value: tsw, writable: true, configurable: true, enumerable: false });
+    const OWN = '__TOKEN__', fail = () => {};
+__SHARED__
+    const claim = __CLAIM__, gpu = __GPU__;
+    realm = self;
+    GETTER.gpu = f => getterIn({ get gpu/*far*/() { return f(this); } }, 'gpu');
 
-    // Replace a method on a prototype with a native-looking one that still performs the original brand check.
-    function wrapMethod(P, key, impl) {
-      var d = P && Object.getOwnPropertyDescriptor(P, key);
-      if (!d || typeof d.value !== 'function') return;
-      var og = d.value, h = { [key]() { return impl.call(this, og, arguments); } };
-      var nf = Object.getOwnPropertyDescriptor(h, key).value; reg(nf, key, og.length);
-      Object.defineProperty(P, key, { value: nf, writable: d.writable, enumerable: d.enumerable, configurable: d.configurable });
-    }
-    function call(og, self, args) { try { return Reflect.apply(og, self, args); } catch (e) { throw clean(e); } }
+    // What DevTools cannot set in a worker (deviceMemory, platform) and, without DevTools, everything else.  Installed even when the browser already says the
+    // same: a DevTools override can be dropped while a worker starts.
+    const P = self.WorkerNavigator && self.WorkerNavigator.prototype;
+    for (const key in claim) fixedGetter(P, key, Array.isArray(claim[key]) ? Object.freeze(claim[key]) : claim[key]);
 
-    // A getter that keeps the native brand check and returns a fixed value (an empty string is a legal value here).
-    function fixedGetter(P, key, value) {
-      var d = P && Object.getOwnPropertyDescriptor(P, key);
-      if (!d || !d.get || value === undefined || value === null) return;
-      var og = d.get;
-      if (Array.isArray(value)) value = Object.freeze(value.slice());
-      var holder = { get [key]() { try { Reflect.apply(og, this, []); } catch (e) { throw clean(e); } return value; } };
-      var ng = Object.getOwnPropertyDescriptor(holder, key).get; reg(ng, 'get ' + key, 0);
-      Object.defineProperty(P, key, { get: ng, set: undefined, enumerable: d.enumerable, configurable: d.configurable });
-    }
+    coverGraphics(self, __CANVAS__, gpu, 0);
 
-    // WorkerNavigator values DevTools cannot override natively (deviceMemory, platform) and, without DevTools, everything else.
-    // Installed even when the browser currently reports the same value: a DevTools override can be dropped when a worker starts.
-    var NP = G.WorkerNavigator && G.WorkerNavigator.prototype;
-    function navGetter(key, value) { if (value === '') return; fixedGetter(NP, key, value); }
-    navGetter('deviceMemory', MEM);
-    navGetter('platform', PLATFORM);
-    Object.keys(EXTRA || {}).forEach(function (k) { navGetter(k, EXTRA[k]); });
-
-    // WebGL: only the two unmasked strings change, identical to what the page itself reports (limits, extensions and
-    // precision are the real GPU's, in every context).
-    ['WebGLRenderingContext', 'WebGL2RenderingContext'].forEach(function (cn) {
-      var P = G[cn] && G[cn].prototype; if (!P) return;
-      wrapMethod(P, 'getParameter', function (og, args) { var r = call(og, this, args); if (typeof r === 'string') { if (args[0] === 37445) return V; if (args[0] === 37446) return R; } return r; });
-    });
-
-    // WebGPU adapter info: vendor and architecture for the claimed GPU (device / description stay empty, as in Chrome).
-    // When DevTools runs this shim the worker has not finished installing its WebGPU interfaces yet (GPUAdapterInfo is
-    // still undefined, measured), so the patch is applied on the first read of navigator.gpu if it cannot be applied now.
-    var gpuDone = false;
-    function patchGpuInfo() {
-      if (gpuDone || !GPU || !GPU.vendor) return;
-      var IP = G.GPUAdapterInfo && G.GPUAdapterInfo.prototype; if (!IP) return;
+    // WebGPU names the same GPU as WebGL.  When DevTools runs this script the worker has not installed its WebGPU interfaces yet, so it is done on the first read of
+    // navigator.gpu if it cannot be done now.
+    let gpuDone = !gpu.adapter;
+    const nameAdapter = () => {
+      const A = self.GPUAdapterInfo && self.GPUAdapterInfo.prototype;
+      if (gpuDone || !A) return;
       gpuDone = true;
-      fixedGetter(IP, 'vendor', GPU.vendor);
-      fixedGetter(IP, 'architecture', GPU.architecture || '');
-    }
-    patchGpuInfo();
-    if (!gpuDone && GPU && GPU.vendor && NP) {
-      var gd = Object.getOwnPropertyDescriptor(NP, 'gpu');
-      if (gd && gd.get) {
-        var gog = gd.get, gh = { get gpu() { var r; try { r = Reflect.apply(gog, this, []); } catch (e) { throw clean(e); } patchGpuInfo(); return r; } };
-        var gng = Object.getOwnPropertyDescriptor(gh, 'gpu').get; reg(gng, 'get gpu', 0);
-        Object.defineProperty(NP, 'gpu', { get: gng, set: gd.set, enumerable: gd.enumerable, configurable: gd.configurable });
-      }
-    }
+      realm = self;
+      fixedGetter(A, 'vendor', gpu.adapter.vendor);
+      fixedGetter(A, 'architecture', gpu.adapter.architecture);
+    };
+    nameAdapter();
+    if (!gpuDone) hookGetter(P, 'gpu', value => { nameAdapter(); return value; });
 
-    // Pixel noise inside OffscreenCanvas / WebGL (same position-keyed function as the page)
-    if (CANVAS) {
-      var cd = function (x) { return (x >= -1 && x <= 1) ? x : ((x % 3) - 1); };
-      var rD = cd(CANVAS.r || 13), gD = cd(CANVAS.g || 17), bD = cd(CANVAS.b || 23), STRIDE = CANVAS.stride || 8;
-      var SALT = (CANVAS.salt | 0), PHASE = (((CANVAS.phase | 0) % STRIDE) + STRIDE) % STRIDE, MIN_PIXELS = 64;
-      var pixelNoise = function (x, y) {
-        var h = Math.imul((((y & 0xFFFF) << 16) | (x & 0xFFFF)) ^ SALT, 0x9E3779B1);
-        h ^= h >>> 15; h = Math.imul(h, 0x85EBCA6B); h ^= h >>> 13; h ^= h >>> 16;
-        if (((h >>> 1) % STRIDE) !== PHASE) return 0;
-        return (h & 1) ? 1 : -1;
-      };
-      var rich = function (d, w) { var n = d.length >> 2; w = (w | 0) > 0 ? (w | 0) : n; var rows = Math.floor(n / w), seen = {}, ns = 0, soft = 0; var key = function (o) { return ((d[o] << 24) | (d[o + 1] << 16) | (d[o + 2] << 8) | d[o + 3]) >>> 0; }; for (var i = 0, o = 0; i < n; i++, o += 4) { if (d[o + 3] === 0) continue; var k = key(o); if (ns < 8 && !seen[k]) { seen[k] = 1; ns++; } var x = i % w, y = (i / w) | 0; if ((x > 0 && x < w - 1 && k !== key(o - 4) && k !== key(o + 4)) || (y > 0 && y < rows - 1 && k !== key(o - 4 * w) && k !== key(o + 4 * w))) { if (++soft >= 8 && ns >= 8) return true; } } return soft >= 8 && ns >= 8; };
-      var region = function (d, x0, y0, w, h, flipH) {
-        for (var j = 0; j < h; j++) {
-          var yy = flipH ? (flipH - 1 - (y0 + j)) : (y0 + j), o = j * w * 4;
-          for (var i = 0; i < w; i++, o += 4) {
-            if (d[o + 3] !== 255) continue;      // fully opaque pixels only: exact through premultiplied alpha, same as inject.js noiseRegion
-            var s = pixelNoise(x0 + i, yy); if (s === 0) continue;
-            d[o] = Math.max(0, Math.min(255, d[o] + rD * s)); d[o + 1] = Math.max(0, Math.min(255, d[o + 1] + gD * s)); d[o + 2] = Math.max(0, Math.min(255, d[o + 2] + bD * s));
-          }
-        }
-      };
-      var origin = function (s, size) { s = s | 0; size = size | 0; return size < 0 ? s + size : s; };
-
-      var C2D = G.OffscreenCanvasRenderingContext2D && G.OffscreenCanvasRenderingContext2D.prototype;
-      var origGetImageData = C2D && C2D.getImageData;
-      wrapMethod(C2D, 'getImageData', function (og, args) {
-        var res = call(og, this, args);
-        try { if (res && res.data && Math.abs(args[2] * args[3]) >= MIN_PIXELS && rich(res.data, res.width)) region(res.data, origin(args[0], args[2]), origin(args[1], args[3]), res.width, res.height, 0); } catch (e) {}
-        return res;
-      });
-      wrapMethod(G.OffscreenCanvas && G.OffscreenCanvas.prototype, 'convertToBlob', function (og, args) {
-        try {
-          var w = this.width, h = this.height;
-          if (w * h >= MIN_PIXELS && origGetImageData) {
-            var off = new G.OffscreenCanvas(w, h), c2 = off.getContext('2d');
-            c2.drawImage(this, 0, 0);
-            var id = origGetImageData.call(c2, 0, 0, w, h);
-            if (rich(id.data, w)) { region(id.data, 0, 0, w, h, 0); c2.putImageData(id, 0, 0); return call(og, off, args); }
-          }
-        } catch (e) {}
-        return call(og, this, args);
-      });
-      ['WebGLRenderingContext', 'WebGL2RenderingContext'].forEach(function (cn) {
-        var P = G[cn] && G[cn].prototype; if (!P) return;
-        wrapMethod(P, 'readPixels', function (og, args) {
-          var res = call(og, this, args);
-          try {
-            var w = args[2] | 0, h = args[3] | 0, px = args[6];
-            if (args[4] === 6408 && args[5] === 5121 && (px instanceof Uint8Array || px instanceof Uint8ClampedArray) && w > 0 && h > 0 && w * h >= MIN_PIXELS) {
-              var off = args.length > 7 ? (args[7] >>> 0) : 0, view = px.subarray(off, off + w * h * 4);
-              if (view.length >= w * h * 4 && rich(view, w)) region(view, args[0] | 0, args[1] | 0, w, h, this.drawingBufferHeight | 0);
-            }
-          } catch (e) {}
-          return res;
-        });
-      });
-    }
-    // WebRTC switched off (profile mode "Disabled"): a worker has a few WebRTC names of its own (RTCDataChannel, RTCEncodedAudioFrame, ...);
-    // a browser without WebRTC has none, and the page already lost its own (inject.js section 14), so the two must agree.
-    if (RTC_OFF) {
-      Object.getOwnPropertyNames(G).forEach(function (n) { if (/^(webkitRTC|RTC)/.test(n)) { try { delete G[n]; } catch (x) {} } });
-    }
+    // WebRTC mode "Disabled": a worker has a few WebRTC names of its own (RTCDataChannel ...); the page has lost its own, and the two must agree.
+    if (__RTC_OFF__) for (const name of Object.getOwnPropertyNames(self)) if (/^(webkitRTC|RTC)/.test(name)) { try { delete self[name]; } catch (e) {} }
   } catch (e) {}
 })();
-//# sourceURL=__GC_SHIM__
+//# sourceURL=__TOKEN__
 """
 
 
+# V8 notes down how far a function's bracket is from its name in 16 bits.  For a function where that does not fit it prints "function name() { [native code] }", everywhere:
+# in toString, from another frame, in error messages.  inject.js explains why its functions need that (METHOD); /*far*/ marks the places.
+FAR = ' ' * 65536
+
+
+def page_script(with_devtools=True):
+    """ghostcore_extension/inject.js the way a profile gets it.  with_devtools: the DevTools supervisor is on, so the functions that stand in for it are left out."""
+    with open(os.path.join(EXTENSION_TEMPLATE_DIR, 'inject.js'), encoding='utf-8') as f:
+        text = f.read()
+    if with_devtools:
+        text = '\n'.join(line for line in text.split('\n') if not ('/*far*/' in line and line.endswith('// without DevTools')))
+    return text.replace('/*far*/', FAR)
+
+
+def evaluated_worker_shim(shim):
+    """The worker script as one short expression for DevTools.  The worker makes the long spaces itself: sent over the wire they would be a megabyte per worker, and a
+    service worker runs while it waits for them.  (DevTools may evaluate text in a worker whatever the site's policy says.)"""
+    return "(0, eval)(%s.split('/*far*/').join(' '.repeat(%d)))" % (json.dumps(shim), len(FAR))
+
+
+def shared_script():
+    """The lines of ghostcore_extension/inject.js that workers run as well, without the comment lines."""
+    with open(os.path.join(EXTENSION_TEMPLATE_DIR, 'inject.js'), encoding='utf-8') as f:
+        text = f.read()
+    start, end = text.index('  // >>> shared with workers'), text.index('  // <<< shared with workers')
+    return '\n'.join('  ' + line for line in text[start:end].split('\n') if line.strip() and not line.lstrip().startswith('//'))
+
+
 def build_worker_shim(memory_gb, webgl_vendor, webgl_renderer, nav_platform="", extra=None, canvas=None, rtc_off=False):
-    mem = profile_rules.device_memory(memory_gb)       # callers pass the already limited value; a raw RAM size becomes a Chrome value
-    token = 'gc' + hashlib.sha256(os.urandom(8)).hexdigest()[:10]
-    gpu_vendor, gpu_arch = gpu_strings.webgpu_adapter(webgl_renderer)
-    gpu = {"vendor": gpu_vendor, "architecture": gpu_arch} if gpu_vendor else None
-    return (_WORKER_SHIM.replace('__GC_SHIM__', token).replace('__VENDOR__', json.dumps(webgl_vendor))
-            .replace('__RENDERER__', json.dumps(webgl_renderer)).replace('__MEM__', str(mem))
-            .replace('__PLATFORM__', json.dumps(nav_platform or '')).replace('__EXTRA__', json.dumps(extra or {}))
-            .replace('__CANVAS__', json.dumps(canvas) if canvas else 'null').replace('__GPU__', json.dumps(gpu))
-            .replace('__RTC_OFF__', 'true' if rtc_off else 'false'))
+    """The worker script with its /*far*/ marks: evaluated_worker_shim (DevTools) or the page script (blob workers without DevTools) puts the spaces in."""
+    vendor, architecture = gpu_strings.webgpu_adapter(webgl_renderer)
+    claim = {'deviceMemory': profile_rules.device_memory(memory_gb),     # callers pass the already limited value; a raw RAM size becomes a Chrome value
+             'platform': nav_platform or '', **(extra or {})}
+    shared = [line for line in shared_script().split('\n') if not ('/*far*/' in line and line.endswith('// without DevTools') and line.split(':')[0].strip() not in claim)]
+    values = {
+        'TOKEN': 'gc' + secrets.token_hex(5),                            # how the script's own lines look in an error stack
+        'SHARED': '\n'.join(shared),
+        'CLAIM': json.dumps({k: v for k, v in claim.items() if v not in ('', None, [])}),
+        'GPU': json.dumps({'vendor': webgl_vendor, 'renderer': webgl_renderer, 'adapter': {'vendor': vendor, 'architecture': architecture or ''} if vendor else None}),
+        'CANVAS': json.dumps(canvas) if canvas else 'null',
+        'RTC_OFF': 'true' if rtc_off else 'false',
+    }
+    return re.sub(r'__(TOKEN|SHARED|CLAIM|GPU|CANVAS|RTC_OFF)__', lambda m: values[m.group(1)], _WORKER_SHIM)
 
 
 def _canvas_seed_dict(seed_str):
@@ -718,8 +678,8 @@ def build_cdp_settings(ua_str, width, height, webgl_vendor, webgl_renderer, cpu_
         "timezone": tz if tz and tz != 'auto' else '',
         "locale": (locale or '').strip() if (locale or '').strip() != 'auto' else '',
         "cores": cores,
-        "worker_shim": build_worker_shim(memory_gb, webgl_vendor, webgl_renderer, ua_override.get("platform", ""),
-                                         canvas=_canvas_seed_dict(fingerprint_seed or profile_id), rtc_off=bool(webrtc_off)),
+        "worker_shim": evaluated_worker_shim(build_worker_shim(memory_gb, webgl_vendor, webgl_renderer, ua_override.get("platform", ""),
+                                         canvas=_canvas_seed_dict(fingerprint_seed or profile_id), rtc_off=bool(webrtc_off))),
         "start_url": start_url,
     }
     geo = geolocation_override(geolocation, fingerprint_seed or profile_id)
@@ -742,30 +702,60 @@ def sanitize_user_agent(ua, os_hint=""):
     return re.sub(r'Chrome/(?:1[0-9]{2}|2[0-9]{2})\.[\d.]+', f'Chrome/{reduced_ver}', ua)
 
 
+OWNER_FILE = 'ghostcore_profile.json'
+
+
+def folder_owner(path):
+    """The profile id a browser folder was made for, or None when it does not say (folders from before this file existed)."""
+    try:
+        with open(os.path.join(path, OWNER_FILE), 'r', encoding='utf-8') as f:
+            owner = json.load(f).get('id')
+        return owner if isinstance(owner, str) and owner else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def remember_folder_owner(path, profile_id):
+    if folder_owner(path) != profile_id:
+        try:
+            _write_json(os.path.join(path, OWNER_FILE), {'id': profile_id})
+        except OSError:
+            pass
+
+
 def resolve_user_data_dir(base_dir, profile_id, name):
     """Folder for one profile: '<id>_<name>' under base_dir. An existing folder of this profile wins, so renaming a
     profile keeps its cookies and logins instead of silently starting from an empty folder."""
     safe = "".join(c if c.isalnum() else "_" for c in (name or 'profile')).lower()
     exact = os.path.join(base_dir, f"{profile_id}_{safe}")
-    if os.path.isdir(exact):
+    if os.path.isdir(exact) and folder_owner(exact) in (None, profile_id):
         return exact
     try:
         mine = sorted(e for e in os.listdir(base_dir)
                       if e.startswith(profile_id + '_') and os.path.isdir(os.path.join(base_dir, e)))
     except OSError:
         mine = []
-    return os.path.join(base_dir, mine[0]) if mine else exact
+    # The id 'a' also fits the folder 'a_b_name' of a profile called 'a_b': the file in the folder says whose it is.
+    owners = {e: folder_owner(os.path.join(base_dir, e)) for e in mine}
+    for wanted in (profile_id, None):
+        found = next((e for e in mine if owners[e] == wanted), None)
+        if found:
+            return os.path.join(base_dir, found)
+    return os.path.join(base_dir, f"{profile_id}_{safe[:48]}")          # a very long name would run into Windows' path length limit
 
 
 _SUPERVISORS = {}
 
 
-def stop_supervisor(port):
-    """Tell the CDP supervisor of the browser on `port` to stop (used before a graceful close)."""
-    try:
-        sup = _SUPERVISORS.pop(int(port), None)
-    except (TypeError, ValueError):
-        return
+def supervisor_status(where):
+    """(state, reason) of the DevTools supervisor of a browser (`where`: its private line or its port): connecting / active / ended / failed, or off."""
+    sup = _SUPERVISORS.get(where)
+    return (getattr(sup, 'state', 'active'), getattr(sup, 'reason', '')) if sup is not None else ('off', '')
+
+
+def stop_supervisor(where):
+    """Tell the DevTools supervisor of a browser to stop (used before a graceful close)."""
+    sup = _SUPERVISORS.pop(where, None)
     if sup is not None:
         try:
             sup.stop()
@@ -800,88 +790,208 @@ def get_cdp_allowed_origins(port):
     return custom or f'http://127.0.0.1:{port},http://localhost:{port}'
 
 
-def resolve_proxy_geo(proxy_str, proxy_user="", proxy_pass=""):
-    """Auto-sync timezone and locale for a proxy.  The lookup is asked THROUGH the proxy (geo_lookup.py), so it
-    describes the exit address websites will see; only when that fails is the proxy's own address looked up directly.
-    GHOSTCORE_GEO_LOOKUP=0 switches every lookup off (nothing leaves this machine)."""
-    import urllib.request
-    import json
-    import socket
-    if not proxy_str:
-        return None, None, None
-    if os.environ.get('GHOSTCORE_GEO_LOOKUP', '1').strip() == '0':
-        return None, None, None
+def clear_stale_locks(user_data_dir):
+    """Linux / macOS: remove the lock a crashed browser left behind, never the lock of one that is still running."""
+    lock = os.path.join(user_data_dir, 'SingletonLock')
     try:
-        hostport = proxy_str.split('://')[-1]
-        proxy_ip, _, proxy_port = hostport.partition(':')
-        data = None
-        if proxy_port.strip().isdigit():
-            try:
-                import geo_lookup
-                ptype = 'socks5' if 'socks' in proxy_str.lower() else 'http'
-                data = geo_lookup.fetch_exit_geo_raw(ptype, proxy_ip, int(proxy_port), proxy_user, proxy_pass)
-            except Exception:
-                data = None
-        if not (isinstance(data, dict) and data.get('success')):
-            try:
-                proxy_ip = socket.gethostbyname(proxy_ip)
-            except Exception:
-                pass
-            req = urllib.request.Request(f'https://ipwho.is/{proxy_ip}', headers={'User-Agent': 'GhostCore/1.0'})
-            res = urllib.request.urlopen(req, timeout=3)
-            data = json.loads(res.read().decode())
-        if not data.get('success'):
-            return None, None, None
+        owner = os.readlink(lock).rsplit('-', 1)[-1]
+        if owner.isdigit() and cdp_client.pid_alive(int(owner)):
+            return
+    except OSError:
+        pass
+    for name in ('SingletonLock', 'SingletonCookie', 'SingletonSocket'):
+        try:
+            os.remove(os.path.join(user_data_dir, name))
+        except OSError:
+            pass
 
-        tz = (data.get('timezone') or {}).get('id')
-        if not (isinstance(tz, str) and re.match(r'^[A-Za-z]+(?:/[A-Za-z0-9_+\-]+){0,2}$', tz)):
-            tz = None
-        country = re.sub(r'[^A-Z]', '', str(data.get('country_code') or 'US').upper())[:2] or 'US'
-        lang = f"en-{country}"
-        if country == "FR": lang = "fr-FR"
-        elif country == "DE": lang = "de-DE"
-        elif country == "JP": lang = "ja-JP"
-        elif country == "RU": lang = "ru-RU"
-        elif country == "CN": lang = "zh-CN"
-        elif country == "BR": lang = "pt-BR"
-        elif country == "ES": lang = "es-ES"
-        accept = f"{lang},{lang.split('-')[0]};q=0.9,en;q=0.8"
-        return tz, lang, accept
+
+GOOGLE_SEARCH = {
+    "short_name": "Google",
+    "keyword": "google.com",
+    "url": "https://www.google.com/search?q={searchTerms}",
+    "suggestions_url": "https://www.google.com/complete/search?output=chrome&q={searchTerms}",
+    "favicon_url": "https://www.google.com/favicon.ico",
+    "is_active": 1,
+    "prepopulate_id": 1,
+    "encoding": "UTF-8"
+}
+
+
+def _no_search_engine(template):
+    """Ungoogled Chromium starts with a "No Search" entry; any engine the person chose in the browser's settings stays."""
+    return not isinstance(template, dict) or not template.get('url') or template.get('short_name') == 'No Search' \
+        or str(template.get('url')).startswith('http://{searchTerms}')
+
+
+def prepare_preferences(user_data_dir, accept_language='', locale='', notes=None):
+    """Write what GhostCore needs into the browser's own settings file (Default/Preferences): the profile's languages, a search engine when there
+    is none, developer mode for unpacked extensions, no incognito windows.  Everything else in the file stays.  Returns True when the languages are in there."""
+    notes = notes if notes is not None else []
+    default_dir = os.path.join(user_data_dir, 'Default')
+    pref_path = os.path.join(default_dir, 'Preferences')
+    prefs = {}
+    try:
+        os.makedirs(default_dir, exist_ok=True)
+        with open(pref_path, 'rb') as pf:
+            raw = pf.read()
+        try:
+            prefs = json.loads(raw.decode('utf-8'))
+            if not isinstance(prefs, dict):
+                raise ValueError('not an object')
+        except ValueError:                          # damaged: the browser itself would start with fresh settings too.  Keep a copy.
+            prefs = {}
+            with open(pref_path + '.damaged', 'wb') as f:
+                f.write(raw)
+            notes.append("The browser's settings file of this profile was damaged; a copy is kept as Preferences.damaged and the settings start fresh.")
+    except FileNotFoundError:
+        pass
+    except OSError as e:                            # there, but not readable right now: never replace it with an almost empty one
+        print(f"[Stealth Engine] The browser's settings could not be read ({e}); they were left alone.", flush=True)
+        notes.append("The browser's settings file could not be read, so it was left alone (the profile's languages are sent another way).")
+        return False
+    if not isinstance(prefs.get('default_search_provider_data'), dict):
+        prefs['default_search_provider_data'] = {}
+    if _no_search_engine(prefs['default_search_provider_data'].get('template_url_data')):
+        prefs['default_search_provider_data']['template_url_data'] = dict(GOOGLE_SEARCH)
+    # Pre-enable Developer Mode so users can load unpacked external extensions smoothly
+    if not isinstance(prefs.get('extensions'), dict):
+        prefs['extensions'] = {}
+    if not isinstance(prefs['extensions'].get('ui'), dict):
+        prefs['extensions']['ui'] = {}
+    prefs['extensions']['ui']['developer_mode'] = True
+    # The browser loads no extension into an incognito window, so pages there saw this PC's own graphics card and canvas next to the profile's other values.
+    if not isinstance(prefs.get('incognito'), dict):
+        prefs['incognito'] = {}
+    prefs['incognito']['mode_availability'] = 1
+    # Fix 22: the profile's languages go into the browser's own language setting (see apply_accept_languages).  Every launch writes it, so a
+    # profile whose language was changed does not keep the old list.
+    wrote_languages = apply_accept_languages(prefs, accept_language, locale)
+    try:
+        _write_json(pref_path, prefs)
+    except OSError as e:
+        print(f"[Stealth Engine] The browser's settings could not be written: {e}", flush=True)
+        return False
+    try:                                            # the same for the list of search engines (a small database)
+        import sqlite3
+        web_data_path = os.path.join(default_dir, 'Web Data')
+        if os.path.exists(web_data_path):
+            conn = sqlite3.connect(web_data_path, timeout=2.0)
+            try:
+                conn.execute("""UPDATE keywords SET short_name = ?, keyword = ?, url = ?, suggest_url = ?, favicon_url = ?
+                                WHERE short_name = 'No Search' OR url LIKE 'http://{searchTerms}%'""",
+                             tuple(GOOGLE_SEARCH[k] for k in ('short_name', 'keyword', 'url', 'suggestions_url', 'favicon_url')))
+                conn.commit()
+            finally:
+                conn.close()
     except Exception as e:
-        print(f"[Geo-Sync] Failed to resolve IP geo: {e}")
-        return None, None, None
+        print(f"[Stealth Engine] Note on search config: {e}", flush=True)
+    return wrote_languages
 
-def launch_stealth_profile(profile_id, name, width, height, useragent, proxy_str, port=9222, url="about:blank", webgl_vendor="Google Inc. (NVIDIA)", webgl_renderer="ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 (0x00002206) Direct3D11 vs_5_0 ps_5_0, D3D11)", cpu_cores=8, memory_gb=16, proxy_user="", proxy_pass="", timezone_id="America/New_York", custom_extensions=None, fingerprint_seed=None, locale="", accept_language="", webrtc="Engine", os_name=None, beyond_pc=False, geolocation=None):
+
+# What the cache of one profile may take on the disk.  (Chrome's own limit grows with the free space; with fifty profiles that would be a lot.)
+CACHE_BYTES = 256 * 1024 * 1024
+
+
+def empty_cache(user_data_dir):
+    """Delete what the browser keeps of the pages it loaded.  Only that: never cookies, extensions or the storage of websites."""
+    for name in ('Cache', 'Code Cache'):
+        shutil.rmtree(os.path.join(user_data_dir, 'Default', name), ignore_errors=True)
+
+
+def bridge_type_of(proxy_str):
+    """The bridge's name for the type in 'socks5://host:port'."""
+    import geo_lookup
+    return geo_lookup.bridge_type(proxy_str.split('://', 1)[0] if '://' in proxy_str else 'http')
+
+
+def browser_environment(timezone_id=''):
+    """The environment of the browser process.  GhostCore's own variables (they can hold the access token) are not passed on: a program
+    started from the browser, or a crash report, would see them."""
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith('GHOSTCORE_')}
+    tz = (timezone_id or '').strip()
+    if tz:
+        env['TZ'] = 'Asia/Kolkata' if tz == 'Asia/Calcutta' else tz
+    return env
+
+
+def starts_itself_again():
+    """Is GhostCore running "as administrator"?  Then Chromium starts itself a second time with normal rights, and that second one does not have the private line."""
+    if sys.platform != 'win32':
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        token, kind, size = wintypes.HANDLE(), wintypes.DWORD(), wintypes.DWORD()
+        if not ctypes.windll.advapi32.OpenProcessToken(wintypes.HANDLE(-1), 0x0008, ctypes.byref(token)):              # this process, TOKEN_QUERY
+            return False
+        try:
+            known = ctypes.windll.advapi32.GetTokenInformation(token, 18, ctypes.byref(kind), ctypes.sizeof(kind), ctypes.byref(size))     # TokenElevationType
+            return bool(known) and kind.value == 2                                                                       # TokenElevationTypeFull
+        finally:
+            ctypes.windll.kernel32.CloseHandle(token)
+    except (OSError, AttributeError):
+        return False
+
+
+# Names on this PC itself; everything else is a name for the proxy to look up.
+_OWN_NAMES = ('localhost', '*.localhost', '127.*', '::1', '[::1]')
+
+
+def bridge_switches(local_port):
+    """What the browser of a profile with a proxy is told about its connection."""
+    return [f'--proxy-server=http://127.0.0.1:{local_port}',
+            # Every page comes from the bridge, which is an address of this PC.  Chromium therefore took all of them for local pages, and local pages may talk to the programs
+            # on this PC without the question it asks for pages from the internet (found 28 Dec 2026).  They are from the internet:
+            f'--ip-address-space-overrides=127.0.0.1:{local_port}=public',
+            # The proxy looks up names, never this PC.  Web pages could still make the browser do it with the address of a call server (WebRTC, turn:name?transport=tcp), and
+            # the owner of that name then saw this PC's own provider.  With no answer here the browser hands the name to the proxy, so the call works all the same.
+            '--host-resolver-rules=' + ' , '.join(['MAP * ^NOTFOUND'] + [f'EXCLUDE {name}' for name in _OWN_NAMES])]
+
+
+def ignores_load_extension(chrome_path):
+    """Google's own Chrome no longer takes --load-extension (since version 137), so the page protection cannot be loaded into it."""
+    return str(chrome_path or '').replace('/', '\\').lower().endswith('\\google\\chrome\\application\\chrome.exe')
+
+
+WINDOW_SECONDS = 30          # how long a browser that answers may take for its first window
+
+
+def launch_stealth_profile(profile_id, name, width, height, useragent, proxy_str, port=None, url="about:blank", webgl_vendor="Google Inc. (NVIDIA)", webgl_renderer="ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 (0x00002206) Direct3D11 vs_5_0 ps_5_0, D3D11)", cpu_cores=8, memory_gb=16, proxy_user="", proxy_pass="", timezone_id="America/New_York", custom_extensions=None, fingerprint_seed=None, locale="", accept_language="", webrtc="Engine", os_name=None, beyond_pc=False, geolocation=None, port_reserved=False, wait=False, details=None, keep_cache=True, private_network=False, engine=None, profiles_dir=None, more_switches=(), keep_open=True):
+    """Start the browser of one profile; returns (process id, DevTools port or None, proxy bridge or None).
+    `port`: open this DevTools port (or the next free one), so that other programs on this PC can drive the browser.  None, the rule: no port; GhostCore has a private
+    line to the browser (cdp_pipe), which is in details['where'].
+    `keep_cache`: False empties the browser's cache first (pictures, scripts ...); cookies and logins are not part of it.
+    `port_reserved`: the caller holds `port` (cdp_client.reserve_port) and gives it back itself.
+    `private_network`: the proxy leads into a private network and pages may use it (see ProxyBridge).
+    `engine`: another browser program than CHROME_EXEC (firewall.direct_engine).
+    `profiles_dir`, `more_switches`, `keep_open`: for a check of the profile (profile_check.py), which must not touch its folder: another place for that folder, more launch
+    switches, and whether the window may stay open when GhostCore ends.
+    `wait`: come back only when the browser has its window; when it never gets there, everything is cleaned up and LaunchError says why.
+    `details`: a dict that gets what else is worth knowing: where (line or port) and pid (both as soon as there is a browser), notes (for the person), ws_path, user_data_dir, bridge_port, settings, proxy."""
+    details = {} if details is None else details
+    notes = details.setdefault('notes', [])
     useragent = sanitize_user_agent(useragent, name)
     # Older profiles / presets carry GPU strings without the PCI id and ", D3D11" that current Chrome always reports.
     try:
-        import gpu_strings
         webgl_vendor, webgl_renderer, gpu_note = gpu_strings.normalize(webgl_vendor, webgl_renderer, useragent)
         if gpu_note:
             print(f"[Stealth Engine] WebGL GPU: {gpu_note}", flush=True)
     except Exception as e:
         print(f"[Stealth Engine] GPU string check skipped: {e}", flush=True)
 
-    if proxy_str and (timezone_id == "auto" or locale == "auto"):
-        print(f"[Stealth Engine] Auto-syncing Geo/Timezone for proxy: {proxy_str}...", flush=True)
-        auto_tz, auto_loc, auto_al = resolve_proxy_geo(proxy_str, proxy_user, proxy_pass)
-        if auto_tz: timezone_id = auto_tz
-        if auto_loc: locale = auto_loc
-        if auto_al: accept_language = auto_al
-
     print(f"[Stealth Engine] launch_stealth_profile called for: {name} (proxy={bool(proxy_str)}, tz={timezone_id}, seed={fingerprint_seed})", flush=True)
 
-    user_data_dir = resolve_user_data_dir(PROFILES_DIR, profile_id, name)
-    os.makedirs(user_data_dir, exist_ok=True)
+    px_ip, px_port = split_host_port(proxy_str.split('://', 1)[-1]) if proxy_str else ('', None)
+    if proxy_str and not (px_ip and px_port and 0 < px_port < 65536):
+        raise LaunchError('This profile uses a proxy, but its address or port is missing or not valid. Nothing was started, because the browser would have used your real address.')
 
-    # Clean up old Singleton lockfiles if leftover from previous crashed Chrome instance
-    for s_file in ['SingletonLock', 'SingletonCookie', 'SingletonSocket']:
-        lockfile = os.path.join(user_data_dir, s_file)
-        if os.path.exists(lockfile) or os.path.islink(lockfile):
-            try:
-                os.remove(lockfile)
-            except Exception:
-                pass
+    user_data_dir = resolve_user_data_dir(profiles_dir or PROFILES_DIR, profile_id, name)
+    os.makedirs(user_data_dir, exist_ok=True)
+    remember_folder_owner(user_data_dir, profile_id)
+    clear_stale_locks(user_data_dir)
+    if not keep_cache:
+        empty_cache(user_data_dir)
 
     # Prepare per-profile extension with unique fingerprint config
     ext_dir = prepare_profile_extension(
@@ -900,100 +1010,38 @@ def launch_stealth_profile(profile_id, name, width, height, useragent, proxy_str
         accept_language=accept_language,
         webrtc=webrtc,
         os_name=os_name,
-        beyond_pc=beyond_pc
+        beyond_pc=beyond_pc,
+        proxied=bool(proxy_str)
     )
+    if ',' in ext_dir:
+        notes.append(f'The page protection could not be loaded: the folder "{user_data_dir}" contains a comma, which the browser cannot take in a list of extensions.')
+    if ignores_load_extension(CHROME_EXEC):
+        notes.append("This is Google's own Chrome, which no longer loads extensions from the command line, so the page protection (canvas, audio, "
+                     "graphics card) is missing. Install the portable browser engine in GhostCore.")
 
-    languages_in_prefs = False
-    # Configure search engine defaults in profile Preferences and database
-    try:
-        default_dir = os.path.join(user_data_dir, 'Default')
-        os.makedirs(default_dir, exist_ok=True)
-        pref_path = os.path.join(default_dir, 'Preferences')
-        prefs = {}
-        if os.path.exists(pref_path):
-            try:
-                with open(pref_path, 'r', encoding='utf-8') as pf:
-                    prefs = json.load(pf)
-            except Exception:
-                prefs = {}
-        if 'default_search_provider_data' not in prefs:
-            prefs['default_search_provider_data'] = {}
-        prefs['default_search_provider_data']['template_url_data'] = {
-            "short_name": "Google",
-            "keyword": "google.com",
-            "url": "https://www.google.com/search?q={searchTerms}",
-            "suggestions_url": "https://www.google.com/complete/search?output=chrome&q={searchTerms}",
-            "favicon_url": "https://www.google.com/favicon.ico",
-            "is_active": 1,
-            "prepopulate_id": 1,
-            "encoding": "UTF-8"
-        }
+    languages_in_prefs = prepare_preferences(user_data_dir, accept_language, locale, notes)
+    custom, ext_notes = usable_extensions(custom_extensions, user_data_dir)
+    notes.extend(ext_notes)
 
-        # Pre-enable Developer Mode so users can load unpacked external extensions smoothly
-        if 'extensions' not in prefs or not isinstance(prefs.get('extensions'), dict):
-            prefs['extensions'] = {}
-        if 'ui' not in prefs['extensions'] or not isinstance(prefs['extensions'].get('ui'), dict):
-            prefs['extensions']['ui'] = {}
-        prefs['extensions']['ui']['developer_mode'] = True
+    if port is None and starts_itself_again():
+        port, port_reserved = cdp_client.PORT_RANGE[0], False
+        notes.append('GhostCore runs "as administrator". The browser could therefore only be started with an open DevTools port: while this window is open, any program on this '
+                     'PC can read its cookies. Close GhostCore and start it normally (without "Run as administrator").')
+    own_port = None
+    if port is not None and not port_reserved:
+        port = own_port = cdp_client.reserve_port(port or None)
+    use_supervisor = _supervisor_enabled(port)
 
-        # Fix 22: the profile's languages go into the browser's own language setting (see apply_accept_languages).  Every launch writes it, so a
-        # profile whose language was changed does not keep the old list.
-        wrote_languages = apply_accept_languages(prefs, accept_language, locale)
-
-        with open(pref_path, 'w', encoding='utf-8') as pf:
-            json.dump(prefs, pf, indent=2)
-        languages_in_prefs = wrote_languages
-
-        import sqlite3
-        web_data_path = os.path.join(default_dir, 'Web Data')
-        if os.path.exists(web_data_path):
-            conn = sqlite3.connect(web_data_path, timeout=2.0)
-            c = conn.cursor()
-            c.execute("""
-                UPDATE keywords 
-                SET short_name = 'Google',
-                    keyword = 'google.com',
-                    url = 'https://www.google.com/search?q={searchTerms}',
-                    suggest_url = 'https://www.google.com/complete/search?output=chrome&q={searchTerms}',
-                    favicon_url = 'https://www.google.com/favicon.ico'
-                WHERE prepopulate_id = 1 OR short_name = 'No Search' OR url LIKE 'http://{searchTerms}%';
-            """)
-            conn.commit()
-            conn.close()
-    except Exception as e:
-        print(f"[Stealth Engine] Note on search config: {e}", flush=True)
-
-    # Build Chrome flags
-    if port == 9222 or not port:
-        import socket
-        allocated = None
-        preferred_ports = [9222] + list(range(9223, 9300))
-        for p in preferred_ports:
-            try:
-                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                    s.bind(('127.0.0.1', p))
-                    allocated = p
-                    break
-            except OSError:
-                continue
-        port = allocated if allocated else 9222
-
-    custom_exts = custom_extensions or []
-    valid_custom_exts = []
-    for e in custom_exts:
-        resolved = resolve_and_unpack_extension(e, user_data_dir)
-        if resolved and resolved not in valid_custom_exts:
-            valid_custom_exts.append(resolved)
-    all_exts = [ext_dir] + valid_custom_exts
-    ext_list_str = ','.join(all_exts)
-
+    engine = engine or CHROME_EXEC
     chrome_args = [
-        CHROME_EXEC,
+        engine,
         f'--user-data-dir={user_data_dir}',
-        f'--remote-debugging-port={port}',
-        f'--remote-allow-origins={get_cdp_allowed_origins(port)}',
+        # Without a port the line's own switches come from cdp_pipe.  They make Chromium tell every page that it is driven by a program (navigator.webdriver); the person drives it.
+        *([f'--remote-debugging-port={port}', f'--remote-allow-origins={get_cdp_allowed_origins(port)}'] if port is not None else ['--disable-blink-features=AutomationControlled']),
+        # No window yet: the supervisor opens it when it is ready to look after it.
+        *(['--silent-launch'] if use_supervisor or port is None else []),
         f'--window-size={claimed_screen(width, height)[0]},{claimed_screen(width, height)[1]}',
-        f'--load-extension={ext_list_str}',
+        f'--load-extension={",".join([ext_dir] + custom)}',
         '--extension-mime-request-handling=always-prompt-for-install',
         '--enable-extensions',
         '--silent-debugger-extension-api',
@@ -1005,6 +1053,7 @@ def launch_stealth_profile(profile_id, name, width, height, useragent, proxy_str
         '--disable-breakpad',
         '--disable-domain-reliability',
         '--no-pings',
+        f'--disk-cache-size={CACHE_BYTES}',
         # sandboxed iframes stay in the page's renderer process so the native time zone / locale reaches them too
         '--disable-features=IsolateSandboxedIframes',
         ENGINE_FEATURES_ARG,
@@ -1015,97 +1064,170 @@ def launch_stealth_profile(profile_id, name, width, height, useragent, proxy_str
     if locale and locale.strip():
         chrome_args.append(f'--lang={locale.strip()}')
 
-    active_bridge = None
-    bridge_secret, local_px_port = '', 0
     # WebRTC: the launch policy is a native setting of the browser (see profile_rules.webrtc_args): a proxied profile never lets UDP
     # skip the proxy, a direct "Chrome" profile (label "Public IP only") works through the public address and shows no local one, "Engine" leaves the engine's own default.
     webrtc_mode = profile_rules.webrtc_mode(webrtc)
     webrtc_args = profile_rules.webrtc_args(webrtc_mode, bool(proxy_str))
     chrome_args.extend(webrtc_args)
+    chrome_args.extend(more_switches)
     print(f"[Stealth Engine] WebRTC: mode {webrtc_mode}, launch switches {' '.join(webrtc_args) or '(none: the engine keeps its own default)'}", flush=True)
-    if proxy_str:
-        try:
-            from proxy_bridge import start_local_proxy_tunnel
-            ptype = 'SOCKS5' if 'socks' in proxy_str.lower() else 'HTTP'
-            clean_str = proxy_str.split('://')[-1]
-            host_parts = clean_str.split(':')
-            px_ip = host_parts[0]
-            px_port = host_parts[1]
 
+    active_bridge, bridge_secret, local_px_port = None, '', 0
+    supervisor, proc, where = None, None, port                  # `where`: how the browser is reached (its private line, or this port)
+    try:
+        if proxy_str:
+            ptype = bridge_type_of(proxy_str)
             bridge_secret = secrets.token_urlsafe(24) if _bridge_auth_enabled() else ''
-            active_bridge, local_px_port = start_local_proxy_tunnel(ptype, px_ip, px_port, proxy_user, proxy_pass, auth_token=bridge_secret)
+            try:
+                from proxy_bridge import start_local_proxy_tunnel
+                active_bridge, local_px_port = start_local_proxy_tunnel(ptype, px_ip, px_port, proxy_user, proxy_pass, auth_token=bridge_secret, private_network=private_network)
+            except Exception as e:
+                # There is no way around the bridge any more: the browser cannot log in to a proxy by itself, and it speaks no SOCKS login at all.
+                raise LaunchError(f'The connection to the proxy could not be prepared ({e}). Nothing was started.') from e
             _write_proxy_auth_file(ext_dir, local_px_port, bridge_secret)
-            chrome_args.append(f'--proxy-server=http://127.0.0.1:{local_px_port}')
+            chrome_args.extend(bridge_switches(local_px_port))
             print(f"[Stealth Engine] Proxy Bridge active: 127.0.0.1:{local_px_port} -> {ptype} {px_ip}:{px_port}"
                   f"{' (protected by a per-launch password)' if bridge_secret else ''}", flush=True)
-        except Exception as e:
-            print(f"[Stealth Engine] Proxy Bridge error, falling back to direct: {e}", flush=True)
-            _write_proxy_auth_file(ext_dir, 0, '')
-            chrome_args.append(f'--proxy-server={proxy_str}')
-    else:
-        _write_proxy_auth_file(ext_dir, 0, '')
-        chrome_args.append('--no-proxy-server')
-
-    use_supervisor = _supervisor_enabled()
-    supervisor_start_url = None
-    if url:
-        if isinstance(url, (list, tuple)):
-            chrome_args.extend([u for u in url if u])
-        elif use_supervisor and str(url) != 'about:blank':
-            # Open blank, let the supervisor apply the native overrides, then navigate:
-            # the first page never loads with the browser's real time zone / worker values.
-            supervisor_start_url = str(url)
-            chrome_args.append('about:blank')
         else:
-            chrome_args.append(url)
+            _write_proxy_auth_file(ext_dir, 0, '')
+            chrome_args.append('--no-proxy-server')
 
-    print(f"[Stealth Engine] Spawning Chrome: {CHROME_EXEC}", flush=True)
-    chrome_env = os.environ.copy()
-    if timezone_id and timezone_id.strip():
-        eff_tz = timezone_id.strip()
-        if eff_tz == 'Asia/Calcutta':
-            eff_tz = 'Asia/Kolkata'
-        chrome_env['TZ'] = eff_tz
+        first_page = str(url or 'about:blank')
+        if '--silent-launch' not in chrome_args:
+            chrome_args.append(first_page)
 
-    if sys.platform == 'win32':
-        proc = subprocess.Popen(
-            chrome_args,
-            env=chrome_env,
-            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
-        )
-    else:
-        proc = subprocess.Popen(chrome_args, env=chrome_env)
-
-    supervisor = None
-    if use_supervisor:
+        print(f"[Stealth Engine] Spawning Chrome: {engine}", flush=True)
+        kwargs = {'env': browser_environment(timezone_id)}
+        if sys.platform == 'win32':
+            kwargs['creationflags'] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+        else:
+            kwargs.update(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
-            from cdp_supervisor import CdpSupervisor
-            cdp_settings = build_cdp_settings(useragent, width, height, webgl_vendor, webgl_renderer, cpu_cores, memory_gb,
-                                              timezone_id, locale, accept_language, fingerprint_seed, profile_id,
-                                              start_url=supervisor_start_url, os_name=os_name, beyond_pc=beyond_pc,
-                                              webrtc_off=(webrtc_mode == 'Disabled'), languages_in_prefs=languages_in_prefs,
-                                              geolocation=geolocation)
-            if active_bridge is not None and bridge_secret:
-                # second way to answer the bridge's login (the first is the extension): see CdpSupervisor
-                cdp_settings["bridge_auth"] = {"host": "127.0.0.1", "port": int(local_px_port), "username": "ghostcore", "password": bridge_secret}
-                cdp_settings["on_auth_ready"] = lambda b=active_bridge: b.mark_ready("devtools")
-            supervisor = CdpSupervisor(port, cdp_settings, log=lambda m: print(m, flush=True)).start()
-            _SUPERVISORS[int(port)] = supervisor
-            print("[Stealth Engine] CDP supervisor started (native UA / time zone / locale / worker overrides on every tab).", flush=True)
-        except Exception as e:
-            print(f"[Stealth Engine] CDP supervisor could not start: {e}", flush=True)
-            if supervisor_start_url:
-                print(f"[Stealth Engine] Open {supervisor_start_url} manually - the tab was left blank.", flush=True)
-    if supervisor is None:
-        # There is no second engine any more (the old one-shot CDP injector was removed): without the supervisor only the
-        # extension protects this profile.  The extension covers the page, iframes and workers, but the browser's NATIVE
-        # user-agent metadata, time zone and locale are then the real ones.  Say so clearly instead of failing quietly.
-        why = ("the 'websockets' Python package is not installed (pip install -r requirements.txt)" if not websockets
-               else "it was switched off with GHOSTCORE_CDP_SUPERVISOR=0" if not use_supervisor else "it could not start (see above)")
-        print(f"[Stealth Engine] WARNING: the CDP supervisor is not running because {why}. "
-              f"Native time zone / locale / location / user-agent overrides are NOT applied to this profile.", flush=True)
+            if port is None:
+                proc, where = cdp_pipe.start(chrome_args, keep=keep_open, **kwargs)
+            else:
+                proc = subprocess.Popen(chrome_args, **kwargs)
+        except OSError as e:
+            raise LaunchError(f'The browser could not be started ({e.strerror or e}).') from e
+        details.update(where=where, pid=proc.pid)
 
-    return proc.pid, port, active_bridge
+        if use_supervisor:
+            try:
+                cdp_settings = build_cdp_settings(useragent, width, height, webgl_vendor, webgl_renderer, cpu_cores, memory_gb,
+                                                  timezone_id, locale, accept_language, fingerprint_seed, profile_id,
+                                                  os_name=os_name, beyond_pc=beyond_pc,
+                                                  webrtc_off=(webrtc_mode == 'Disabled'), languages_in_prefs=languages_in_prefs,
+                                                  geolocation=geolocation)
+                cdp_settings.pop('start_url', None)
+                details['settings'] = dict(cdp_settings)
+                cdp_settings.update(expected_pid=proc.pid, user_data_dir=user_data_dir, open_window=True, start_url=first_page)
+                supervisor = _supervise(where, cdp_settings, active_bridge, local_px_port, bridge_secret)
+                print("[Stealth Engine] CDP supervisor started (native UA / time zone / locale / worker overrides on every tab).", flush=True)
+            except Exception as e:
+                raise LaunchError(f'The part of GhostCore that looks after the browser could not start ({e}).') from e
+        elif port is None:
+            cdp_client.open_window(where, first_page)
+        if supervisor is None:
+            # There is no second engine any more (the old one-shot CDP injector was removed): without the supervisor only the
+            # extension protects this profile.  The extension covers the page, iframes and workers, but the browser's NATIVE
+            # user-agent metadata, time zone and locale are then the real ones.  Say so clearly instead of failing quietly.
+            why = ("it was switched off with GHOSTCORE_CDP_SUPERVISOR=0" if _supervisor_enabled() is False
+                   else "the 'websockets' Python package is not installed (pip install -r requirements.txt)")
+            print(f"[Stealth Engine] WARNING: the CDP supervisor is not running because {why}. "
+                  f"Native time zone / locale / location / user-agent overrides are NOT applied to this profile.", flush=True)
+            notes.append(f"The browser's own time zone, language, location and user agent are NOT covered in this window: the DevTools helper is not running because {why}.")
+
+        pid = proc.pid
+        if wait:
+            try:
+                answer = cdp_client.wait_for_browser(where, proc, user_data_dir)
+            except cdp_client.CdpError as e:
+                raise LaunchError(str(e)) from e
+            pid = answer['pid']
+            details['ws_path'] = answer['ws_path']
+            if supervisor is not None and not supervisor.wait_until_ready(WINDOW_SECONDS):
+                raise LaunchError(f'The browser started, but its window did not open: {supervisor.reason or "no answer"}.')
+        details.update(user_data_dir=user_data_dir, bridge_port=local_px_port if active_bridge is not None else None,
+                       proxy=f'{bridge_type_of(proxy_str)} {px_ip}:{px_port}' if proxy_str else None)
+        return pid, port, active_bridge
+    except Exception:
+        # nothing may stay behind: no window without its protection, no open bridge port, no supervisor waiting for the next browser
+        stop_supervisor(where)
+        if active_bridge is not None:
+            try:
+                active_bridge.stop()
+            except Exception:
+                pass
+        if proc is not None and proc.poll() is None:
+            cdp_client.kill_process_tree(proc.pid)
+        raise
+    finally:
+        if own_port is not None:
+            cdp_client.release_port(own_port)
+
+
+def open_tab(where, url):
+    """One more tab in an open browser (`where`: its private line or its port).  It gets its address once it has its settings, like every tab a person opens."""
+    supervisor = _SUPERVISORS.get(where)
+    if supervisor is not None:
+        supervisor.open_tab(url)
+    else:                                                               # GHOSTCORE_CDP_SUPERVISOR=0
+        cdp_client.open_window(where, url)
+
+
+def _supervise(where, settings, bridge=None, bridge_port=0, bridge_secret=''):
+    """Start the DevTools supervisor for one browser (`where`: its private line or its port)."""
+    from cdp_supervisor import CdpSupervisor
+    settings = dict(settings)
+    if bridge is not None and bridge_secret:
+        # second way to answer the bridge's login (the first is the extension): see CdpSupervisor
+        settings["bridge_auth"] = {"host": "127.0.0.1", "port": int(bridge_port), "username": "ghostcore", "password": bridge_secret}
+        settings["on_auth_ready"] = lambda b=bridge: b.mark_ready("devtools")
+    stop_supervisor(where)
+    supervisor = _SUPERVISORS[where] = CdpSupervisor(where, settings, log=lambda m: print(m, flush=True)).start()
+    return supervisor
+
+
+def _saved_bridge_login(user_data_dir):
+    """(local port, password) the still open browser uses for its proxy bridge, as written at launch, or (None, '')."""
+    try:
+        with open(os.path.join(user_data_dir, 'ghostcore_ext', 'proxy_auth.js'), 'r', encoding='utf-8') as f:
+            m = re.search(r'__GHOST_PROXY_AUTH = (\{.*\});', f.read())
+        login = json.loads(m.group(1))
+        return int(login['port']), str(login['password'])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None, ''
+
+
+def reattach_profile(where, pid, user_data_dir, record, proxy_str='', proxy_user='', proxy_pass='', private_network=False):
+    """GhostCore was restarted while this browser stayed open: give it back what ended with the old GhostCore, the proxy connection (same local
+    port and password) and the DevTools overrides (time zone, location, user agent ...).  `where`: the browser's private line or its port.  `record` is what the launch
+    wrote down (cdp_client.read_runtime_marker).  Returns (bridge or None, notes for the person)."""
+    notes, bridge, secret, bridge_port = [], None, '', record.get('bridge_port')
+    if record.get('proxy') or proxy_str:
+        host, px_port = split_host_port(proxy_str.split('://', 1)[-1]) if proxy_str else ('', None)
+        same = bool(proxy_str) and record.get('proxy') == f'{bridge_type_of(proxy_str)} {host}:{px_port}'
+        saved_port, secret = _saved_bridge_login(user_data_dir)
+        if not same or not bridge_port:
+            notes.append('This window lost its proxy connection when GhostCore was restarted (it cannot load pages). Stop the profile and start it again.')
+        elif secret and saved_port != bridge_port:
+            notes.append('The proxy connection of this window could not be restored. Stop the profile and start it again.')
+        else:
+            try:
+                from proxy_bridge import ProxyBridge
+                bridge = ProxyBridge(bridge_type_of(proxy_str), host, px_port, proxy_user, proxy_pass, secret, local_port=bridge_port, private_network=private_network)
+                bridge.start()
+                bridge.mark_ready('extension')               # it has been logged in before; nothing has to wait for it
+            except OSError as e:
+                bridge = None
+                notes.append(f'The proxy connection of this window could not be restored ({e.strerror or e}). Stop the profile and start it again.')
+    settings = record.get('settings')
+    if isinstance(settings, dict) and _supervisor_enabled(where if isinstance(where, int) else None):
+        _supervise(where, dict(settings, expected_pid=pid, user_data_dir=user_data_dir), bridge, bridge_port or 0, secret)
+    else:
+        notes.append("This window was open while GhostCore was restarted and lost its time zone, language and location overrides. Stop the profile and start it again.")
+    return bridge, notes
+
 
 if __name__ == '__main__':
     # Developer shortcut: python stealth_engine.py  -> launch one throw-away Windows profile
@@ -1116,7 +1238,6 @@ if __name__ == '__main__':
         height=1080,
         useragent=sanitize_user_agent(""),
         proxy_str="",
-        port=9231,
         url="about:blank",
         webgl_vendor="Google Inc. (NVIDIA)",
         webgl_renderer="ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002503) Direct3D11 vs_5_0 ps_5_0, D3D11)",

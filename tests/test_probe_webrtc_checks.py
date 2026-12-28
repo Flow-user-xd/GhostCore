@@ -6,13 +6,40 @@ The scanner (a "Browser Fingerprint Checker") showed, in the same Chrome version
 Neither could be told apart from "the engine is built that way" without comparing against the untouched engine on the same PC, which is
 what the probe does.  These tests check the judging code with made-up reports (the browser side runs on the user's PC).
 """
+import contextlib
+import io
 import os
 import sys
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(ROOT, 'tests', 'mismatch_probe'))
-import check  # noqa: E402
+sys.path[:0] = [ROOT, os.path.join(ROOT, 'tests', 'mismatch_probe')]
+import check_rules as check  # noqa: E402
+
+
+def run_the_probe(*switches):
+    """run_probe.py with these switches and browsers that are not opened: (what the profile is started with, what the page is asked, what the judge expects)."""
+    import host_info
+    import profile_check
+    import run_probe
+    seen, page = {}, {'main': {'cores': 8, 'mem': 16}}
+
+    def profile(arguments, place, engine, **asked):
+        seen.update(arguments=arguments, asked=asked)
+        return dict(page)
+
+    def judge(native, ghost, expected):
+        seen['expected'] = expected
+        return []
+    with mock.patch.object(sys, 'argv', ['run_probe.py', '--chromium', sys.executable, *switches]), mock.patch.dict(os.environ), mock.patch.object(check, 'evaluate', judge), \
+            mock.patch.multiple(profile_check, open_untouched=lambda engine, **asked: dict(page), open_profile=profile), mock.patch.object(host_info, 'refresh', lambda engine: {'source': 'system'}), \
+            mock.patch.multiple(run_probe, run_starts=lambda c: [], run_leaks=lambda c: []), contextlib.redirect_stdout(io.StringIO()):
+        try:
+            run_probe.main()
+        except SystemExit:
+            pass
+    return seen['arguments'], seen['asked'], seen['expected']
 
 
 class _Exp(dict):
@@ -97,11 +124,10 @@ class ProbeFollowsTheProfilesMode(unittest.TestCase):
         self.assertEqual(_status(_judge(self.DISABLED, GOOD, 'Chrome'), 'can be constructed'), 'FAIL')
 
     def test_the_launcher_of_the_probe_passes_the_mode_to_the_profile_and_to_the_judge(self):
-        with open(os.path.join(ROOT, 'tests', 'mismatch_probe', 'run_probe.py'), encoding='utf-8') as f:
-            src = f.read()
-        self.assertIn("'--webrtc'", src)
-        self.assertIn('webrtc=%(webrtc)r', src)
-        self.assertIn("webrtc=PROFILE['webrtc']", src)
+        for mode in ('Engine', 'Chrome', 'Disabled'):
+            arguments, _asked, expected = run_the_probe('--webrtc', mode)
+            self.assertEqual((arguments['webrtc'], expected['webrtc']), (mode, mode))
+        self.assertEqual(run_the_probe()[0]['webrtc'], 'Engine')
 
 
 def _rows(ghost_webrtc, mode='Chrome', fragment='no raw local address'):
@@ -142,7 +168,7 @@ class ProbeChecksThePublicIpOnlyMode(unittest.TestCase):
             self.assertEqual([st for st, _ in _rows({'kinds': {'host/ipv4-private': 1}, 'stunKinds': {}}, mode, 'public address')], [])
 
     def test_the_probe_page_records_kinds_and_never_the_address(self):
-        with open(os.path.join(ROOT, 'tests', 'mismatch_probe', 'probe.js'), encoding='utf-8') as f:
+        with open(os.path.join(ROOT, 'check_page', 'probe.js'), encoding='utf-8') as f:
             src = f.read()
         self.assertIn('const kinds = {}; for (const x of c)', src)
         self.assertIn('kinds[k] = (kinds[k] || 0) + 1', src)
@@ -150,19 +176,17 @@ class ProbeChecksThePublicIpOnlyMode(unittest.TestCase):
         self.assertNotIn('candidateText', src)
 
     def test_stun_is_only_contacted_when_the_launcher_asks_for_it(self):
-        with open(os.path.join(ROOT, 'tests', 'mismatch_probe', 'probe.js'), encoding='utf-8') as f:
+        with open(os.path.join(ROOT, 'check_page', 'probe.js'), encoding='utf-8') as f:
             src = f.read()
         self.assertEqual(src.count('stun:'), 1)
-        self.assertLess(src.index("location.search.indexOf('stun=1')"), src.index('stun:'))
-        with open(os.path.join(ROOT, 'tests', 'mismatch_probe', 'run_probe.py'), encoding='utf-8') as f:
-            runner = f.read()
-        self.assertIn("'--stun'", runner)
-        self.assertIn("'?stun=1' if STUN['on'] else ''", runner)
+        self.assertLess(src.index("asked.get('stun') === '1'"), src.index('stun:'))
+        self.assertEqual(run_the_probe()[1], {})
+        self.assertEqual(run_the_probe('--stun')[1], {'stun': 1})
 
 
 class ProbePageCollectsThem(unittest.TestCase):
     def test_probe_js_reports_both_sections_without_contacting_a_stun_server(self):
-        with open(os.path.join(ROOT, 'tests', 'mismatch_probe', 'probe.js'), encoding='utf-8') as f:
+        with open(os.path.join(ROOT, 'check_page', 'probe.js'), encoding='utf-8') as f:
             src = f.read()
         self.assertIn('out.webrtc = await TA(', src)
         self.assertIn('out.windowNames = T(', src)
@@ -250,7 +274,7 @@ class ProbeJudgesTheRemovedWebRtcFamily(unittest.TestCase):
         self.assertEqual(_rows17(_report(True, OFF_COUNTS), self.NATIVE, 'Disabled', 'hold the same WebRTC names'), [])
 
     def test_the_probe_page_counts_the_names_in_every_kind_of_context(self):
-        with open(os.path.join(ROOT, 'tests', 'mismatch_probe', 'probe.js'), encoding='utf-8') as f:
+        with open(os.path.join(ROOT, 'check_page', 'probe.js'), encoding='utf-8') as f:
             src = f.read()
         # ident() (page, same-origin iframes, popup), the two script frames that post their own answer, and the worker id()
         self.assertEqual(src.count('rtcNames'), 4)

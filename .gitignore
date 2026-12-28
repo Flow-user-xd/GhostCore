@@ -1,5 +1,7 @@
-# Large binaries and portable browser core
+# Large binaries and portable browser core (also the one before, and a download that was cut off)
 browser_core/
+browser_core_*/
+chromium_portable.zip*
 extract_tmp/
 
 # Python cache & virtual environments
@@ -26,6 +28,8 @@ profiles.json
 profiles.json.*
 proxies.json
 proxies.json.*
+# one copy a day of the two files above
+backups/
 *.tmp
 *.corrupt-*
 *.bak.*
@@ -52,5 +56,11 @@ desktop.ini
 
 # Files moved aside by tools/retire_dead_files.py
 _retired/
+
+# How much traffic each profile and proxy used, the last address of every profile; the settings of the dashboard
+/activity.json*
+/settings.json*
+
+# What this PC's real browser reports (screen, graphics card, ...)
 host_snapshot.json
-host_snapshot.json.tmp
+host_snapshot.json.*

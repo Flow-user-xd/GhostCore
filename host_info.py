@@ -6,7 +6,8 @@ and its Client-Hints platform version (19.0.0 on Windows 11 24H2, 10.0.0 on Wind
 
 The browser is the only reliable source for those (it applies Chrome's own rounding), so GhostCore opens the bundled Chromium once,
 untouched, for about three seconds, reads them, and stores them in host_snapshot.json next to the program.  The snapshot is taken
-again when the Chromium version or the Windows build changes, and on request (POST /api/host/refresh, or delete the file).
+again when the Chromium version, the Windows build or the main screen (size, Windows scale) changes, and on request (POST /api/host/refresh,
+or delete the file).
 If the browser cannot be started, the values come from the operating system instead (threads, memory, Windows build) and the
 fields only the browser knows (screen, scale, platformVersion) stay empty, so the rules that need them are skipped.
 
@@ -18,6 +19,8 @@ import logging
 import os
 import platform
 import shutil
+import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -87,6 +90,19 @@ def _windows_name():
         return None
 
 
+def desktop_key():
+    """The main screen as Windows sees it right now, as a short text that changes with its size or the Windows scale ('' when unknown).
+    Costs nothing, so it can be asked at every start of a profile."""
+    if os.name != 'nt':
+        return ''
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        return '%dx%d at %d' % (user32.GetSystemMetrics(0), user32.GetSystemMetrics(1), user32.GetDpiForSystem())
+    except Exception:
+        return ''
+
+
 def system_values():
     mem = _physical_memory_gb()
     return {
@@ -152,9 +168,21 @@ def _chrome_key(chrome_path):
             return ''
 
 
+class PageServer(ThreadingHTTPServer):
+    """Shows a page of ours to a browser on this PC, on a port of its own.  On Windows Python's usual setting would let any other program share that port."""
+    daemon_threads = True
+    allow_reuse_address = not hasattr(socket, 'SO_EXCLUSIVEADDRUSE')
+
+    def server_bind(self):
+        if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        socketserver.TCPServer.server_bind(self)                              # (HTTPServer's own version also asks DNS for this PC's name, which can take seconds)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def _run_browser(chrome_path, timeout=30):
     """Open the untouched browser on a local page, return the dict the page posted (or None)."""
-    srv = ThreadingHTTPServer(('127.0.0.1', 0), _Handler)
+    srv = PageServer(('127.0.0.1', 0), _Handler)
     srv.result = None
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     tmp = tempfile.mkdtemp(prefix='gc_host_')
@@ -166,7 +194,8 @@ def _run_browser(chrome_path, timeout=30):
     args.append('http://127.0.0.1:%d/' % srv.server_address[1])
     proc = None
     try:
-        proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith('GHOSTCORE_')}       # (the access token can be in there)
+        proc = subprocess.Popen(args, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         t0 = time.time()
         while time.time() - t0 < timeout and srv.result is None:
             if proc.poll() is not None and srv.result is None:
@@ -212,6 +241,7 @@ def _from_browser(raw, chrome_key):
         'platformVersion': pv,
         'gpu': {'webgl': raw.get('gl'), 'webgpu': raw.get('webgpu')},
         'chrome': chrome_key,
+        'desktop': desktop_key(),
         'capturedAt': time.strftime('%Y-%m-%d %H:%M:%S'),
     })
     if isinstance(out['deviceMemory'], float) and out['deviceMemory'].is_integer():
@@ -222,13 +252,18 @@ def _from_browser(raw, chrome_key):
 # ---------------------------------------------------------------------------------------------------------------------
 # cache
 # ---------------------------------------------------------------------------------------------------------------------
+def _same_desktop(stored):
+    now = desktop_key()
+    return not now or stored == now
+
+
 def _read_file(chrome_key):
     try:
         with open(SNAPSHOT_FILE, 'r', encoding='utf-8') as f:
             doc = json.load(f)
         if doc.get('version') != SNAPSHOT_VERSION:
             return None
-        if doc.get('chrome') != chrome_key or doc.get('windowsBuild') != platform.version():
+        if doc.get('chrome') != chrome_key or doc.get('windowsBuild') != platform.version() or not _same_desktop(doc.get('desktop')):
             return None
         h = doc.get('host')
         return h if isinstance(h, dict) and h.get('threads') else None
@@ -240,7 +275,7 @@ def _write_file(host, chrome_key):
     try:
         tmp = SNAPSHOT_FILE + '.tmp'
         with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump({'version': SNAPSHOT_VERSION, 'chrome': chrome_key, 'windowsBuild': platform.version(), 'host': host}, f, indent=1)
+            json.dump({'version': SNAPSHOT_VERSION, 'chrome': chrome_key, 'windowsBuild': platform.version(), 'desktop': desktop_key(), 'host': host}, f, indent=1)
         os.replace(tmp, SNAPSHOT_FILE)
     except Exception as e:
         logger.warning('[Host] could not store %s: %s', SNAPSHOT_FILE, e)
@@ -272,7 +307,7 @@ def current(chrome_path=None, wait=0.0):
     system values.  Never raises."""
     global _cache
     with _lock:
-        if _cache is not None and _cache.get('source') == 'browser':
+        if _cache is not None and _cache.get('source') == 'browser' and _same_desktop(_cache.get('desktop')):
             return dict(_cache)
     key = _chrome_key(chrome_path) if chrome_path else ''
     h = _read_file(key) if chrome_path else None
@@ -284,7 +319,7 @@ def current(chrome_path=None, wait=0.0):
             h = None
     if h:
         with _lock:
-            _cache = h
+            _cache = dict(h, desktop=desktop_key())
         return dict(h)
     t = _inflight
     if t is not None and wait > 0:
@@ -305,7 +340,7 @@ def refresh(chrome_path):
 
 
 def start_background(chrome_path):
-    """At server start: when there is no valid snapshot, take one in the background."""
+    """At server start and before a profile starts: when there is no valid snapshot (or the main screen is another one now), take one in the background."""
     global _inflight, _cache
     if os.environ.get('GHOSTCORE_HOST_SNAPSHOT', '1') == '0' or not chrome_path or not os.path.exists(chrome_path):
         return None
@@ -313,7 +348,7 @@ def start_background(chrome_path):
     h = _read_file(key)
     if h:
         with _lock:
-            _cache = h
+            _cache = dict(h, desktop=desktop_key())
         return None
 
     def work():

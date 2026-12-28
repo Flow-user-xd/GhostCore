@@ -18,9 +18,7 @@ sys.path.insert(0, ROOT)
 import host_info  # noqa: E402
 import profile_rules as pr  # noqa: E402
 
-COPY = ['server.py', 'secure_store.py', 'client_hints.py', 'gpu_strings.py', 'os_support.py', 'stealth_engine.py', 'cdp_supervisor.py',
-        'proxy_bridge.py', 'store.py', 'cdp_client.py', 'cookie_ops.py', 'geo_lookup.py', 'host_info.py', 'profile_rules.py',
-        'index.html', 'index.css', 'app.js', 'boot.js', 'matrix_bg.js', 'rabbit.js', 'favicon.ico']
+COPY = sorted(n for n in os.listdir(ROOT) if n.endswith('.py')) + ['index.html', 'index.css', 'app.js', 'boot.js', 'matrix_bg.js', 'rabbit.js', 'favicon.ico']
 TOKEN = 'unit-test-token-0123456789abcdef0123456789'
 HOST_RAW = {'threads': 12, 'deviceMemory': 16, 'screen': [1920, 1080], 'avail': [1920, 1032], 'dpr': 1,
             'uad': {'platformVersion': '19.0.0'}, 'uadPlatform': 'Windows'}
@@ -60,7 +58,7 @@ class ServerProfileRuleTests(unittest.TestCase):
         host_info._write_file(host_info._from_browser(HOST_RAW, key), key)
         host_info.SNAPSHOT_FILE = old
         cls.port = free_port()
-        env = dict(os.environ, HOME=cls.tmp, USERPROFILE=cls.tmp, GHOSTCORE_PORT=str(cls.port), GHOSTCORE_GEO_LOOKUP='0', GHOSTCORE_API_TOKEN=TOKEN,
+        env = dict(os.environ, HOME=cls.tmp, USERPROFILE=cls.tmp, GHOSTCORE_PORT=str(cls.port), GHOSTCORE_GEO_LOOKUP='0', GHOSTCORE_ENGINE_CHECK='0', GHOSTCORE_API_TOKEN=TOKEN,
                    GHOSTCORE_HOST_SNAPSHOT_FILE=snap, GHOSTCORE_HOST_SNAPSHOT='0', PYTHONIOENCODING='utf-8')
         env.pop('GHOSTCORE_HOST_LIMITS', None)
         cls.proc = subprocess.Popen([sys.executable, 'server.py', '--no-browser'], cwd=cls.app, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

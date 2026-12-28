@@ -1,0 +1,2 @@
+# Windows' command interpreter can miss jump labels in a file with Unix line endings.
+*.bat text eol=crlf

@@ -21,29 +21,45 @@ Separate browser profiles with their own fingerprint, proxy, cookies and storage
 
 ## What it does
 
-- **Profiles** — each profile is its own Chromium user-data folder with its own fingerprint seed, hardware preset, screen, language,
-  time zone, proxy, cookies and local storage. Quick-random, bulk create (1–20) and clone.
-- **Fingerprint control** — user agent and Client Hints, platform, CPU cores, device memory, screen, languages, time zone and locale,
-  WebGL vendor/renderer, canvas / audio / font-metric noise, WebRTC mode (engine default / public IP only, WebRTC works through the public address and no local address is shown / off: the whole WebRTC API is removed, names included; a proxied profile never lets UDP skip the proxy), plugins, battery, and more.
-- **Proxy pool** — HTTP / SOCKS5, protocol auto-detection, latency checks, geo lookup to match time zone and language. SOCKS5 and
-  authenticated proxies run through a local bridge so the browser never needs the credentials.
-- **Cookie manager** — import / export (JSON or text cookie files) straight into a profile's cookie database.
-- **Backup / restore** of profile definitions, **CLI export** of launch commands (CMD, PowerShell, Bash).
-- **Location and language** — with a proxy, both follow the proxy's exit address at every launch ("Match to the proxy automatically"). Switch that off to type your own coordinates and languages; the time zone keeps following the proxy.
-  A profile with a proxy and no known position answers "location unavailable", never this PC's real position. Websites still have to ask for permission.
-- **Self-audit** — `tests/fp_audit` loads a profile in a real Chromium and checks what a website can observe (below).
+- **Profiles.** Each profile is its own Chromium user-data folder with its own fingerprint, hardware preset, screen, language, time zone, proxy, cookies and local
+  storage. Quick-random, bulk create (1 to 20), clone, start page, and a delete that can also erase what the browser stored.
+- **Fingerprint control.** User agent and Client Hints, CPU cores, device memory, screen, languages, time zone and locale, WebGL / WebGPU names, canvas and audio noise,
+  battery, location, and a WebRTC mode (engine default / public IP only: WebRTC works through the public address and no local address is shown / off: the whole WebRTC
+  API is removed, names included). A proxied profile never lets WebRTC go around the proxy.
+- **Proxy pool.** HTTP, HTTPS, SOCKS5 and SOCKS4. Paste them in any common notation (`ip:port:user:pass`, `user:pass@host:port`, `socks5://...`, IPv6 in brackets). A test logs in,
+  opens a connection through the proxy, finds the real type and shows the address websites see. When a proxy does not work the dashboard says why (wrong login, expired plan, not reachable ...).
+  All proxies run through a local bridge, so the browser never gets the login.
+- **Traffic counter.** What goes through each profile and each proxy is counted, per month and in all (many proxies are paid by the gigabyte). The browser cache is kept between starts, which saves
+  traffic; a switch in the profile empties it at every start instead.
+- **Address watch.** GhostCore remembers where each profile came out the last time and says so when the country or a formerly steady address is another one, or when two profiles come out at the same
+  address. If you want, a start in another country waits for your yes (Settings).
+- **Kill switch** (Settings). A rule in the Windows Firewall that lets GhostCore's browser talk to this PC only: a profile with a proxy reaches the internet through GhostCore and its proxy or not at
+  all, and Windows itself sees to that. GhostCore tries it out, and says so when the rule is missing or has no effect. Profiles without a proxy keep working.
+- **No open door on this PC.** GhostCore talks to its browsers over a private line, so other programs cannot read the cookies of an open profile through a DevTools port. A profile that Playwright or
+  Puppeteer is to drive gets an "automation port" on request. Websites in a profile cannot get at programs on this PC or devices in your network.
+- **Check this profile** (the three dots at a profile, or its summary). GhostCore opens the profile once and compares it with an ordinary browser on this PC: about 130 checks (145 with a proxy) in plain words, what is
+  wrong first, with what to do about it. The profile starts in an empty folder, so its cookies, logins and tabs are not touched, and no website is opened.
+- **Copy a report** for whoever helps you: versions, this PC, the last check, the last warnings. Proxy logins, addresses, names and codes are taken out, and you see the text before you copy it.
+- **Cookies.** Import and export (JSON or cookies.txt) through the browser itself. A stopped profile is read by a hidden browser that has no way to the network.
+- **Backup and restore** of profiles and proxies: without proxy passwords, or with them and encrypted with a password you choose. A restore adds what is missing, sets known profiles
+  back, or replaces everything; nothing happens before you have chosen. Besides that, GhostCore keeps one copy a day of both lists for two weeks in `backups/`.
+- **Command line export** of a profile (.bat file, Command Prompt, PowerShell), with a note on what is missing when a profile is started that way.
+- **Location and language.** With a proxy, both follow the proxy's exit address at every launch ("Match to the proxy automatically"). Switch that off to type your own coordinates and
+  languages; the time zone keeps following the proxy. A profile with a proxy and no known position answers "location unavailable", never this PC's real position. Websites still have to ask.
+- **Browser engine** install, change and *go back to the one before* from the dashboard, and a notice when there is a newer one, with a button that installs it.
 
 ## How the protection is layered
 
 | Layer | What it does | Why it matters |
 | --- | --- | --- |
-| **1. Native DevTools layer** (`cdp_supervisor.py`) | Keeps one DevTools connection per running profile and applies user agent + Client Hints, platform, languages / `Accept-Language`, time zone, locale, CPU cores and screen **natively** to every tab, cross-process iframe and every dedicated / shared / service worker *before its first script runs*. | Values come from the browser itself, so `Date`, `Intl`, CSS media queries, workers and HTTP headers all agree. No JavaScript patching to detect. It never calls `Runtime.enable`. |
-| **2. Extension layer** (`ghostcore_extension/`) | Canvas, audio, WebGL strings, font metrics, WebRTC, plugins, … Hooks are installed so they look native: same function names, lengths and descriptor flags, `[native code]` strings, original brand checks ("Illegal invocation"), scrubbed stack traces. Wherever the browser already reports the right value natively, **no hook is installed at all**. | Fewer hooks means fewer traces. What remains is mirrored inside workers so page and worker agree. |
-| **3. Network layer** (`proxy_bridge.py`) | Per-profile proxy with credentials kept out of the browser command line; headers match the profile. | The IP, `Accept-Language`, time zone and WebRTC story is consistent. |
+| **1. Native DevTools layer** (`cdp_supervisor.py`) | Keeps one DevTools connection per running profile, over a private line without an open port (`cdp_pipe.py`), and sets user agent + Client Hints, languages, time zone, locale, location, CPU cores and screen **natively** in every tab, cross-process iframe and worker *before its first script runs*. It only ever talks to the browser it was started for (process id and the browser's own random id are checked). | Values come from the browser itself, so `Date`, `Intl`, CSS media queries, workers and HTTP headers agree and there is no JavaScript patch to detect. It never calls `Runtime.enable`. |
+| **2. Extension layer** (`ghostcore_extension/`) | What DevTools cannot set: canvas and audio noise, WebGL / WebGPU names, battery state, device memory, WebRTC mode, available screen area. The replaced functions look native because the engine itself prints them that way (see `METHOD` in `inject.js`), in `toString`, in other frames and in error messages; names, lengths, flags, own keys and errors are compared with an untouched browser by a test. Wherever the browser already reports the right value natively, **no function is replaced at all**. | Fewer replaced functions means fewer traces. Workers run the same lines as pages, so the two cannot drift apart. |
+| **3. Network layer** (`proxy_bridge.py`) | One local bridge per profile that speaks to the real proxy. It logs in there, needs a login itself, and never connects to a website directly: when the proxy fails, the request fails. Names are looked up by the proxy only, never by this PC. The kill switch (`firewall.py`) puts a rule of Windows on top. | The IP, `Accept-Language`, time zone and WebRTC story is consistent, and nothing goes out from your own address. |
 
-If `websockets` is not installed (or `GHOSTCORE_CDP_SUPERVISOR=0`), only layer 2 runs. That is a **weaker fallback**: `Date` strings
-and workers loaded from a URL then show the machine's real time zone / hardware, and GhostCore logs a warning saying so.
-`pip install -r requirements.txt` keeps layer 1 on. (There is no second injector any more.)
+With `GHOSTCORE_CDP_SUPERVISOR=0` only layer 2 runs. That is a **weaker fallback**: `Date` strings and workers loaded from a URL then show the machine's real time zone / hardware. The same goes for a
+profile with an automation port when the package `websockets` is missing (`start.bat` installs it). The dashboard shows a note at the profile when this is the case.
+
+Incognito windows are switched off inside profiles: the browser loads no extension into them, so pages there would see this PC's own graphics card and canvas.
 
 ## Quick start (Windows)
 
@@ -53,10 +69,13 @@ cd GhostCore
 start.bat
 ```
 
-`start.bat` checks for Python 3 (and offers to install it), installs `requirements.txt`, offers to download a portable
-Ungoogled Chromium (you pick one of the latest versions; the download is checked against its published SHA-256), and opens the
-dashboard with a private link (`http://localhost:3000/?gc_token=...`, also printed in the window). If you close the tab, use that link
-again; the token lives in `ghostcore.token` next to `server.py`.
+`start.bat` looks for Python 3.10 or newer (and offers to install it), installs the one package in `requirements.txt` when it is missing, offers to install the portable Ungoogled
+Chromium (you pick a version; the download is checked against its published SHA-256) and starts the server. **The dashboard then opens in your browser by itself, already unlocked.**
+
+Start it normally, not with "Run as administrator": then the browser cannot be given a private line, and GhostCore tells you so at the profile.
+
+The address it opens contains a code that works once. Your browser gets a session of its own, which ends after a week without use. If the dashboard is locked, just start GhostCore again:
+a second start does not disturb the running one, it only opens the dashboard. (Or paste the text of the file `ghostcore.token` into the lock page.)
 
 Manual start:
 
@@ -68,21 +87,20 @@ python server.py
 
 ## Measured results and honest limits
 
-`tests/fp_audit/run.py` starts a real Chromium the same way GhostCore does, opens a page that behaves like a fingerprinting script, and
-checks **about 68 things** (the list grows whenever a new leak is found): configured values appear everywhere; main page, same-origin / `about:blank` / `srcdoc` / sandboxed iframes, dedicated,
-blob, shared and service workers all agree; time zone and locale are consistent in `Date`, `Intl` and `toLocaleString`; HTTP headers match
-`navigator`; canvas and audio output is stable between runs; flat-colour canvases are untouched; and — the part that matters most for
-anti-detection — **every patched API is compared with an untouched Chromium** (function name, length, property descriptor flags, own keys,
-`Function.prototype.toString`, error messages, error stack frames, brand checks).
+`tests/fp_audit/run.py` starts a real Chromium the same way GhostCore does, opens a page that behaves like a fingerprinting script, and checks **67 things** (the list grows whenever a
+new leak is found): configured values appear everywhere; main page, same-origin / `about:blank` / `srcdoc` / sandboxed iframes, dedicated, blob, shared and service workers all agree; time
+zone and locale are consistent in `Date`, `Intl` and `toLocaleString`; HTTP headers match `navigator`; canvas and audio output is stable between runs; flat-colour canvases are untouched.
+`tests/test_native_look.py` does the part that matters most for anti-detection: **every function and getter of about 30 interfaces is compared with an untouched Chromium** (name, length,
+property flags, own keys, `toString` from the page and from another frame, error messages, error stacks, brand checks), on secure and on plain http pages.
 
 ```bash
 pip install playwright websockets && python -m playwright install chromium
 python tests/fp_audit/run.py                    # both bundled profiles, exit code 1 on any failure
-python tests/fp_audit/run.py --no-cdp           # see what the extension-only fallback leaks (10 of the 68 checks fail without layer 1)
+python tests/fp_audit/run.py --no-cdp           # see what the extension-only fallback leaks
 ```
 
-Last measured (Chromium 153, Linux, software GL): **0 failures on the bundled Windows/Asia-Kolkata profile and on the Windows/America-New_York
-profile.** The audit is a regression test for *the tampering traces we know how to look for*; passing it is necessary, not sufficient.
+Last measured (Chromium 158, Linux, software GL): **0 failures on the bundled Windows/Asia-Kolkata profile and on the Windows/America-New_York profile.** The audit is a regression
+test for *the tampering traces we know how to look for*; passing it is necessary, not sufficient.
 
 What GhostCore **cannot** do (and what it does not claim):
 
@@ -96,41 +114,53 @@ What GhostCore **cannot** do (and what it does not claim):
   canvas / audio / user-agent differ), and a claimed GPU that differs a lot from your real one (an RTX 4090 on a laptop with Intel graphics)
   can be exposed through WebGL limits or WebGPU limits. Pick a claimed GPU of the same vendor family as your real one when that matters.
   Profiles saved by older versions with a macOS / Linux / mobile claim are converted to Windows 11 when they load (logged once).
-- **Canvas / audio noise is deterministic per profile.** That stops cross-profile linking by hash, but a site that compares a canvas against a
-  server-side reference render can still notice noise. The noise depends only on a pixel's position, so the same pixel is changed the same
-  way by `getImageData` (any region), `toDataURL`, `toBlob`, WebGL `readPixels`, attached or detached canvases, and inside workers. It is skipped
-  on flat content (flat fills, QR codes, a cleared WebGL colour) and on reads of fewer than 64 pixels (colour pickers and hit-testing need exact
-  values) — so a page that reads a canvas pixel by pixel gets the real values for those reads and can notice that they disagree with a
-  whole-canvas read (the probe measures how often).
-- **A tab opened by another program with a URL already in it** can run its first script a few milliseconds before the native overrides land
-  (the extension covers most fields in that window). In our tests, tabs the user opens and then navigates, and pop-ups opened from a page inside the profile, are configured before their first script.
-- **Service workers are not held back by Chromium.** Dedicated and shared workers are paused until GhostCore has configured them, so even their first
-  statement sees the profile's values (the audit checks this). Chromium does not reliably pause service workers, so GhostCore sends all their overrides
-  in a single burst the moment they appear. In our runs that was always in time, but a heavily loaded machine could let a service worker's first few
-  milliseconds run with the real values.
+- **Canvas / audio noise is deterministic per profile.** That stops linking profiles by hash, but a site that compares a canvas against a server-side reference render can still notice
+  noise. The noise is as small as it can be: the last bit of some pixels on soft edges (text, curves), decided only by the pixel's position. So the same pixel is changed the same way by
+  `getImageData` (any part), `toDataURL`, `toBlob`, `drawImage` onto another canvas, WebGL `readPixels`, in frames and in workers, and reading, writing back and reading again gives the
+  same picture. Everything a site can know beforehand stays exact: flat colours, rectangles, QR codes, photos, pixels the page wrote itself, silent audio. Half-transparent pixels that a graphics card and the processor would
+  round differently are left alone, so it does not matter which of the two a page gets its answer from.
+  A few rare ways to read pixels are not covered (WebGL2 pixel buffers, `VideoFrame.copyTo`, WebGPU buffers).
+- **A tab opened by another program with an address already in it** (possible only in a profile with an automation port) is not held back by Chromium. GhostCore configures it within a few milliseconds; in our test 40 of 40 such tabs had the
+  profile's values in their first script, and 33 of 36 when 12 were opened at the same moment on a small machine. Tabs the user opens and links or pop-ups inside the profile are held until they are configured.
+- **The very first statement of a service worker.** Dedicated and shared workers are paused until GhostCore has configured them, so even their first statement sees the profile's values (the audit
+  checks this). A new service worker is paused too, but answers nothing before it runs. GhostCore therefore lets it go and configures it right after, in one burst: whatever it does when a page
+  asks it something sees the profile, but code at the very top of its script can still read this PC's own core count and time zone. The audit lists this as a note.
 - **IP quality, behaviour, TLS / HTTP2 fingerprints and account history are outside the browser's control.** Residential vs. data-centre proxies
   and human-like behaviour decide a lot. The TLS fingerprint is real Chromium's (good), but it belongs to the Chromium *build* you installed; GhostCore
   keeps the user-agent major version in sync with it.
 - **Not tested against commercial bot-management products.** Public test pages (CreepJS, BrowserScan, Pixelscan, …) are a convenience
-  (`test_fingerprint.py`), not proof; their scores change and some are themselves heuristic.
+  (`test_fingerprint.bat`), not proof; their scores change and some are themselves heuristic.
+
+### Check a profile on your own PC
+
+The audits run on a test machine with test profiles. **"Check this profile"** (the three dots at a profile) does it with *your* profile on *your* PC, where the real graphics card, fonts and scrollbars are:
+
+1. This PC's own browser engine, with nothing of GhostCore in it, opens a test page that reads what fingerprint scripts read. Its answers are kept for ten minutes.
+2. The profile opens the same page, started like always, but in an empty folder and without your own extensions.
+3. A profile with a proxy talks to a stand-in inside GhostCore instead of its proxy. The stand-in is every website at once; it sees what would have reached the proxy, while the browser's own log and Windows' list of
+   connections show whether anything went another way. Your real proxy is only asked where it comes out, as at every start.
+4. The answers are compared, in nine groups. What is wrong is looked at a second time, because a busy PC is not the profile's fault. A list "Chosen by you" names what a website can notice because the profile is set up that way
+   (no proxy, WebRTC off, more threads than the PC has, a typed language that is unusual for the proxy's country ...).
+
+It takes about half a minute (twice as long when something is wrong, because it looks again), and browser windows open and close by themselves meanwhile. All pages come from this PC. The check cannot tell how a website judges the address of a proxy, or what you do there.
 
 ### The mismatch probe
 
-`tests/mismatch_probe/run_probe.py` asks a different question from the audit above: *does the profile contradict itself, or the real
+`tests/mismatch_probe/run_probe.py` is the same comparison for the command line, with a profile of its own, and asks a different question from the audit above: *does the profile contradict itself, or the real
 machine's browser, anywhere a website can look?* It opens one page in an untouched browser and in a GhostCore profile (Berlin, German, claimed
-RTX 4070) and judges about 70 things: identity in iframes, popups, workers, shared and service workers; `Sec-CH-UA` header versus
-`navigator.userAgentData`; canvas, audio and WebGL read back consistently while still differing from the real machine; GPU limits, text metrics,
-scrollbars and fonts staying real; WebGL and WebGPU naming the same GPU. **Run it on your Windows PC — only there do the real GPU, fonts and
+RTX 4070) and judges about 150 things: identity in iframes, popups, new tabs, workers, shared and service workers; `Sec-CH-UA` header versus
+`navigator.userAgentData`, order of the request headers; canvas, audio and WebGL read back consistently while still differing from the real machine; known pixels staying exact; GPU limits, text metrics,
+scrollbars and fonts staying real; WebGL and WebGPU naming the same GPU; how fast a new tab and a service worker start; whether the second start of a profile is as good as the first; and, with a small proxy of its own, what of a profile reaches that proxy and that nothing gets around it or touches this PC. **Run it on your Windows PC — only there do the real GPU, fonts and
 scrollbars exist:**
 
 ```bash
-python tests\mismatch_probe\run_probe.py                 # uses browser_core\chrome.exe; two windows open for about 15 s each
+python tests\mismatch_probe\run_probe.py                 # uses browser_core\chrome.exe; five windows open one after the other, about a minute and a half in all
 python tests\mismatch_probe\run_probe.py --json report.json
 python tests\mismatch_probe\run_probe.py --webrtc Chrome --stun   # judge a profile whose WebRTC mode is "Public IP only" (stored as Chrome; also: Engine, Disabled); --stun asks Google's public STUN server once
 python tests\mismatch_probe\webrtc_flags.py             # which WebRTC policy switch does this engine honour? (asks Google's public STUN server once; --no-stun skips it)
 ```
 
-Last measured (Chromium 153, Linux, software GL): 73 checks, 0 failures. A failure on Windows is a real finding: send `report.json`.
+A failure on Windows is a real finding: please open an issue with the lines marked `FAIL`.
 
 Found a leak? Please open an issue with the profile, Chromium version and the check that exposes it — that is exactly what the audit is for.
 
@@ -138,28 +168,45 @@ Found a leak? Please open an issue with the profile, Chromium version and the ch
 
 GhostCore holds proxy logins and session cookies, so the dashboard is hardened on purpose:
 
-- **Loopback only.** Listens on `127.0.0.1`. `GHOSTCORE_ALLOW_LAN=1` opts in to other interfaces (not recommended).
-- **Access token.** Every API call and every file needs a random token (`ghostcore.token`, or `GHOSTCORE_API_TOKEN`). Opening the private
-  link swaps it for an `HttpOnly`, `SameSite=Strict` cookie; scripts send `X-GhostCore-Token`. Other programs on the PC cannot drive your
-  profiles through `localhost:3000`. The token is never logged. **Keep `ghostcore.token` private; it is in `.gitignore`.**
-- **Proxy bridge login.** The local bridge refuses callers without a per-launch secret (`407`), which the profile's own extension supplies.
-  Other local programs cannot borrow your proxies through the bridge port. `GHOSTCORE_BRIDGE_AUTH=0` disables this.
-- **Safe storage.** `profiles.json` / `proxies.json` are written atomically with three rolling backups and recovered automatically if damaged.
-- **Cross-site protection.** Requests with a foreign `Host` / `Origin`, or that the browser labels `Sec-Fetch-Site: cross-site`, are refused
-  (blocks DNS rebinding and malicious web pages poking `localhost:3000`). No CORS headers are ever sent.
-- **Strict CSP and security headers**; no inline scripts, no third-party requests — fonts are bundled (SIL OFL, see `assets/fonts`).
-- **Only the dashboard's own files are served** (allow-list); `profiles.json`, `proxies.json`, logs and source files never are.
-- **Input validation**: profile ids, POST sizes, cookie-database paths, batch-file text (no `shell=True` anywhere).
-- **Secrets at rest.** Proxy passwords are sealed with **Windows DPAPI** (bound to your Windows account) and verified by a round-trip before
-  they replace the plain text; anything that cannot be sealed stays readable rather than being lost. This protects files at rest — backups,
-  cloud-sync folders, copied folders, accidental commits. It does **not** protect against malware already running as you.
-- **DevTools port.** The debugging port only accepts connections from the dashboard's own origins (`--remote-allow-origins`), so a web page cannot
-  attach to a running profile. Override with `GHOSTCORE_CDP_ORIGINS`.
-- **Supply chain.** The Chromium download must come from the expected GitHub release URL, match its published SHA-256 (or
-  `GHOSTCORE_CHROMIUM_SHA256`), and pass archive sanity checks; the Python installer's Authenticode signature is verified.
-- **No telemetry.** Network calls GhostCore itself makes: GitHub (Chromium releases) and an HTTPS IP-geolocation lookup for the proxy IPs you
-  add. At launch it is asked through the proxy itself (the exit address); saving a profile and the proxy preview still look up the entry address directly (`GHOSTCORE_GEO_LOOKUP=0` disables every lookup; you then set time zone / locale by hand). Browser-level background traffic (sync, breakpad, domain
-  reliability, pings) is switched off for profiles.
+- **This PC only.** Listens on `127.0.0.1` and `::1`, on a port no other program can share. `GHOSTCORE_ALLOW_LAN=1` opts in to the network: every visitor still has to log in, but
+  everything, also the login, then travels unencrypted (not recommended).
+- **Login.** Every API call and every file needs one. `ghostcore.token` is the master key: scripts send it as `X-GhostCore-Token`. The browser never gets it: GhostCore opens the
+  dashboard with a code that works once and for ten minutes, and the browser receives a signed session (`HttpOnly`, `SameSite=Strict`) that ends after a week without use and cannot be
+  turned back into the token. Neither the token nor a code is ever written to the log. **Keep `ghostcore.token` private; it is in `.gitignore`.** Delete it to end all sessions.
+- **Cross-site protection.** Requests with a foreign `Host` / `Origin`, or that the browser labels `Sec-Fetch-Site: cross-site`, are refused (blocks DNS rebinding and malicious web
+  pages poking `localhost:3000`). No CORS headers are ever sent.
+- **Nothing is lost by a bad request.** Every request is checked completely before anything is stored; one that arrives empty, cut off or in the wrong shape changes nothing. The dashboard sends
+  only the profiles that changed, so two open tabs do not overwrite each other.
+- **Safe storage.** `profiles.json` / `proxies.json` are written atomically with three rolling backups plus one copy a day for two weeks, and are restored automatically if damaged or missing.
+  A file another program holds for a moment is waited for, never replaced by an older state.
+- **Proxy or nothing.** A profile that is set to use a proxy is not started when the address is missing or the bridge cannot be prepared, instead of going out from your own address. The bridge
+  refuses callers without a per-launch secret (`407`), so other local programs cannot borrow your proxies. `GHOSTCORE_BRIDGE_AUTH=0` disables that login. A web page can name a server for calls (WebRTC); that name, too,
+  goes to the proxy and is never looked up by this PC.
+- **No open DevTools port.** GhostCore talks to each browser over a pipe that belongs to the two of them (`cdp_pipe.py`). The browser keeps its end open when GhostCore ends, and the next GhostCore gets the line back.
+  Only a profile whose *automation port* is switched on (or a start with `"automation": true`) has a port; web pages cannot attach to it (`--remote-allow-origins`, override with `GHOSTCORE_CDP_ORIGINS`), but every
+  program on this PC can.
+- **Kill switch.** One outgoing block rule in the Windows Firewall for `browser_core\chrome.exe`: every address except this PC itself. Windows asks for administrator rights each time it is switched; GhostCore itself never runs
+  with them. The rule is looked at before every start of a profile with a proxy and tried out with a real connection once after each start of GhostCore. Profiles without a proxy start from a copy, `chrome_direct.exe`. Names are
+  looked up by a Windows service, which the rule does not cover, but a browser behind a proxy never asks it. If you delete or move GhostCore, switch it off first; a forgotten rule ("GhostCore kill switch") only names a program that
+  is not there any more.
+- **Websites and this PC.** Chromium asks before a website may contact programs on your PC or devices in your network. Behind a local proxy bridge it takes every page for a local one and does not ask; GhostCore corrects that. When the
+  proxy itself runs on this PC or in your network (Tor, a VPN client, an SSH tunnel), addresses like `192.168.x.x` and `localhost` are refused, unless you allow them in the profile. That goes by the address as it is written: a
+  name that leads to a private address is looked up by the proxy, where GhostCore cannot see it.
+- **Strict CSP and security headers**; no inline scripts, no third-party requests — fonts are bundled (SIL OFL, see `assets/fonts`). Only the dashboard's own files are served (allow-list).
+- **Input validation**: profile ids, request sizes, start pages (http / https only), command lines and `.bat` files (no `shell=True` anywhere), extension archives (size limits), and extension folders on
+  other computers (refused: Windows would send your account's password hash there).
+- **Secrets at rest.** Proxy passwords are sealed with **Windows DPAPI** (bound to your Windows account) and verified by a round trip before they replace the plain text; anything that cannot be
+  sealed stays readable rather than being lost. This protects files at rest — backups, cloud-sync folders, copied folders, accidental commits. It does **not** protect against malware already running as you.
+- **Supply chain.** The Chromium download comes from an address GhostCore builds itself from a checked release tag, must match its published SHA-256 (or `GHOSTCORE_CHROMIUM_SHA256`), and is unpacked
+  beside the old engine, which stays available. The Python installer `start.bat` downloads is only started when its digital signature is valid.
+- **Checks and reports.** A check of a profile serves its test pages on `127.0.0.1` while it runs, takes a result only with a key made for that check, never gives the stand-in your proxy's login, and removes its temporary folders. Its
+  result is kept in memory only. "Copy a report" sends nothing: it puts the text on your screen, with every stored name, address, login and code replaced by a word in `[ ]` (`report.py`).
+- **What is remembered.** `activity.json` holds the traffic counters and the last exit address and country of every profile: no websites, no passwords, and only a fingerprint of a proxy's user name.
+  The Settings page can empty both.
+- **No telemetry.** Network calls GhostCore itself makes: GitHub's public list of Chromium releases (when you open the engine window and, while a dashboard is open, at most twice a day: the switch
+  "Tell me when there is a newer browser engine" or `GHOSTCORE_ENGINE_CHECK=0` ends that); an HTTPS IP-geolocation lookup, at launch and in a proxy test asked *through the proxy itself* (the exit address), when a
+  profile is saved about the proxy's own address (`GHOSTCORE_GEO_LOOKUP=0` disables every lookup; you then set time zone / locale by hand); and, while a dashboard is open, a check of your saved proxies every
+  five minutes (`GHOSTCORE_PROXY_CHECK_SECONDS=0` disables it). Browser-level background traffic (sync, breakpad, domain reliability, pings) is switched off for profiles.
 
 See [SECURITY.md](SECURITY.md) to report a vulnerability.
 
@@ -169,19 +216,88 @@ See [SECURITY.md](SECURITY.md) to report a vulnerability.
 | --- | --- | --- |
 | `GHOSTCORE_PORT` | `3000` | Dashboard port. |
 | `GHOSTCORE_ALLOW_LAN` | off | `1` listens on all interfaces. Only on a trusted network. |
+| `GHOSTCORE_ALLOWED_HOSTS` | — | Comma-separated extra `host:port` names the dashboard may be opened under (for example behind your own HTTPS proxy). |
+| `GHOSTCORE_API_TOKEN` | generated | Use this dashboard token instead of the one in `ghostcore.token` (at least 16 characters). |
 | `GHOSTCORE_GEO_LOOKUP` | on | `0` disables IP-geolocation lookups for proxies. |
-| `GHOSTCORE_CDP_SUPERVISOR` | on | `0` disables the native DevTools layer (weaker fallback). |
-| `GHOSTCORE_CDP_ORIGINS` | dashboard origins | Comma-separated origins allowed to use a profile's DevTools port. |
-| `GHOSTCORE_CHROMIUM_SHA256` | — | Expected SHA-256 for a Chromium zip that has no published digest. |
-| `GHOSTCORE_CDP_TRACE` | off | `1` prints which DevTools targets the supervisor configured (debugging). |
-| `GHOSTCORE_API_TOKEN` | generated | Use this dashboard token instead of the one in `ghostcore.token`. |
-| `GHOSTCORE_BRIDGE_AUTH` | on | `0` lets any local program use a profile's proxy bridge (not recommended). |
-| `GHOSTCORE_CHROMIUM_PATH` | — | Use this Chromium executable instead of `browser_core/chrome.exe`. |
-| `GHOSTCORE_BRIDGE_READY_WAIT` | `10` | Seconds the bridge holds a login-less request while the extension starts (`0` = refuse at once). |
 | `GHOSTCORE_GEO_URL` | built-in | Use this URL for the exit-IP lookup (it must answer in the ipwho.is or ipinfo.io format). |
+| `GHOSTCORE_PROXY_CHECK_SECONDS` | `300` | Pause between two checks of the saved proxies while a dashboard is open (at least 60; `0` = never). |
+| `GHOSTCORE_ENGINE_CHECK` | on | `0` never asks GitHub by itself whether there is a newer engine, whatever the Settings page says. |
+| `GHOSTCORE_CDP_SUPERVISOR` | on | `0` disables the native DevTools layer (weaker fallback). |
+| `GHOSTCORE_CDP_ORIGINS` | dashboard origins | Comma-separated origins allowed to use a profile's automation port. |
+| `GHOSTCORE_CDP_TRACE` | off | `1` prints which DevTools targets the supervisor configured (debugging). |
+| `GHOSTCORE_ACCEPT_LANG_PREF` | on | `0` sends the languages through DevTools instead of the browser's own language setting (changes the place of the `Accept-Language` header). |
+| `GHOSTCORE_BRIDGE_AUTH` | on | `0` lets any local program use a profile's proxy bridge (not recommended). |
+| `GHOSTCORE_BRIDGE_READY_WAIT` | `10` | Seconds the bridge holds a login-less request while the extension starts (`0` = refuse at once). |
+| `GHOSTCORE_BRIDGE_DEVTOOLS_GRACE` | `3` | Seconds it goes on waiting for the extension once the DevTools login is ready. |
+| `GHOSTCORE_CHROMIUM_PATH` | — | Use this Chromium executable instead of `browser_core/chrome.exe`. |
+| `GHOSTCORE_CHROMIUM_SHA256` | — | Expected SHA-256 for a Chromium zip that has no published digest. |
 | `GHOSTCORE_HOST_SNAPSHOT` | on | `0` skips the one browser run that reads this PC (threads, memory, screen, Windows build); values then come from the OS. |
-| `GHOSTCORE_HOST_SNAPSHOT_FILE` | `host_snapshot.json` | Where that reading is cached (it is redone when Chromium or Windows is updated). |
+| `GHOSTCORE_HOST_SNAPSHOT_FILE` | `host_snapshot.json` | Where that reading is cached (it is redone when Chromium, Windows or the main screen changed). |
 | `GHOSTCORE_HOST_LIMITS` | on | `0` lets a profile claim more threads / memory / screen than this PC has (a website can then see the difference). |
+
+### The API
+
+The dashboard talks to `server.py` over a small JSON API; scripts can use it too, with the text of `ghostcore.token` in the header `X-GhostCore-Token`. Every answer is JSON; an error is
+`{"success": false, "error": "<a sentence>"}` with status 400, 404, 409, 500 or 503.
+
+```bat
+set /p TOKEN=<ghostcore.token
+curl -H "X-GhostCore-Token: %TOKEN%" http://127.0.0.1:3000/api/profiles/active
+curl -H "X-GhostCore-Token: %TOKEN%" -d "{\"id\": \"prof-1\"}" http://127.0.0.1:3000/api/profiles/launch
+```
+
+| Call | What it does |
+| --- | --- |
+| `GET /api/profiles` | All profiles with their state, the engine's path, the revision number. |
+| `GET /api/profiles/active` | What is running or starting (`"Active"`, or `"Port 9222"` with an automation port), why the last start failed (`ask`: it waits for a yes, `"country"` or `"killswitch"`; send `accept` back as it is), notes about a new or shared address, missing protection or proxy problems. |
+| `POST /api/profiles/launch` `{id, accept, automation}` | Starts a profile in the background. `automation: true` opens a DevTools port for this start and answers with its address (`wsEndpoint`) for Puppeteer / Playwright; without it `port` and `wsEndpoint` are `null`. `accept: ["country"]` is the yes. |
+| `POST /api/profiles/stop` `{id}` | Asks the browser to close (cookies are written), ends it after 10 s. |
+| `POST /api/profiles/update` `{upsert, remove}` | Changes some profiles and leaves the others as they are. |
+| `POST /api/profiles/save` `{profiles, baseRevision}` | Replaces the whole list; refused (409) when somebody else changed it since `baseRevision`. |
+| `POST /api/profiles/delete` `{ids, erase}` | Closes and removes profiles; `erase` also deletes what their browsers stored. |
+| `POST /api/profiles/check` `{id}`, `GET /api/profiles/check`, `POST /api/profiles/check/stop` | Checks one profile in the background; `state` is `none`, `running` (with `steps`), `done` (with `result`: groups, what is wrong, advice), `failed` (with `error`) or `stopped`. One at a time (409). |
+| `GET /api/profiles/leftovers`, `POST /api/profiles/leftovers/erase` `{folders}` | Browser folders no profile uses any more. |
+| `GET /api/profiles/cookies/export?id=`, `POST .../import` `{id, cookies}`, `POST .../clear` `{id}` | Cookies of one profile. |
+| `GET /api/profiles/diagnostics` | Whether the extension, the DevTools layer and the proxy bridge of each open browser are at work. |
+| `GET /api/profile/prepare-cli?id=`, `GET /api/profile/download-launcher?id=` | The command line and the `.bat` file of a profile. |
+| `GET /api/profile/resolve-proxy-geo?ip=` | Place, time zone and languages for an address. |
+| `GET /api/proxies`, `POST /api/proxies/update` `{upsert, remove}`, `POST /api/proxies/save` `{proxies}` | The proxy pool. |
+| `POST /api/proxy/test` `{type, ip, port, username, password}`, `POST /api/proxies/test-all` `{proxies}` | Does it work, what is it really, where does it come out. |
+| `GET /api/proxies/health` | Results of the background check. |
+| `GET /api/activity` | Traffic of profiles and proxies in bytes (`[from the proxy, to the proxy]`, this month and in all) and the last address of every profile. |
+| `POST /api/activity/reset` `{profiles}`, `{proxies}`, `{all: true}` or `{exits: true}` | Sets counters to zero, or forgets the addresses. |
+| `GET /api/settings`, `POST /api/settings` `{engineCheck, warnExitChange, askCountryChange, warnSharedExit}` | The switches of the Settings page; send only the ones to change. |
+| `GET /api/system/kill-switch`, `POST /api/system/kill-switch` `{on}`, `POST /api/system/kill-switch/test` | Is the rule there, does it work; switch it (Windows asks the person at the PC, `busy` says so meanwhile); try it now. |
+| `GET /api/system/chromium-versions`, `GET /api/system/chromium-status`, `POST /api/system/install-chromium` `{version}`, `POST /api/system/engine-rollback` | The browser engine. |
+| `GET /api/system/engine-news`, `POST /api/system/engine-look`, `POST /api/system/engine-later` `{version}` | Is there a newer engine; look now; not before three days have passed. |
+| `GET /api/system/report` | The text of "Copy a report". |
+| `GET /api/version`, `GET /api/host`, `POST /api/host/refresh` | The engine's version; what this PC really is. |
+| `POST /api/session/logout` | Ends the session of this browser. |
+
+### Scripts that drive a profile (Playwright, Puppeteer)
+
+A profile has no DevTools port unless you ask for one. Send `"automation": true` with the launch call, or tick **Automation port** in the profile (Basics) if it is always driven by a script. While such a window is open, every
+program on this PC can use that port and read the profile's cookies.
+
+```python
+import json, time, urllib.request
+from playwright.sync_api import sync_playwright
+
+token = open('ghostcore.token').read().strip()
+
+def ghostcore(path, body=None):
+    request = urllib.request.Request('http://127.0.0.1:3000' + path, json.dumps(body).encode() if body else None, {'X-GhostCore-Token': token})
+    return json.load(urllib.request.urlopen(request))
+
+address = ghostcore('/api/profiles/launch', {'id': 'prof-1', 'automation': True})['wsEndpoint']
+while 'prof-1' not in (now := ghostcore('/api/profiles/active'))['activePids']:
+    if 'prof-1' in now['errors']:
+        raise SystemExit(now['errors']['prof-1']['text'])
+    time.sleep(0.5)
+with sync_playwright() as p:
+    page = p.chromium.connect_over_cdp(address).contexts[0].new_page()
+    page.goto('https://example.com')
+```
 
 ## Hardware choices in the profile editor
 
@@ -197,37 +313,66 @@ The Windows version and scale stay the PC's own. `python tests/mismatch_probe/ru
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -v     # secret store, token, storage, cookies, bridge, geo, GPU strings, noise, HTTP security (no browser needed)
+python -m unittest discover -s tests        # everything below that needs a browser is skipped when there is none
 python secure_store.py                      # on Windows: real DPAPI round-trip self-test
 python tests/fp_audit/run.py                # fingerprint audit in a real Chromium
-python tests/location_editor_check.py --chromium PATH   # the location and language part of Edit profile, in the real dashboard
-python tests/leak_audit/run.py --chromium PATH   # leak audit: DNS, IPv6, WebRTC, direct connections, version sync (real Chromium)
+python tests/leak_audit/run.py --chromium PATH          # name lookups, IPv6, WebRTC, direct connections, contact with this PC, version sync (--quick: 20 seconds)
+python tests\mismatch_probe\run_probe.py    # on your Windows PC: the profile against the untouched browser
+python tests/dashboard_buttons_check.py --chromium PATH # and profile_editor_check, webrtc_editor_check, location_editor_check, chromium_modal_check, dashboard_safety_check, settings_and_traffic_check, check_window_check:
+                                            # the real dashboard, clicked through in a real browser (they need Playwright)
 ```
+
+What the unit tests cover, by file name: storage and secrets (`test_store`, `test_secure_store`), the server and its login (`test_server_api`, `test_server_security`), starting, stopping and restarting (`test_launch_and_restart`),
+the private line (`test_private_line`), the supervisor (`test_supervisor_*`, `test_cdp_auth`), the kill switch (`test_kill_switch`), what websites may reach on this PC (`test_local_addresses`), the check of a profile and the report (`test_profile_check`, which also opens real browsers, `test_check_proxy`, `test_probe_*`, `test_report`), proxies (`test_proxy_bridge`, `test_bridge_upstreams`, `test_proxy_line`, `test_geo_exit`), cookies (`test_cookie_ops`), traffic, addresses and settings (`test_activity`, `test_traffic_count`, `test_round_one`), the engine installer (`test_engine_install`), the page script (`test_canvas_*`,
+`test_noise_seeds`, `test_native_look`, `test_battery`, `test_webrtc_modes`, ...), the extension as a whole (`test_real_extension`), and the start files (`test_start_files`, which really runs `start.bat --check` on Windows).
 
 Tools: `tools/capture.html` + `tools/capture_to_preset.py` (turn a real PC into a preset), `tools/build_catalog.py` (regenerates
 `src/data/deviceCatalog.js` from `profile_rules.py`; `--check` for CI), `tools/retire_dead_files.py`.
 
-`tools/secret_scan.py` runs as a git pre-commit hook (`python tools/install_git_hooks.py`) and refuses commits that contain `profiles.json`,
-`proxies.json` or anything that looks like a proxy login.
+`tools/secret_scan.py` runs as a git pre-commit hook (`python tools/install_git_hooks.py`, once per copy of the repository) and refuses commits that contain `profiles.json`, `proxies.json`,
+their backups, logs, or text that looks like a proxy login, an access token or a private key. It looks at what is staged, not at what the file holds by now.
 
 ## Project layout
 
 ```
-server.py              dashboard server + REST API (loopback, hardened)
-stealth_engine.py      profile launcher, extension generator, native-override settings
-cdp_supervisor.py      persistent DevTools supervisor (tabs, iframes, workers)
-secure_store.py        DPAPI sealing of stored proxy passwords
-store.py               atomic JSON storage with rolling backups and recovery
-cdp_client.py          small DevTools client: graceful close, discovery of running browsers
+start.bat              finds Python, installs what is missing, starts the server (--check: goes through the steps without starting anything)
+switch_engine.bat      another browser version; setup_portable_chromium.py --rollback goes back to the one before
+test_fingerprint.bat   opens a profile on public test pages, the same way the dashboard does
+
+server.py              dashboard server: login, API, starting / stopping / taking over browsers, proxy checks
+stealth_engine.py      starts one profile: extension settings, browser settings, command line, bridge, supervisor
+cdp_pipe.py            the private line to a browser: starts it, sends and receives, gives the line to the next GhostCore
+cdp_supervisor.py      persistent DevTools connection: opens the first window, native settings for every tab, frame and worker
+cdp_client.py          small DevTools client: one question at a time, automation ports, "is this really our browser", graceful close
+firewall.py            the kill switch: reads, sets and tries the rule in the Windows Firewall
+proxy_bridge.py        local proxy bridge (HTTP, HTTPS, SOCKS4a, SOCKS5; login, error reasons, traffic)
+geo_lookup.py          place, time zone and languages of a proxy's exit address, asked through the proxy; the proxy test
+profile_check.py       "Check this profile": opens this PC's own browser and the profile on the test page, and compares
+check_rules.py         what the answers mean: about 150 checks in groups, with advice (also used by the mismatch probe)
+check_proxy.py         the stand-in for the proxy in a check, a listener that plays a program of this PC, the list of a browser's connections (also used by the leak audit)
+check_page/            the test page (probe.js, sw.js, tab.html) and the page of a website out there (outside.html)
+report.py              "Copy a report": collects, and takes out everything secret
 cookie_ops.py          cookie import / export / clear through the browser
-proxy_bridge.py        local proxy bridge (SOCKS5 / authenticated HTTP, per-launch secret, extension check-in)
-geo_lookup.py          time zone / language from the proxy's exit address, asked through the proxy
-gpu_strings.py         WebGL vendor / renderer strings in the shape a real Chrome reports; WebGPU vendor / architecture (Dawn table)
+activity.py            traffic of every profile and proxy, and where each profile came out the last time (activity.json)
+app_settings.py        the switches of the Settings page (settings.json)
+store.py               JSON storage: atomic writes, backups, recovery
+secure_store.py        DPAPI sealing of stored proxy passwords
+host_info.py           reads what this PC really is (threads, memory, screen, Windows build), once, through the real browser
+profile_rules.py       which machines a profile may claim: GPUs, threads, memory, screens, presets; what fits this PC
+gpu_strings.py         WebGL vendor / renderer strings in the shape a real Chrome reports; WebGPU names
 client_hints.py        the Sec-CH-UA brand list exactly as Chromium builds it (one function, used by headers and JavaScript)
 os_support.py          converts saved macOS / Linux / mobile profiles to Windows (GhostCore is Windows-only)
-ghostcore_extension/   per-profile MV3 extension (inject.js = page-level hooks)
-index.html, app.js, …  dashboard UI           tests/   unit tests + fingerprint audit
+setup_portable_chromium.py   downloads, checks, installs and rolls back the browser engine
+
+ghostcore_extension/   the extension each profile gets a copy of: inject.js (page script; a marked part also runs in workers),
+                       background.js (login to the bridge, words typed into the address bar), popup (what this profile claims)
+index.html, app.js, index.css, boot.js, matrix_bg.js, rabbit.js, src/data/   the dashboard: plain JavaScript, no build step
+                       (src/data/proxyLine.js reads and writes proxy lines; profileRules.js and deviceCatalog.js mirror profile_rules.py)
+tests/, tools/         see above
 ```
+
+Files GhostCore writes next to itself (all in `.gitignore`): `profiles.json`, `proxies.json` with their `.bak` files and `backups/`, `activity.json`, `settings.json`, `ghostcore.token`, `ghostcore.log`, `host_snapshot.json`,
+`browser_core/` (with the kill switch on also `chrome_direct.exe` in it), `browser_core_previous/`. The browser data of the profiles (cookies, logins, history) lies in `GhostCoreProfiles` in your user folder.
 
 ## Responsible use
 

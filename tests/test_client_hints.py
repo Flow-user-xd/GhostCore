@@ -1,6 +1,7 @@
 """The browser-brand list must be the one real Chrome builds for that major version (Chromium's own algorithm), so that
 the Sec-CH-UA header and navigator.userAgentData.brands cannot disagree with each other or with a real browser.
 Run: python -m unittest discover -s tests -v"""
+import json
 import os
 import sys
 import unittest
@@ -62,7 +63,10 @@ class NoHeaderRewritingTests(unittest.TestCase):
             code = '\n'.join(l for l in f.read().splitlines() if not l.lstrip().startswith('//'))   # the header comment names them
         self.assertFalse('modifyHeaders' in code, 'two writers for one signal: the native override is the only one')
         self.assertFalse('Sec-CH-UA' in code)
-        self.assertTrue('addRules: []' in code, 'rules saved by older versions must be cleared')
+        with open(os.path.join(root, 'manifest.json'), encoding='utf-8') as f:
+            permissions = json.load(f)['permissions']
+        # Rules that older versions stored in a profile stay in its files; without this permission the browser ignores them (measured 2026-12-26).
+        self.assertFalse([p for p in permissions if p.startswith('declarativeNetRequest')])
 
 
 if __name__ == '__main__':

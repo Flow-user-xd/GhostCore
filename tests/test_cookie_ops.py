@@ -189,6 +189,19 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(fresh.jar[0]['domain'], '.a.com')
         self.assertEqual(fresh.jar[0]['sameSite'], 'Strict')
 
+    def test_a_partitioned_cookie_stays_in_its_partition(self):
+        key = {'topLevelSite': 'https://shop.example', 'hasCrossSiteAncestor': True}
+        conn = FakeConn()
+        conn.jar = [{'domain': '.a.com', 'name': 'n', 'value': 'v', 'path': '/', 'secure': True, 'httpOnly': True, 'session': False, 'expires': NOW + 5000, 'sameSite': 'None', 'partitionKey': key}]
+        exported = cookie_ops.export_cookies(conn)
+        self.assertEqual(exported[0]['partitionKey'], key)
+        self.assertEqual(cookie_ops.to_cdp_cookie(exported[0])[0]['partitionKey'], key)
+        # the way browser extensions write it, and values that mean "not partitioned"
+        self.assertEqual(cookie_ops.to_cdp_cookie(dict(exported[0], partitionKey={'topLevelSite': 'https://shop.example'}))[0]['partitionKey'], key)
+        for nothing in (None, '', {}, {'topLevelSite': ''}, 'https://shop.example'):
+            self.assertNotIn('partitionKey', cookie_ops.to_cdp_cookie(dict(exported[0], partitionKey=nothing))[0])
+        self.assertEqual(cookie_ops.to_cdp_cookie(dict(exported[0], secure=False)), (None, 'a partitioned cookie must be secure'))
+
 
 if __name__ == '__main__':
     unittest.main()

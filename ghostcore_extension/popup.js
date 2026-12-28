@@ -1,34 +1,15 @@
-document.addEventListener('DOMContentLoaded', () => {
-  const cfg = (typeof window.__OMNI_CONFIG !== 'undefined' ? window.__OMNI_CONFIG : (typeof OMNI_CFG !== 'undefined' ? OMNI_CFG : {}));
-  if (cfg.canvasR) {
-    const cEl = document.getElementById('canvasVal');
-    if (cEl) cEl.textContent = 'R:' + cfg.canvasR + ' G:' + cfg.canvasG + ' B:' + cfg.canvasB;
-  }
-  if (cfg.webglRenderer) {
-    const wEl = document.getElementById('webglVal');
-    if (wEl) wEl.textContent = (cfg.webglRenderer.includes('NVIDIA') ? 'NVIDIA RTX' : 'Spoofed GPU');
-  }
-  const hwEl = document.getElementById('hwVal');
-  if (hwEl) {
-    const cores = cfg.cpuCores || navigator.hardwareConcurrency || 8;
-    const mem = cfg.memoryGb || 16;
-    hwEl.textContent = cores + ' Cores · ' + mem + ' GB';
-  }
-  const geoEl = document.getElementById('geoVal');
-  if (geoEl) {
-    const tz = cfg.timezone || 'Direct';
-    const loc = cfg.locale || 'en-US';
-    const shortTz = tz.includes('/') ? tz.split('/')[1].replace(/_/g, ' ') : tz;
-    geoEl.textContent = shortTz + ' (' + loc + ')';
-  }
-  const rtcEl = document.getElementById('webrtcVal');
-  if (rtcEl) {
-    rtcEl.textContent = cfg.webrtc || 'Proxy IP Masked';
-  }
-  const btn = document.getElementById('btnTest');
-  if (btn) {
-    btn.addEventListener('click', () => {
-      chrome.tabs.create({ url: 'https://browserleaks.com/canvas' });
-    });
-  }
-});
+// Shows what this profile tells pages.  The values are the ones the page script got at the last start (config.js).
+const cfg = window.__ghost_tmp_cfg__ || {};
+const show = (id, text) => { document.getElementById(id).textContent = text || 'not set'; };
+
+// "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002503) Direct3D11 vs_5_0 ps_5_0, D3D11)" -> "NVIDIA GeForce RTX 3060"
+const gpu = /^ANGLE \([^,]*, (.*?)(?: \(0x[0-9a-f]+\))? Direct3D/i.exec(cfg.webglRenderer || '');
+show('gpu', gpu ? gpu[1] : cfg.webglRenderer);
+show('hardware', cfg.cpuCores && `${cfg.cpuCores} threads · ${cfg.memoryGb} GB`);
+show('screen', cfg.width && `${cfg.width} × ${cfg.height}`);
+show('zone', cfg.timezone ? cfg.timezone.split('/').pop().replace(/_/g, ' ') : "this PC's");
+show('language', (cfg.languages || []).slice(0, 2).join(', ') || "this PC's");
+show('webrtc', { Engine: 'engine default', Chrome: 'public IP only', Disabled: 'switched off' }[cfg.webrtc]);
+show('network', cfg.proxied ? 'through the proxy' : 'direct, no proxy');
+document.getElementById('network').classList.toggle('warn', !cfg.proxied);
+document.getElementById('test').addEventListener('click', () => { chrome.tabs.create({ url: 'https://browserleaks.com/canvas' }); });

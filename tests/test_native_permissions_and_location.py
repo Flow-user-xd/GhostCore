@@ -23,8 +23,7 @@ sys.path.insert(0, ROOT)
 import cdp_supervisor  # noqa: E402
 import stealth_engine as se  # noqa: E402
 
-COPY = ['server.py', 'secure_store.py', 'client_hints.py', 'gpu_strings.py', 'os_support.py', 'stealth_engine.py', 'cdp_supervisor.py', 'proxy_bridge.py', 'store.py',
-        'cdp_client.py', 'cookie_ops.py', 'geo_lookup.py', 'host_info.py', 'profile_rules.py']
+COPY = sorted(n for n in os.listdir(ROOT) if n.endswith('.py'))
 CHROMIUM = os.environ.get('GHOSTCORE_TEST_CHROMIUM', '/opt/pw-browsers/chromium-1243/chrome-linux64/chrome')
 REAL = CHROMIUM.replace('/chrome-linux64/', '/real/chrome-linux64/')
 BINARY = REAL if os.path.exists(REAL) else CHROMIUM
@@ -139,7 +138,7 @@ class WhatTheBrowserIsTold(unittest.TestCase):
                 async def fake(sid, method, params=None, sent=sent):
                     sent.append((method, params))
                 sup._try = fake
-                asyncio.run(sup._page_overrides('s'))
+                asyncio.run(sup._configure_page('s', False))
                 self.assertEqual([p for m, p in sent if m == 'Emulation.setGeolocationOverride'], want if kind == 'page' else [], (settings, kind))
 
     def test_the_page_script_no_longer_touches_permissions_notifications_or_location(self):
@@ -174,7 +173,7 @@ return out; })()'''
 
 
 def _probe_snippet():
-    with open(os.path.join(ROOT, 'tests', 'mismatch_probe', 'probe.js'), encoding='utf-8') as f:
+    with open(os.path.join(ROOT, 'check_page', 'probe.js'), encoding='utf-8') as f:
         return f.read().split('/*notif:start*/')[1].split('/*notif:end*/')[0]
 
 

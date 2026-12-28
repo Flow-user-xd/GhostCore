@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "GhostCore Privacy & Security Shield",
-  "version": "2.0.0",
-  "description": "High-performance privacy protection, canvas integrity, and secure network routing.",
+  "version": "2.1.0",
+  "description": "Shows pages the profile instead of this PC, answers GhostCore's own proxy bridge, and searches for words typed into the address bar.",
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",
@@ -16,16 +16,11 @@
       "48": "icons/icon48.png",
       "128": "icons/icon128.png"
     },
-    "default_title": "GhostCore Security Shield",
+    "default_title": "GhostCore: what pages see",
     "default_popup": "popup.html"
   },
   "permissions": [
-    "scripting",
-    "storage",
-    "tabs",
     "webNavigation",
-    "declarativeNetRequest",
-    "declarativeNetRequestWithHostAccess",
     "webRequest",
     "webRequestAuthProvider"
   ],

@@ -1,5 +1,224 @@
 # Changelog
 
+## Wave 5, after round 3 - what the first checks on a real PC found (28 Dec 2026)
+
+"Check this profile" on a PC with an AMD Radeon: everything fine but four canvas checks. A canvas keeps half-transparent colours multiplied by their transparency, and somebody has to divide them again for a page. In Chromium 158 on Windows
+that is the processor for small blocks and for a canvas that was read twice, and the graphics card for the rest. A Radeon cuts the result to a 16-bit number before it rounds, so 127.6 is 127 there and 128 for the processor. GhostCore only knew that
+exact halves can come out differently, so a few of the pixels it changes were read one step off (2 bytes on a small canvas, 48 on a large one).
+
+### Fixed
+
+- **`getImageData` and a decoded `toDataURL` differed in a few half-transparent pixels on a real graphics card.** A changed pixel never gets a colour and a transparency any more that a card and the processor could divide differently (all of the
+  6,600 pairs are known, not only the exact halves).
+- **`toDataURL` of a canvas with half-transparent pixels wrote the whole picture into its copy**, and on a card not every colour came back as it was. Only the changed pixels are drawn into the copy now. The numbers inside the PNG file are the ones
+  `getImageData` gives, wherever they are in the untouched browser.
+- A picture that was read, written back and read again could change in a few pixels where several half-transparent colours meet. The noise is now decided by pixels alone that it never changes itself.
+- In see-through text about one changed pixel in fifteen had a colour that the renderer would not have made with its transparency. Now it is none in the tests: where the pixels around do not tell the colour for certain, a pixel is left
+  alone.
+
+### Different from before
+
+- "Check this profile" and the mismatch probe know how a card may round, compare with the untouched browser instead of with zero, and look at one picture more: many see-through colours, and the numbers inside the files of `toDataURL` and `toBlob`.
+- The test pages that GhostCore shows its own browser windows are on a port that no other program on Windows can share.
+
+### Tests
+
+- New: `test_it_makes_no_difference_who_divides` sends 400 pictures through a processor, a Radeon and cards that lean to either side, and the browser tests of the canvas play a Radeon as well. With the page script of round 3 both fail the way
+  that PC did.
+- All 851 unit tests, both audits, the eight checks of the dashboard and the probe (157 of 157) pass; the canvas tests and the probe also in a Chromium whose canvases are on a graphics card (one made of software), with both of its drawing
+  libraries. The new rule was tried on the Radeon of that PC, too, and afterwards the whole check passed there: 139 of 139 in 32 seconds.
+- The files of the project go through the secret scan in the tests. An invented login in a test of round 3 would have stopped the commit.
+
+## Wave 5, round 3 - check a profile, copy a report (28 Dec 2026)
+
+No. 3 and no. 44 of the improvement list.
+
+### New
+
+- **"Check this profile"** (the three dots at a profile, or its summary). GhostCore opens the profile once and compares it with this PC's own browser: about 130 checks, 145 for a profile with a proxy, in nine groups and plain words. What is
+  wrong stands first, with what to do about it; "Chosen by you" names what a website can notice because the profile is set up that way. It takes about half a minute. The profile starts in an empty folder: its cookies, logins and tabs are not
+  touched, and it may be open meanwhile. No website is opened. What is wrong is looked at a second time before it is called wrong.
+- A profile **with a proxy** talks to a stand-in inside GhostCore during the check. It sees what would have reached the proxy, while the browser's own log and Windows' list of connections show whether anything went another way. The real
+  proxy is asked where it comes out, as at every start.
+- **"Copy a report"** (in the window of a check, and on the Settings page): versions, this PC, the settings, the last check and the last warnings, for whoever helps you. Proxy logins, addresses, names of profiles, codes, the name of the
+  Windows user are replaced by words in `[ ]`. The text is shown first; nothing is sent.
+- API: `POST` and `GET /api/profiles/check`, `POST /api/profiles/check/stop`, `GET /api/system/report`.
+
+### Different from before
+
+- The page, the judge and the code of the mismatch probe belong to the program now (`check_page/`, `check_rules.py`, `profile_check.py`); the parts of the leak audit that play a proxy are in `check_proxy.py`. `run_probe.py` and
+  `leak_audit/run.py` are called as before. The probe no longer needs a home folder of its own.
+- New checks in both: the position a website gets, dates and numbers in the profile's first language, and on Windows, too, a look at the connections of the browser while it runs (it was there on Linux only).
+- "Not claiming a touch device" was wrong on PCs with a touch screen. Mouse and touch are compared with the untouched browser instead.
+- A part of the system that never answers (a sound driver that hangs, for example) no longer holds up the whole test page.
+- The browser engine is not replaced while a profile is checked.
+- Tests that are run in the GhostCore folder no longer write into `ghostcore.log`: only a GhostCore that really runs does.
+
+### Tests
+
+- New: `test_profile_check` (its last part opens real browsers: a profile without and one with a proxy have to pass, nothing may stay behind, and the profile's own proxy must not see a page), `test_check_proxy`, `test_report`,
+  `check_window_check.py`. The whole check was also run on Windows Python with the Windows engine: 133 of 133 without a proxy, 144 of 144 with an HTTP and with a SOCKS5 proxy.
+
+## Wave 5, round 2 - no open DevTools port, a kill switch, websites kept away from this PC (28 Dec 2026)
+
+Three points of the improvement list that are about security (no. 4, 1 and 24). Two of the faults below were found while the new parts were tested; both are older than wave 4.
+
+### New
+
+- **No open port.** GhostCore talked to every browser over a DevTools port, and any program on this PC could use that port to read the cookies of an open profile. Now the two talk over a pipe that nobody else has (`cdp_pipe.py`). The window stays
+  open when GhostCore ends, and the next GhostCore gets the line back.
+- **If you drive profiles with Playwright or Puppeteer:** tick "Automation port" in the profile (Basics), or send `"automation": true` with `POST /api/profiles/launch`. Without that, `port` and `wsEndpoint` in the answer are `null` now. There is an
+  example in the README. The exported `.bat` file opens a port only for a profile that has the automation port switched on.
+- **Kill switch** (Settings page). A rule in the Windows Firewall that allows GhostCore's browser nothing but this PC itself, so a profile with a proxy reaches the internet through GhostCore's bridge or not at all, whatever a new browser version, an
+  extension or a fault might try. Windows asks for administrator rights when it is switched. GhostCore looks at the rule before every start of a profile with a proxy, tries it out with a real connection, and says so when it is missing, has no effect or
+  the firewall is switched off. Profiles without a proxy start from a copy of the browser program that the rule does not name.
+- **Private addresses.** When the proxy runs on this PC or in your network, websites could use it to reach your router and other devices. Such addresses are refused now, with a page that says why. A switch in the profile (Network) allows them, for example for a
+  tunnel to an office.
+
+### Fixed
+
+- **Websites in a profile with a proxy could contact programs on this PC without a question.** Chromium asks before a page from the internet may talk to `127.0.0.1`. All pages of such a profile come from GhostCore's local bridge, so Chromium took them for local pages and did not
+  ask. A test page reached a test server on the same PC five times out of five; an ordinary Chromium not once. Now it behaves exactly like the ordinary one.
+- **A website could make this PC look up a name** in a profile with a proxy, with the address of a call server (WebRTC, `turn:name?transport=tcp`). The owner of the name then saw your own internet provider's name server. The name goes to the proxy now, and calls
+  through such a server still work.
+- `test_fingerprint.py` opened its test pages with the address already in the tab, so a page could be quicker than its settings. The tabs open empty now and get their address when they are ready. `--anyway` starts a profile where the dashboard would ask first;
+  `--port` is gone.
+- Restoring a backup never switches on an automation port or private addresses by itself.
+
+### Different from before
+
+- While GhostCore is closed, open windows load nothing new, also those without a proxy: new tabs wait for their settings. They go on as soon as GhostCore runs again.
+- GhostCore "as administrator" cannot use the private line. It opens a port, as before, and says so at the profile. Start it normally.
+
+### Tests
+
+- `tests/leak_audit/run.py` reads the browser's own network log (is this PC asked for a name?), has a program on this PC wait for a website, tries private addresses, and at the end looks at a browser without the two new switches, to be sure it would notice: 60 checks.
+  `--quick` is a short form with one window; the mismatch probe runs it, so the probe now also shows what of a profile reaches a proxy on your own PC.
+- New: `test_private_line`, `test_kill_switch`, `test_local_addresses`. The start, the restart and the tests of the private line were also run on Windows Python with the Windows engine. The firewall itself can only be seen at work on a real Windows PC: Settings, "Test it now".
+
+## Wave 5, round 1 - traffic counter, address watch, kept cache, engine notice (27 Dec 2026)
+
+The first four points of the improvement list, and two faults that the probe on a real PC and the new tests brought to light.
+
+### New
+
+- **Traffic counter.** Every byte between this PC and a proxy is counted, per profile and per proxy, this month and in all; tests and lookups through a proxy count too. The numbers stand next to each profile and on the
+  Proxies page, where each proxy can be set to zero (for a new month of a plan). Compared with what a proxy really received and sent, the count is exact to the byte.
+- **Address watch.** At every start GhostCore compares where the profile comes out with the last time and says so when it is another country, or another address of a proxy that used to keep one. A rotating proxy is mentioned
+  once, not at every start. Two profiles at one address both say so. If you switch it on, a start in another country waits for your yes ("Start anyway").
+- **The browser cache is kept between starts** (at most 256 MB per profile), as in an ordinary Chrome: pages load faster and use less paid traffic. A switch in the profile's Basics empties it at every start, as before.
+- **Notice about a newer browser engine**, with one click to update. Open profiles are closed first, after a question; the old engine stays for "go back". It says so when GhostCore was not tested with that series yet.
+- **Settings page** for these switches. Two new private files, `activity.json` and `settings.json`, both in `.gitignore` and refused by the secret scan.
+- Notes about a profile stand on a line of their own under it, in full.
+
+### Fixed
+
+- **From its second start on, a profile with a proxy was slower than on the first, and automation could not open pages.** The browser stores an extension's service worker at the first start and kept using it, with the bridge
+  password of that first start. So the extension never reported in: the first page waited three seconds for it, and a tab opened by a script (Playwright's `newPage`) did not load at all. Its code was the one of the first start as
+  well, whatever a newer GhostCore had brought. Every start now gives the extension a new version number and its worker a new file name. This fault is older than wave 4.
+- **Canvas on a real graphics card.** A canvas keeps the colour of half-transparent pixels multiplied by their transparency. Turning it back gives an exact half for some pairs of colour and transparency, and there the graphics card and
+  the processor go different ways. The noise could create such a pixel, so `getImageData` and a decoded `toDataURL` differed in a few bytes (29 on a Radeon). It now leaves these pixels alone. A test plays the graphics card; the result was
+  checked on the real one. A canvas of 16-bit numbers keeps its precision when it is exported.
+- The probe compares with what the untouched browser does on the same PC, and starts a profile twice.
+
+## Wave 4 - the whole code read, 100+ faults fixed, security hardened (27 Dec 2026)
+
+Every file was read, the server side a second time after the changes. A fault was first proven with a small script or test, then fixed, then the test was kept. What you notice as a user:
+
+- **Links that open a new tab load at once.** In Chromium 158 a page behind `target="_blank"` stayed empty for up to 50 seconds in every profile (see "DevTools supervisor").
+- **The dashboard opens by itself, already unlocked.** Old bookmarks with `?gc_token=...` no longer work, on purpose. Start GhostCore again whenever you need the dashboard; a second start does not disturb the first.
+- **Every profile's canvas and audio signature changes once** with this update (the noise works differently now). Incognito windows are switched off inside profiles.
+- Problems are said in the dashboard, at the profile or proxy they belong to, instead of only in the log.
+
+### Data that could be lost or end up in the wrong place
+
+- An empty or cut-off save request wrote an empty list over all profiles (or proxies). Requests are now checked completely first; a bad one changes nothing.
+- Two tabs (or a tab and a launch) overwrote each other's changes: the dashboard always sent its whole list. It now sends what changed (`/api/profiles/update`, `/api/proxies/update`), and a whole-list save is refused when the list
+  was changed elsewhere (`baseRevision`).
+- After a damaged `profiles.json` the backup was used once, and the second read showed the two starter profiles. The backup is now written back. A file that antivirus or OneDrive holds for a moment is no longer treated as damaged.
+  New: one copy a day of both files, two weeks, in `backups/`.
+- Typed text in the editor vanished when any profile started or stopped (the page was redrawn); "Cancel" kept some edits; a rename was lost when the save took long; a failed save said nothing. The editor works on a copy now, and the page and the
+  open window are drawn separately.
+- In the restore dialog "Cancel" meant "replace everything". It is now a window with three choices and a real Cancel. A backup without passwords does not wipe out the ones stored here.
+- Deleting a profile left its browser open and its cookies, logins and history on the disk. It is closed first; erasing the data is a choice; "Left-over browser data" finds folders of profiles deleted earlier. A profile deleted at the moment it
+  starts leaves no window behind.
+- The `.bat` / command line of a renamed profile opened an empty new profile; names with characters outside Latin-1 made the download fail.
+
+### Going out from the wrong address, or as the wrong profile
+
+- "Proxy on" with an empty address started the browser directly, from the PC's own address. So did a bridge that could not be started. Such a profile is not started any more, and the dashboard says why.
+- Exporting cookies of a stopped profile started a hidden browser without a proxy: with "continue where you left off" it loaded the old pages, with their login cookies, from the PC's own address. That browser now has no network at all.
+- Profiles started at the same moment got the same DevTools port, so the settings of one (time zone, location, user agent) went into the other. Ports are reserved now, and the supervisor checks process and browser id before it sends anything.
+  The same check ends a supervisor whose browser was closed: before, it took over the next browser on that port.
+- One failed place lookup turned a proxy into "UTC, en-US, United States" for as long as GhostCore ran, and wrote that into the profile. What was known before is kept now, and a failure is asked again after two minutes.
+- After a restart of GhostCore, browsers that were still open had no proxy connection and no overrides. They are taken over with both.
+- `test_fingerprint.py` closed the proxy connection and the protection while its test tabs were still loading. It uses the dashboard's own start code now.
+- In an incognito window the browser loads no extension: pages there saw the PC's own graphics card and canvas.
+- On pages with a strict content policy, frames without scripts showed the PC's real graphics card and core count.
+
+### DevTools supervisor
+
+- **New tabs.** Chromium 158 opens the page behind a link without opener (every `target="_blank"` link) without a renderer; until it is resumed nothing there answers. The supervisor sent its five settings one by one and waited 10 s for each answer
+  before it said go. Everything goes out in one burst now, the go-ahead included: 0.02 s, and the first script of the page sees all values. A tab that another program opens with an address in it now has them too.
+- A supervisor whose connection broke gave up for good when the browser did not answer within 2 s. It keeps trying while the browser lives.
+- It did not work at all on PCs with a system proxy (Windows Settings, VPN clients): Python sends requests to `127.0.0.1` through it. Local connections never use a proxy now.
+
+### Page script (`ghostcore_extension/inject.js`), rewritten: half as many lines, eight times faster per frame
+
+- **Replaced functions could be recognised.** `Function.prototype.toString` was patched to hide them, but Chromium prints the real source of a function in some error messages (`Reflect.construct(String, [], fn)`, `class X extends fn`, `structuredClone(fn)`),
+  and the patch itself could be found from another frame. The engine now prints `[native code]` by itself, everywhere, and nothing is patched for that. A test compares every function of about 30 interfaces with an untouched browser.
+- **Canvas.** Drawing a canvas onto another one, or through an `ImageBitmap`, gave the PC's own picture, the same in all profiles; so did a canvas whose id contained "captcha". Reading, writing back and reading again gave changing pictures. The noise is now the last bit
+  of some pixels on soft edges, decided by position only: the same for every way of reading, in frames and workers, and stable when written back. Flat colours, rectangles, photos and pixels the page wrote are exact.
+- Removed, because each could be noticed or broke pages: a fake `navigator.connection` (plain object, other values than the headers), a fake keyboard map, "always visible" tabs (chat sites marked messages as read in the background), hidden entries in the performance
+  list (a site's own `config.js` vanished), changed `isPointInPath`, changed silence in the audio analyser.
+- "New fingerprint" now also changes audio and battery state.
+
+### Address bar and extension
+
+- `http://` pages under many country endings (`.kr`, `.pt`, `.tr`, `.mx`, `.id`, `.be` ...) were sent to DuckDuckGo instead of being opened, and a page that failed to load was sent there with its complete address. Only typed words are searched now, with Google, as in Chrome.
+- The extension asks for three permissions instead of eight; its window shows the profile's real settings instead of guesses.
+
+### Security
+
+- **Login.** The access token was the dashboard's cookie (cookies on `localhost` go to every program that runs a web server on this PC), stood in the address (history, sync) and, for blocked requests, in the log. Now: a code that works once, a signed session of a week,
+  a form on the lock page, and a filter in front of the log. Tokens from before are replaced once.
+- The server listens on `::1` as well: "localhost" means that address first, and another program there would have received the login. Both ports, and the bridge's, are exclusive on Windows.
+- With `GHOSTCORE_ALLOW_LAN=1` the Host / Origin checks were switched off. They stay on.
+- The engine installer accepted an address inside the version field. Only version numbers and tags are taken; the address is built here.
+- Command lines and `.bat` files: a profile from somebody else's backup could carry commands in its user agent or name, a browser switch in its start page, or the network path of an extension (Windows sends the account's password hash there). All are cleaned or refused.
+- Extension archives have size limits; GhostCore's own environment variables are not passed to the browser; requests that stop half-way are ended after 15 s; the server does not tell its Python version.
+- Starting GhostCore ended any Python program that used port 3000, or the GhostCore that was already running, with the proxy connections of its open browsers. A running one is now simply opened.
+- `tools/secret_scan.py` looked at the file on the disk instead of what was staged, skipped names with accents, `.env` and files without an ending. It also finds `host:port:user:password`, access tokens and private keys now, and the backups.
+- The lookup services saw "GhostCore/1.0"; they see an ordinary browser.
+
+### Proxies
+
+- **A test that tests.** A wrong password and a dead proxy were both "online". The test now logs in, opens a connection through the proxy, and shows the real type, the address websites see and the reason when it fails.
+- SOCKS4 and HTTPS proxies work (they were offered, but not supported); logins without a password work; passwords may contain `:` and `@`; IPv6 addresses are understood; the export keeps type and login so that it can be imported again.
+- The bridge lost the first bytes when a server speaks first, ended a download when the upload side closed, and stayed open after its browser was closed.
+- The background check contacted every proxy from this PC every 30 seconds, day and night. Now every 5 minutes, only while a dashboard is open (`GHOSTCORE_PROXY_CHECK_SECONDS`).
+- Languages for 71 countries instead of 14.
+
+### Browser engine and start files
+
+- A new engine was unpacked over the old one, also while browsers were open: leftovers of five versions, or a half-replaced engine. It is unpacked beside it, takes its place in one step, and the old one stays: "Go back to the previous engine". Refused while profiles run.
+- A version that does not exist installed the newest one instead. The built-in list (used without GitHub) is current and has checksums.
+- `start.bat` took the Microsoft Store placeholder for Python, ran `pip` at every start (which needs the internet), and offered a Python version without security updates. The three `.bat` files share `tools/find_python.bat` now, and have Windows line endings.
+- `websockets` has an upper bound (`<18`), so a new major version cannot arrive untested.
+
+### Dashboard
+
+- "Run" shows *starting* and then what really happened, with the reason when it fails. Notes appear at profiles whose protection is incomplete.
+- "Anonymity Audit (100% PASS)" was a fixed text. It is a summary of what the profile claims now, with what a website could notice.
+- Assign a proxy to several profiles at once; a question before anything is deleted or replaced; short messages instead of browser pop-ups; keyboard and screen-reader fixes; background animations stop when nobody looks and respect "reduce motion".
+
+### Tests
+
+- New: `test_server_api`, `test_launch_and_restart`, `test_engine_install`, `test_bridge_upstreams`, `test_proxy_line`, `test_store`, `test_real_extension`, `test_native_look`, `test_canvas_rules`, `test_supervisor_new_tabs`, `test_start_files`, `dashboard_safety_check`.
+  Suite: 661 tests with a browser, 0 failed, 5 skipped (535 before); also without a browser on Python 3.10 and 3.12.
+- Mismatch probe: 18 new checks (known pixels stay exact, functions look native from every side, a link opens a new tab at once). Fingerprint audit 67 of 67 on both profiles, leak audit 47 of 47.
+- To confirm on Windows: start GhostCore once with `start.bat`, then `python tests\mismatch_probe\run_probe.py`.
+
 ## Wave 3A, fix 23 - native permissions, a location set in the browser itself, and editor controls that do what they say
 
 - **Editor controls that did nothing (found 24 Dec 2026 by reading the code).** Edit profile stored latitude / longitude, "Auto-Match from Proxy IP", "Session Mode" and (with a proxy) the languages, but no launch ever read them. Now:
