@@ -236,11 +236,13 @@ def warnings(d):
     expect('waiting for you' in d.text(row).lower() and 'Paris, France' in d.text('[data-notes-of=p-2]'), 'a start that waits for a yes says so')
     expect(any('waits for your yes' in t for t in d.toasts()), 'also as a message')
     p.click('.btn-launch-anyway')
+    starts = False
     for _ in range(40):
-        if 'starting' in d.text(row).lower():
+        starts = 'starting' in d.text(row).lower()                    # (an answer that was on its way before the click can take it back for a moment)
+        if starts:
             break
         p.wait_for_timeout(100)
-    expect(('launch', {'id': 'p-2', 'accept': ['country']}) in d.sent and 'starting' in d.text(row).lower(), '"Start anyway" starts it with the yes')
+    expect(('launch', {'id': 'p-2', 'accept': ['country']}) in d.sent and starts, '"Start anyway" starts it with the yes')
     d.runs(launching=[], errors={'p-2': {'text': 'The kill switch is meant to be on.', 'at': now + 8, 'ask': 'killswitch', 'accept': ['country', 'killswitch']}})
     p.click('.btn-launch-anyway')
     p.wait_for_timeout(300)

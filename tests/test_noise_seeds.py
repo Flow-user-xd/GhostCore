@@ -132,7 +132,12 @@ def noise_js():
 
 
 def run_node(js, stdin='', timeout=120):
-    out = subprocess.run(['node', '-e', js], input=stdin, capture_output=True, text=True, encoding='utf-8', timeout=timeout)
+    """(from a file: Windows takes command lines of up to 32,766 characters only, and the page script grows)"""
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, 'test.js')
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(js)
+        out = subprocess.run(['node', path], input=stdin, capture_output=True, text=True, encoding='utf-8', timeout=timeout)
     if out.returncode != 0:
         raise AssertionError(out.stderr[:800])
     return json.loads(out.stdout)

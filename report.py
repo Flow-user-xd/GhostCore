@@ -100,7 +100,8 @@ def known_secrets(profiles, proxies, token=''):
                 known.setdefault(str(p[key]), f'[profile {n}]')
         for key in ('notes', 'startUrl', 'group', 'fingerprintSeed', 'canvasSeed'):
             if isinstance(p.get(key), str) and p[key].strip():
-                known.setdefault(p[key], f'[{key}]')
+                for line in [p[key], *(p[key].split('\n') if key == 'notes' else [])]:
+                    known.setdefault(line, f'[{key}]')
         for one in list(p.get('customExtensions') or []) + list(p.get('tags') or []):
             if isinstance(one, str) and len(one) > 3 and not re.fullmatch(r'(?i)chrome|stealth|windows \d+|.*\b(nvidia|amd|intel|radeon|geforce|rtx|gtx|iris|uhd|arc)\b.*', one):
                 known.setdefault(one, '[own text]')

@@ -1,10 +1,13 @@
 @echo off
-:: Starts GhostCore: finds Python, installs what is missing, starts the server.  The server opens the dashboard in the browser by itself.
+:: Starts GhostCore: finds Python, installs what is missing, starts the server (icon beside the clock).
+:: start.bat --window  keeps the server in this window; closing the window ends GhostCore.
 :: start.bat --check   goes through all steps without starting the server and without asking or waiting (used by the tests).
 title GhostCore Studio
 cd /d "%~dp0"
 set "CHECK_ONLY="
+set "IN_WINDOW="
 if /i "%~1"=="--check" set "CHECK_ONLY=1"
+if /i "%~1"=="--window" set "IN_WINDOW=1"
 
 echo ===================================================================
 echo   GhostCore Studio
@@ -92,6 +95,18 @@ echo.
 echo   Going on without it: profiles cannot be opened until it is there.
 goto :start
 
+:in_window
+echo   Starting. The dashboard opens in your browser by itself; keep this window open.
+echo.
+(
+call %PY% server.py
+echo.
+echo   GhostCore has stopped.
+pause
+exit /b 0
+)
+:: (In brackets, so that it is read as a whole: this file may be replaced by a newer one while GhostCore runs.)
+
 :engine_ready
 echo   ready
 
@@ -99,13 +114,21 @@ echo   ready
 echo.
 if defined CHECK_ONLY echo check: everything is there
 if defined CHECK_ONLY exit /b 0
-echo   Starting. The dashboard opens in your browser by itself; keep this window open.
+if defined IN_WINDOW goto :in_window
+echo   Starting. The dashboard opens in your browser by itself.
 echo.
-call %PY% server.py
-echo.
-echo   GhostCore has stopped.
-pause
+call %PY% tools\start_in_tray.py
+if %errorlevel% neq 0 goto :did_not_start
+echo   This window closes by itself.
+ping -n 7 127.0.0.1 >nul
 exit /b 0
+
+:did_not_start
+echo.
+echo   [!] GhostCore did not start (see above). The file ghostcore.log says more.
+echo.
+pause
+exit /b 1
 
 :installer_refused
 if exist "%INSTALLER%" del "%INSTALLER%"

@@ -18,6 +18,8 @@ so a profile is only believable when they come from ONE real machine.  The rules
   * The screen is a real panel, at the scale Windows really uses on this PC, and never smaller than the real screen (a
     maximised window would be bigger than the "screen" it claims).
   * The operating system is the PC's own (fonts, emoji and scrollbars are the real ones).
+  * A profile only changes the NAME of the graphics card.  Its limits, its functions and every picture it draws come from the real one, and they are alike within one
+    family (the same maker and generation).  Random profiles therefore keep to the family of this PC's own card (see "relatives" below; a switch on the Settings page).
 
 Three tiers of choices (what the editor shows):
   1. normal      - a machine of that class that this PC can claim: selectable.
@@ -146,8 +148,8 @@ _GPU_ROWS_FIX7 = (
     ('uhd730_rkl', 'Intel', 'Intel(R) UHD Graphics 730',           'desktop-igpu', (12,), (8, 16, 32), (10, 11), 0x4C8B, None, 'UHD 730 (11th gen)'),
     ('uhd630_h',  'Intel', 'Intel(R) UHD Graphics 630',            'laptop-igpu', (8, 12), (8, 16, 32), (10, 11), 0x3E9B, None, 'UHD 630 (laptop)'),
     # AMD desktop
-    ('rx570',     'AMD', 'AMD Radeon RX 570 Series',               'desktop-dgpu', _t(6, 16), (8, 16, 32), (10, 11), None, _P1440, None),
-    ('rx580',     'AMD', 'AMD Radeon RX 580 Series',               'desktop-dgpu', _t(6, 16), (8, 16, 32), (10, 11), None, _P1440, None),
+    ('rx570',     'AMD', 'Radeon RX 570 Series',                   'desktop-dgpu', _t(6, 16), (8, 16, 32), (10, 11), None, _P1440, None),
+    ('rx580',     'AMD', 'Radeon RX 580 Series',                   'desktop-dgpu', _t(6, 16), (8, 16, 32), (10, 11), None, _P1440, None),
     ('rx5500xt',  'AMD', 'AMD Radeon RX 5500 XT',                  'desktop-dgpu', _t(6, 16), (8, 16, 32), (10, 11), None, _P1440, None),
     ('rx5700xt',  'AMD', 'AMD Radeon RX 5700 XT',                  'desktop-dgpu', _t(8, 24), (16, 32), (10, 11), None, _P3440, None),
     ('rx6500xt',  'AMD', 'AMD Radeon RX 6500 XT',                  'desktop-dgpu', _t(4, 12), (8, 16, 32), (10, 11), None, _P1440, None),
@@ -159,6 +161,17 @@ _GPU_ROWS_FIX7 = (
     # AMD integrated (the same name as the Radeon 680M above: Chrome prints "AMD Radeon(TM) Graphics" for all of them)
     ('vega_renoir', 'AMD', 'AMD Radeon(TM) Graphics',              'laptop-igpu', (6, 8, 12, 16), (8, 16, 32), (10, 11), 0x1636, None, 'Radeon graphics (Vega, Ryzen 4000)'),
     ('vega_cezanne', 'AMD', 'AMD Radeon(TM) Graphics',             'laptop-igpu', (12, 16), (8, 16, 32), (10, 11), 0x1638, None, 'Radeon graphics (Vega, Ryzen 5000)'),
+    # Added in wave 5: the rest of the RDNA 2 family (Radeon RX 6000 and the graphics inside Ryzen 6000 / 7000 processors)
+    ('rx6400',    'AMD', 'AMD Radeon RX 6400',                     'desktop-dgpu', _t(4, 12), (8, 16, 32), (10, 11), None, _P1440, None),
+    ('rx6750xt',  'AMD', 'AMD Radeon RX 6750 XT',                  'desktop-dgpu', _t(12, 24), (16, 32, 64), (10, 11), None, _P3440, None),
+    ('rx6800',    'AMD', 'AMD Radeon RX 6800',                     'desktop-dgpu', _t(12), (16, 32, 64), (10, 11), None, None, None),
+    ('rx6900xt',  'AMD', 'AMD Radeon RX 6900 XT',                  'desktop-dgpu', _t(12), (16, 32, 64, 128), (10, 11), None, None, None),
+    ('rx6950xt',  'AMD', 'AMD Radeon RX 6950 XT',                  'desktop-dgpu', _t(12), (16, 32, 64, 128), (10, 11), None, None, None),
+    ('rx6500m',   'AMD', 'AMD Radeon RX 6500M',                    'laptop-dgpu', (12, 16), (8, 16, 32), (10, 11), None, _P1440, None),
+    ('rx6600m',   'AMD', 'AMD Radeon RX 6600M',                    'laptop-dgpu', (12, 16), (16, 32), (10, 11), None, _P1440, None),
+    ('rx6700m',   'AMD', 'AMD Radeon RX 6700M',                    'laptop-dgpu', (16,), (16, 32), (10, 11), None, _P1600, None),
+    ('rx6800m',   'AMD', 'AMD Radeon RX 6800M',                    'laptop-dgpu', (16,), (16, 32), (10, 11), None, _P1600, None),
+    ('radeon_raphael', 'AMD', 'AMD Radeon(TM) Graphics',           'desktop-igpu', (12, 16, 24, 32), (8, 16, 32, 64), (10, 11), 0x164E, None, 'Radeon graphics (Ryzen 7000 desktop)'),
 )
 
 
@@ -167,13 +180,14 @@ _GPU_ROWS_FIX7 = (
 # Those pairings are selectable with a warning (soft:threads-rare / soft:ram-rare).  key -> (usual minimum threads, usual minimum RAM)
 _USUAL_MIN = {
     'rtx4090': (16, 32), 'rtx4080s': (16, 32), 'rtx4080': (16, 32), 'rtx3090': (16, 32), 'rtx3080ti': (16, 16),
-    'rx7900xtx': (16, 32), 'rx7900xt': (16, 16),
+    'rx7900xtx': (16, 32), 'rx7900xt': (16, 16), 'rx6900xt': (16, 16), 'rx6950xt': (16, 32),
 }
 
 
 class Gpu(dict):
     """A GPU a profile may claim: key, vendor ('Google Inc. (NVIDIA)'), renderer (the full ANGLE string), name, kind, threads,
     ram, windows, usual_threads / usual_ram (the smallest values such a machine usually has: below them the pairing is rare),
+    family (maker and generation as Chrome names them in WebGPU, ('nvidia', 'lovelace')),
     tier (position in the table: higher = lower end, only used to find the nearest neighbour)."""
     __getattr__ = dict.get
 
@@ -189,7 +203,7 @@ def _build_gpus():
         ut, ur = _USUAL_MIN.get(key, (min(threads), min(ram)))
         out.append(Gpu(key=key, token=token, vendor='Google Inc. (%s)' % token, renderer=renderer, name=name, kind=kind,
                        threads=tuple(threads), ram=tuple(ram), windows=tuple(windows), usual_threads=ut, usual_ram=ur, order=i,
-                       pci=pci, max_pixels=max_pixels, label=short))
+                       pci=pci, max_pixels=max_pixels, label=short, family=gpu_strings.webgpu_adapter(renderer)))
     return out
 
 
@@ -339,6 +353,53 @@ _PRESET_ROWS_FIX7 = (
     ('desk-r5-7500f-4060',     _D, 'Ryzen 5 7500F',   12, 16, 'rtx4060',     (1920, 1080)),
     ('desk-r5-7600-4060',      _D, 'Ryzen 5 7600',    12, 16, 'rtx4060',     (1920, 1080)),
     ('desk-r5-7600-7600',      _D, 'Ryzen 5 7600',    12, 16, 'rx7600',      (1920, 1080)),
+    # --- added in wave 5: more machines for families that had few of them, RDNA 2 first
+    ('game-r5-5600h-6500m',    _G, 'Ryzen 5 5600H',   12, 16, 'rx6500m',     (1920, 1080)),
+    ('game-r5-5600h-6600m',    _G, 'Ryzen 5 5600H',   12, 16, 'rx6600m',     (1920, 1080)),
+    ('game-r7-5800h-6600m',    _G, 'Ryzen 7 5800H',   16, 16, 'rx6600m',     (1920, 1080)),
+    ('game-r7-5800h-6700m',    _G, 'Ryzen 7 5800H',   16, 16, 'rx6700m',     (1920, 1080)),
+    ('game-r9-5900hx-6800m',   _G, 'Ryzen 9 5900HX',  16, 16, 'rx6800m',     (2560, 1440)),
+    ('ultra-r7-5800u-vega',    _L, 'Ryzen 7 5800U',   16, 16, 'vega_cezanne', (1920, 1080)),
+    ('desk-i3-12100f-6400',    _D, 'Core i3-12100F',  8,  16, 'rx6400',      (1920, 1080)),
+    ('desk-i5-10400-6400',     _D, 'Core i5-10400',   12, 16, 'rx6400',      (1920, 1080)),
+    ('desk-i3-12100f-6500xt',  _D, 'Core i3-12100F',  8,  16, 'rx6500xt',    (1920, 1080)),
+    ('desk-r5-5500-6500xt',    _D, 'Ryzen 5 5500',    12, 16, 'rx6500xt',    (1920, 1080)),
+    ('desk-i5-9400f-6600',     _D, 'Core i5-9400F',   6,  16, 'rx6600',      (1920, 1080)),
+    ('desk-i3-12100f-6600',    _D, 'Core i3-12100F',  8,  16, 'rx6600',      (1920, 1080)),
+    ('desk-i5-10400f-6600',    _D, 'Core i5-10400F',  12, 16, 'rx6600',      (1920, 1080)),
+    ('desk-i5-12400f-6600',    _D, 'Core i5-12400F',  12, 16, 'rx6600',      (1920, 1080)),
+    ('desk-r5-3600-6600',      _D, 'Ryzen 5 3600',    12, 16, 'rx6600',      (1920, 1080)),
+    ('desk-r5-5600-6600',      _D, 'Ryzen 5 5600',    12, 16, 'rx6600',      (1920, 1080)),
+    ('desk-r5-3600-6600xt',    _D, 'Ryzen 5 3600',    12, 16, 'rx6600xt',    (1920, 1080)),
+    ('desk-r5-5600x-6650xt',   _D, 'Ryzen 5 5600X',   12, 16, 'rx6650xt',    (2560, 1440)),
+    ('desk-i5-12400f-6650xt',  _D, 'Core i5-12400F',  12, 16, 'rx6650xt',    (1920, 1080)),
+    ('desk-r5-3600-6700xt',    _D, 'Ryzen 5 3600',    12, 16, 'rx6700xt',    (2560, 1440)),
+    ('desk-r5-5600x-6700xt',   _D, 'Ryzen 5 5600X',   12, 16, 'rx6700xt',    (2560, 1440)),
+    ('desk-i5-12400f-6700xt',  _D, 'Core i5-12400F',  12, 16, 'rx6700xt',    (2560, 1440)),
+    ('desk-r5-5600x-6750xt',   _D, 'Ryzen 5 5600X',   12, 16, 'rx6750xt',    (2560, 1440)),
+    ('desk-r5-7500f-6750xt',   _D, 'Ryzen 5 7500F',   12, 16, 'rx6750xt',    (2560, 1440)),
+    ('desk-r5-5600x-6800',     _D, 'Ryzen 5 5600X',   12, 16, 'rx6800',      (2560, 1440)),
+    ('desk-r5-7600-6800',      _D, 'Ryzen 5 7600',    12, 16, 'rx6800',      (2560, 1440)),
+    ('desk-r7-5800x-6900xt',   _D, 'Ryzen 7 5800X',   16, 32, 'rx6900xt',    (2560, 1440)),
+    ('desk-r9-5900x-6900xt',   _D, 'Ryzen 9 5900X',   24, 32, 'rx6900xt',    (3840, 2160)),
+    ('desk-r7-5800x3d-6950xt', _D, 'Ryzen 7 5800X3D', 16, 32, 'rx6950xt',    (2560, 1440)),
+    ('desk-r7-7700x-6950xt',   _D, 'Ryzen 7 7700X',   16, 32, 'rx6950xt',    (3840, 2160)),
+    ('desk-r5-7600-radeon',    _D, 'Ryzen 5 7600',    12, 16, 'radeon_raphael', (1920, 1080)),
+    ('desk-r5-7600x-radeon',   _D, 'Ryzen 5 7600X',   12, 16, 'radeon_raphael', (2560, 1440)),
+    ('desk-r7-7700-radeon',    _D, 'Ryzen 7 7700',    16, 16, 'radeon_raphael', (1920, 1080)),
+    ('desk-r9-7900-radeon',    _D, 'Ryzen 9 7900',    24, 32, 'radeon_raphael', (2560, 1440)),
+    ('desk-i5-12400f-7600',    _D, 'Core i5-12400F',  12, 16, 'rx7600',      (1920, 1080)),
+    ('desk-r5-7600-7700xt',    _D, 'Ryzen 5 7600',    12, 16, 'rx7700xt',    (2560, 1440)),
+    ('desk-r5-7500f-7800xt',   _D, 'Ryzen 5 7500F',   12, 16, 'rx7800xt',    (2560, 1440)),
+    ('desk-i5-9400f-580',      _D, 'Core i5-9400F',   6,  16, 'rx580',       (1920, 1080)),
+    ('desk-r5-3600-580',       _D, 'Ryzen 5 3600',    12, 16, 'rx580',       (1920, 1080)),
+    ('desk-i5-9400f-5500xt',   _D, 'Core i5-9400F',   6,  16, 'rx5500xt',    (1920, 1080)),
+    ('desk-i5-10400f-5700xt',  _D, 'Core i5-10400F',  12, 16, 'rx5700xt',    (2560, 1440)),
+    ('desk-r7-3700x-5700xt',   _D, 'Ryzen 7 3700X',   16, 16, 'rx5700xt',    (2560, 1440)),
+    ('desk-i5-8400-1050ti',    _D, 'Core i5-8400',    6,  16, 'gtx1050ti',   (1920, 1080)),
+    ('desk-r5-2600-1060',      _D, 'Ryzen 5 2600',    12, 16, 'gtx1060',     (1920, 1080)),
+    ('desk-i3-12100f-a380',    _D, 'Core i3-12100F',  8,  16, 'arc_a380',    (1920, 1080)),
+    ('desk-r5-5600-a750',      _D, 'Ryzen 5 5600',    12, 16, 'arc_a750',    (1920, 1080)),
 )
 
 
@@ -356,12 +417,14 @@ def _gpu_short(g):
     return 'Radeon graphics (680M)' if g.key == 'amd680m' else n
 
 
+def _machine_name(cpu, gpu, ram, panel):
+    return '%s · %s · %d GB · %d×%d' % (cpu, _gpu_short(gpu), ram, panel[0], panel[1])
+
+
 def _build_presets():
     out = []
-    for pid, cat, cpu, thr, ram, gkey, (w, h) in _PRESET_ROWS + _PRESET_ROWS_FIX7:
-        g = GPU_BY_KEY[gkey]
-        label = '%s · %s · %d GB · %d×%d' % (cpu, _gpu_short(g), ram, w, h)
-        out.append(Preset(id=pid, category=cat, cpu=cpu, threads=thr, ram=ram, gpu=gkey, panel=(w, h), name=label))
+    for pid, cat, cpu, thr, ram, gkey, panel in _PRESET_ROWS + _PRESET_ROWS_FIX7:
+        out.append(Preset(id=pid, category=cat, cpu=cpu, threads=thr, ram=ram, gpu=gkey, panel=panel, name=_machine_name(cpu, GPU_BY_KEY[gkey], ram, panel)))
     return out
 
 
@@ -514,8 +577,8 @@ def preset_fit_problems(preset, host=None):
     ht, hm = host_threads(host), host_memory(host)
     if ht is not None and preset.threads > ht:
         out.append('needs %d threads, this PC has %d' % (preset.threads, ht))
-    if hm is not None and device_memory(preset.ram) != hm:
-        out.append('reports %d GB memory, this PC reports %d GB' % (device_memory(preset.ram), hm))
+    if hm is not None and device_memory(preset.ram) != hm and not any(r >= g.usual_ram for r in allowed_ram(g, host)):       # (another usual memory size of this machine is as real)
+        out.append('is not sold with the memory this PC has (%d GB)' % hm)
     if not gpu_windows_ok(g, host):
         out.append('is not sold with %s' % host_os(host))
     if not any(p['w'] == preset.panel[0] and p['h'] == preset.panel[1] for p in allowed_panels(g, host)):
@@ -525,6 +588,18 @@ def preset_fit_problems(preset, host=None):
 
 def fitting_presets(host=None):
     return [p for p in PRESETS if not preset_fit_problems(p, host)]
+
+
+def preset_ram(preset, host=None):
+    """The memory (GB) this machine has when it is claimed on `host`: its own, or the usual size this PC can claim."""
+    g = GPU_BY_KEY[preset.gpu]
+    fits = allowed_ram(g, host)
+    return preset.ram if preset.ram in fits or not fits else _usual_first(fits, g.usual_ram)[0]
+
+
+def preset_name(preset, host=None):
+    """'Core i5-12400 · RTX 3060 · 16 GB · 1920×1080', with the memory it has on `host`."""
+    return _machine_name(preset.cpu, GPU_BY_KEY[preset.gpu], preset_ram(preset, host), preset.panel)
 
 
 def host_gpu(host=None):
@@ -541,7 +616,63 @@ def is_this_machine(preset, host=None):
     """True when claiming `preset` would describe this very PC: its own graphics card with its own thread count and memory.  A random
     profile never does (pick_preset): it would be the machine of the browser the user opens every day.  A profile made by hand may."""
     g = host_gpu(host)
-    return bool(g) and preset.gpu == g.key and preset.threads == host_threads(host) and device_memory(preset.ram) == host_memory(host)
+    return bool(g) and preset.gpu == g.key and preset.threads == host_threads(host) and device_memory(preset_ram(preset, host)) == host_memory(host)
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# relatives of this PC's own graphics card
+# --------------------------------------------------------------------------------------------------------------------
+# A profile gives the card another name and nothing else: limits, functions, the rounding of colours and every picture stay those of the real card.  Cards of one family (the
+# same maker and generation, as Chrome itself names them in WebGPU) are alike in all of that; only their speed differs.  With another maker's name a website that knows the cards
+# well can see that name and card do not belong together.
+FAMILY_NAMES = {
+    ('nvidia', 'kepler'): 'GeForce GTX 600 and 700', ('nvidia', 'maxwell'): 'GeForce GTX 900', ('nvidia', 'pascal'): 'GeForce GTX 10', ('nvidia', 'turing'): 'GeForce GTX 16 and RTX 20',
+    ('nvidia', 'ampere'): 'GeForce RTX 30', ('nvidia', 'lovelace'): 'GeForce RTX 40', ('nvidia', 'blackwell'): 'GeForce RTX 50',
+    ('amd', 'gcn-4'): 'Radeon RX 400 and 500', ('amd', 'gcn-5'): 'Radeon Vega', ('amd', 'rdna-1'): 'Radeon RX 5000', ('amd', 'rdna-2'): 'Radeon RX 6000 and 680M (RDNA 2)',
+    ('amd', 'rdna-3'): 'Radeon RX 7000 and 780M (RDNA 3)', ('amd', 'rdna-4'): 'Radeon RX 9000 (RDNA 4)',
+    ('intel', 'gen-9'): 'Intel UHD Graphics 600', ('intel', 'gen-11'): 'Intel Iris Plus (10th generation)', ('intel', 'gen-12-lp'): 'Intel Iris Xe and UHD Graphics 700',
+    ('intel', 'gen-12-hp'): 'Intel Arc A', ('intel', 'xe-lpg'): 'Intel Arc graphics of Core Ultra', ('intel', 'xe-2-lpg'): 'Intel Arc graphics of Core Ultra 200V',
+    ('intel', 'xe-2-hpg'): 'Intel Arc B',
+}
+MAKER_NAMES = {'nvidia': 'NVIDIA', 'amd': 'AMD', 'intel': 'Intel'}
+MIN_RELATIVES = 3                # so many different machines (processor and card) a family must have for this PC; with fewer, all profiles would look alike
+
+
+def host_family(host=None):
+    """(maker, generation) of this PC's own card, ('amd', 'rdna-2'); the generation is '' when nobody knows it, both are when there is no card."""
+    try:
+        gpu = (host or {}).get('gpu') or {}
+        maker, generation = gpu_strings.webgpu_adapter((gpu.get('webgl') or {}).get('renderer'))
+        seen = [str((gpu.get('webgpu') or {}).get(k) or '').lower() for k in ('vendor', 'architecture')]          # a card that is newer than our table: what this PC's Chrome says
+        return (seen[0], seen[1]) if not generation and seen[1] and seen[0] in ((maker,) if maker else MAKER_NAMES) else (maker, generation)
+    except Exception:
+        return '', ''
+
+
+def family_name(family):
+    """'Radeon RX 6000 and 680M (RDNA 2)', or 'AMD' when only the maker is known; '' when nothing is."""
+    maker, generation = family
+    return FAMILY_NAMES.get((maker, generation)) or (MAKER_NAMES.get(maker, '') + (' ' + generation if generation else '')).strip()
+
+
+def kinship(gpu, host=None):
+    """How close a card of the catalog is to this PC's own: 'same' (family: only the speed tells them apart), 'maker' (the same maker, another generation), 'other' (another
+    maker), or '' when this PC's card is not known."""
+    maker, generation = host_family(host)
+    if not maker:
+        return ''
+    return 'other' if gpu.family[0] != maker else 'same' if generation and gpu.family[1] == generation else 'maker'
+
+
+def related_presets(host=None, presets=None):
+    """(machines, ring): the ones a random profile may be on this PC when it keeps to the family of the real card.  Ring 'same': all of them are of the family.  'maker': the
+    family has too few machines for this PC, so the maker's other cards are in it too.  '': not even that helps, or the card is not known; then it is every machine that fits."""
+    presets = fitting_presets(host) if presets is None else presets
+    for ring, wanted in (('same', ('same',)), ('maker', ('same', 'maker'))):
+        found = [p for p in presets if kinship(GPU_BY_KEY[p.gpu], host) in wanted and not is_this_machine(p, host)]
+        if len({(p.cpu, p.gpu) for p in found}) >= MIN_RELATIVES:
+            return found, ring
+    return list(presets), ''
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -755,7 +886,7 @@ def profile_from_preset(preset, host=None, ram=None, panel=None):
         preset = PRESET_BY_ID[preset]
     g = GPU_BY_KEY[preset.gpu]
     ram_ok = allowed_ram(g, host)
-    use_ram = ram if ram in ram_ok else (preset.ram if preset.ram in ram_ok else (_usual_first(ram_ok, g.usual_ram)[0] if ram_ok else preset.ram))
+    use_ram = ram if ram in ram_ok else preset_ram(preset, host)
     pan_ok = allowed_panels(g, host)
     use_panel = None
     for cand in ([panel] if panel else []) + [preset.panel]:
@@ -775,9 +906,13 @@ def profile_from_preset(preset, host=None, ram=None, panel=None):
     return out
 
 
-def pick_preset(rng, host=None, category=None):
-    """A random preset that fits `host`; `rng` is anything with .random() / .choice() (random.Random, or a stub in tests)."""
-    pool = [p for p in fitting_presets(host) if not category or p.category == category] or fitting_presets(host) or list(PRESETS)
+def pick_preset(rng, host=None, category=None, strict=False):
+    """A random preset that fits `host`; `rng` is anything with .random() / .choice() (random.Random, or a stub in tests).
+    `strict`: only relatives of this PC's own graphics card (related_presets)."""
+    fits = fitting_presets(host) or list(PRESETS)
+    if strict:
+        fits = related_presets(host, fits)[0]
+    pool = [p for p in fits if not category or p.category == category] or fits
     others = [p for p in pool if not is_this_machine(p, host)]       # fix 20: never this PC's own CPU / GPU tuple (unless it is all there is)
     return rng.choice(others or pool)
 
@@ -793,9 +928,9 @@ def panel_pool(panels, own_panel):
     return pool
 
 
-def random_hardware(rng, host=None, category=None):
+def random_hardware(rng, host=None, category=None, strict=False):
     """Hardware for a new random profile: a fitting preset, RAM and screen chosen among what its class allows (and this PC)."""
-    pre = pick_preset(rng, host, category)
+    pre = pick_preset(rng, host, category, strict)
     g = GPU_BY_KEY[pre.gpu]
     ram = rng.choice(_usual_first(allowed_ram(g, host) or [pre.ram], g.usual_ram))
     panels = allowed_panels(g, host) or [dict(w=pre.panel[0], h=pre.panel[1])]
@@ -916,12 +1051,13 @@ def catalog_for_js():
         gpus.append({'key': g.key, 'token': g.token, 'short': _gpu_short(g), 'vendor': g.vendor, 'renderer': g.renderer, 'name': g.name, 'kind': g.kind,
                      'pci': '0x%08X' % g.pci, 'maxPixels': g.max_pixels,
                      'threads': list(g.threads), 'ram': list(g.ram), 'windows': list(g.windows),
-                     'usualThreads': g.usual_threads, 'usualRam': g.usual_ram})
+                     'usualThreads': g.usual_threads, 'usualRam': g.usual_ram, 'family': list(g.family)})
     presets = [{'id': p.id, 'category': p.category, 'cpu': p.cpu, 'threads': p.threads, 'ram': p.ram, 'gpu': p.gpu,
                 'panel': list(p.panel), 'name': p.name} for p in PRESETS]
     panels = {k: [[w, h, list(s)] for w, h, s in v] for k, v in PANELS.items()}
     pick = {'normal': PANEL_PICK_WEIGHT, 'own': OWN_PANEL_PICK_WEIGHT, 'rare': [[w, h, n] for (w, h), n in sorted(RARE_PANEL_PICK_WEIGHT.items())]}
     return {'gpus': gpus, 'presets': presets, 'panels': panels, 'panelPick': pick, 'kindLabel': KIND_LABEL, 'categories': list(CATEGORIES),
             'threadChoices': list(THREAD_CHOICES), 'ramChoices': list(RAM_CHOICES), 'osChoices': list(OS_CHOICES),
-            'maxDeviceMemory': MAX_DEVICE_MEMORY, 'minDeviceMemory': MIN_DEVICE_MEMORY,
+            'maxDeviceMemory': MAX_DEVICE_MEMORY, 'minDeviceMemory': MIN_DEVICE_MEMORY, 'minRelatives': MIN_RELATIVES,
+            'familyNames': [[maker, generation, name] for (maker, generation), name in FAMILY_NAMES.items()], 'makerNames': MAKER_NAMES,
             'nameAliases': [[v, a, b] for (v, a), b in gpu_strings.NAME_ALIASES.items()]}

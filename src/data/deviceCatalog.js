@@ -36,7 +36,11 @@
       11
      ],
      "usualThreads": 16,
-     "usualRam": 32
+     "usualRam": 32,
+     "family": [
+      "nvidia",
+      "lovelace"
+     ]
     },
     {
      "key": "rtx4080s",
@@ -70,7 +74,11 @@
       11
      ],
      "usualThreads": 16,
-     "usualRam": 32
+     "usualRam": 32,
+     "family": [
+      "nvidia",
+      "lovelace"
+     ]
     },
     {
      "key": "rtx4080",
@@ -104,7 +112,11 @@
       11
      ],
      "usualThreads": 16,
-     "usualRam": 32
+     "usualRam": 32,
+     "family": [
+      "nvidia",
+      "lovelace"
+     ]
     },
     {
      "key": "rtx4070tis",
@@ -137,7 +149,11 @@
       11
      ],
      "usualThreads": 12,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "nvidia",
+      "lovelace"
+     ]
     },
     {
      "key": "rtx4070ti",
@@ -170,7 +186,11 @@
       11
      ],
      "usualThreads": 12,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "nvidia",
+      "lovelace"
+     ]
     },
     {
      "key": "rtx4070s",
@@ -203,7 +223,11 @@
       11
      ],
      "usualThreads": 12,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "nvidia",
+      "lovelace"
+     ]
     },
     {
      "key": "rtx4070",
@@ -236,7 +260,11 @@
       11
      ],
      "usualThreads": 12,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "nvidia",
+      "lovelace"
+     ]
     },
     {
      "key": "rtx4060ti",
@@ -268,7 +296,11 @@
       11
      ],
      "usualThreads": 12,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "nvidia",
+      "lovelace"
+     ]
     },
     {
      "key": "rtx4060",
@@ -302,7 +334,11 @@
       11
      ],
      "usualThreads": 8,
-     "usualRam": 8
+     "usualRam": 8,
+     "family": [
+      "nvidia",
+      "lovelace"
+     ]
     },
     {
      "key": "rtx3090",
@@ -336,7 +372,11 @@
       11
      ],
      "usualThreads": 16,
-     "usualRam": 32
+     "usualRam": 32,
+     "family": [
+      "nvidia",
+      "ampere"
+     ]
     },
     {
      "key": "rtx3080ti",
@@ -369,7 +409,11 @@
       11
      ],
      "usualThreads": 16,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "nvidia",
+      "ampere"
+     ]
     },
     {
      "key": "rtx3080",
@@ -402,7 +446,11 @@
       11
      ],
      "usualThreads": 12,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "nvidia",
+      "ampere"
+     ]
     },
     {
      "key": "rtx3070ti",
@@ -435,7 +483,11 @@
       11
      ],
      "usualThreads": 12,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "nvidia",
+      "ampere"
+     ]
     },
     {
      "key": "rtx3070",
@@ -468,7 +520,11 @@
       11
      ],
      "usualThreads": 12,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "nvidia",
+      "ampere"
+     ]
     },
     {
      "key": "rtx3060ti",
@@ -500,7 +556,11 @@
       11
      ],
      "usualThreads": 12,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "nvidia",
+      "ampere"
+     ]
     },
     {
      "key": "rtx3060",
@@ -534,7 +594,11 @@
       11
      ],
      "usualThreads": 8,
-     "usualRam": 8
+     "usualRam": 8,
+     "family": [
+      "nvidia",
+      "ampere"
+     ]
     },
     {
      "key": "rtx3050",
@@ -568,7 +632,11 @@
       11
      ],
      "usualThreads": 8,
-     "usualRam": 8
+     "usualRam": 8,
+     "family": [
+      "nvidia",
+      "ampere"
+     ]
     },
     {
      "key": "gtx1660s",
@@ -602,7 +670,11 @@
       11
      ],
      "usualThreads": 8,
-     "usualRam": 8
+     "usualRam": 8,
+     "family": [
+      "nvidia",
+      "turing"
+     ]
     },
     {
      "key": "rtx4090l",
@@ -627,7 +699,11 @@
       11
      ],
      "usualThreads": 24,
-     "usualRam": 32
+     "usualRam": 32,
+     "family": [
+      "nvidia",
+      "lovelace"
+     ]
     },
     {
      "key": "rtx4080l",
@@ -654,7 +730,11 @@
       11
      ],
      "usualThreads": 20,
-     "usualRam": 32
+     "usualRam": 32,
+     "family": [
+      "nvidia",
+      "lovelace"
+     ]
     },
     {
      "key": "rtx4070l",
@@ -684,7 +764,11 @@
       11
      ],
      "usualThreads": 16,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "nvidia",
+      "lovelace"
+     ]
     },
     {
      "key": "rtx4060l",
@@ -715,7 +799,11 @@
       11
      ],
      "usualThreads": 12,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "nvidia",
+      "lovelace"
+     ]
     },
     {
      "key": "rtx4050l",
@@ -746,7 +834,11 @@
       11
      ],
      "usualThreads": 12,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "nvidia",
+      "lovelace"
+     ]
     },
     {
      "key": "rtx3050l",
@@ -779,7 +871,11 @@
       11
      ],
      "usualThreads": 12,
-     "usualRam": 8
+     "usualRam": 8,
+     "family": [
+      "nvidia",
+      "ampere"
+     ]
     },
     {
      "key": "arc_a770",
@@ -812,7 +908,11 @@
       11
      ],
      "usualThreads": 12,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "intel",
+      "gen-12-hp"
+     ]
     },
     {
      "key": "arc_a750",
@@ -845,7 +945,11 @@
       11
      ],
      "usualThreads": 12,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "intel",
+      "gen-12-hp"
+     ]
     },
     {
      "key": "arc_mtl",
@@ -869,7 +973,11 @@
       11
      ],
      "usualThreads": 18,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "intel",
+      "xe-lpg"
+     ]
     },
     {
      "key": "iris_xe",
@@ -897,7 +1005,11 @@
       11
      ],
      "usualThreads": 8,
-     "usualRam": 8
+     "usualRam": 8,
+     "family": [
+      "intel",
+      "gen-12-lp"
+     ]
     },
     {
      "key": "uhd770",
@@ -931,7 +1043,11 @@
       11
      ],
      "usualThreads": 12,
-     "usualRam": 8
+     "usualRam": 8,
+     "family": [
+      "intel",
+      "gen-12-lp"
+     ]
     },
     {
      "key": "uhd730",
@@ -958,7 +1074,11 @@
       11
      ],
      "usualThreads": 8,
-     "usualRam": 8
+     "usualRam": 8,
+     "family": [
+      "intel",
+      "gen-12-lp"
+     ]
     },
     {
      "key": "uhd630",
@@ -985,7 +1105,11 @@
       11
      ],
      "usualThreads": 8,
-     "usualRam": 8
+     "usualRam": 8,
+     "family": [
+      "intel",
+      "gen-9"
+     ]
     },
     {
      "key": "rx7900xtx",
@@ -1019,7 +1143,11 @@
       11
      ],
      "usualThreads": 16,
-     "usualRam": 32
+     "usualRam": 32,
+     "family": [
+      "amd",
+      "rdna-3"
+     ]
     },
     {
      "key": "rx7900xt",
@@ -1052,7 +1180,11 @@
       11
      ],
      "usualThreads": 16,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "amd",
+      "rdna-3"
+     ]
     },
     {
      "key": "rx7800xt",
@@ -1085,7 +1217,11 @@
       11
      ],
      "usualThreads": 12,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "amd",
+      "rdna-3"
+     ]
     },
     {
      "key": "rx7700xt",
@@ -1118,7 +1254,11 @@
       11
      ],
      "usualThreads": 12,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "amd",
+      "rdna-3"
+     ]
     },
     {
      "key": "rx7600xt",
@@ -1150,7 +1290,11 @@
       11
      ],
      "usualThreads": 12,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "amd",
+      "rdna-3"
+     ]
     },
     {
      "key": "rx6800xt",
@@ -1183,7 +1327,11 @@
       11
      ],
      "usualThreads": 12,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "amd",
+      "rdna-2"
+     ]
     },
     {
      "key": "amd780m",
@@ -1206,7 +1354,11 @@
       11
      ],
      "usualThreads": 16,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "amd",
+      "rdna-3"
+     ]
     },
     {
      "key": "amd680m",
@@ -1232,7 +1384,11 @@
       11
      ],
      "usualThreads": 12,
-     "usualRam": 8
+     "usualRam": 8,
+     "family": [
+      "amd",
+      "rdna-2"
+     ]
     },
     {
      "key": "gtx1050ti",
@@ -1260,7 +1416,11 @@
       11
      ],
      "usualThreads": 4,
-     "usualRam": 8
+     "usualRam": 8,
+     "family": [
+      "nvidia",
+      "pascal"
+     ]
     },
     {
      "key": "gtx1060",
@@ -1289,7 +1449,11 @@
       11
      ],
      "usualThreads": 6,
-     "usualRam": 8
+     "usualRam": 8,
+     "family": [
+      "nvidia",
+      "pascal"
+     ]
     },
     {
      "key": "gtx1650",
@@ -1319,7 +1483,11 @@
       11
      ],
      "usualThreads": 4,
-     "usualRam": 8
+     "usualRam": 8,
+     "family": [
+      "nvidia",
+      "turing"
+     ]
     },
     {
      "key": "gtx1650s",
@@ -1348,7 +1516,11 @@
       11
      ],
      "usualThreads": 6,
-     "usualRam": 8
+     "usualRam": 8,
+     "family": [
+      "nvidia",
+      "turing"
+     ]
     },
     {
      "key": "gtx1660",
@@ -1377,7 +1549,11 @@
       11
      ],
      "usualThreads": 6,
-     "usualRam": 8
+     "usualRam": 8,
+     "family": [
+      "nvidia",
+      "turing"
+     ]
     },
     {
      "key": "gtx1660ti",
@@ -1406,7 +1582,11 @@
       11
      ],
      "usualThreads": 6,
-     "usualRam": 8
+     "usualRam": 8,
+     "family": [
+      "nvidia",
+      "turing"
+     ]
     },
     {
      "key": "rtx2060",
@@ -1437,7 +1617,11 @@
       11
      ],
      "usualThreads": 6,
-     "usualRam": 8
+     "usualRam": 8,
+     "family": [
+      "nvidia",
+      "turing"
+     ]
     },
     {
      "key": "rtx2060s",
@@ -1469,7 +1653,11 @@
       11
      ],
      "usualThreads": 8,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "nvidia",
+      "turing"
+     ]
     },
     {
      "key": "rtx2070",
@@ -1500,7 +1688,11 @@
       11
      ],
      "usualThreads": 8,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "nvidia",
+      "turing"
+     ]
     },
     {
      "key": "rtx2070s",
@@ -1532,7 +1724,11 @@
       11
      ],
      "usualThreads": 8,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "nvidia",
+      "turing"
+     ]
     },
     {
      "key": "rtx3050ti_l",
@@ -1562,7 +1758,11 @@
       11
      ],
      "usualThreads": 8,
-     "usualRam": 8
+     "usualRam": 8,
+     "family": [
+      "nvidia",
+      "ampere"
+     ]
     },
     {
      "key": "rtx3060_l",
@@ -1590,7 +1790,11 @@
       11
      ],
      "usualThreads": 12,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "nvidia",
+      "ampere"
+     ]
     },
     {
      "key": "arc_a380",
@@ -1619,7 +1823,11 @@
       11
      ],
      "usualThreads": 6,
-     "usualRam": 8
+     "usualRam": 8,
+     "family": [
+      "intel",
+      "gen-12-hp"
+     ]
     },
     {
      "key": "arc_a580",
@@ -1649,7 +1857,11 @@
       11
      ],
      "usualThreads": 12,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "intel",
+      "gen-12-hp"
+     ]
     },
     {
      "key": "uhd620",
@@ -1674,7 +1886,11 @@
       11
      ],
      "usualThreads": 4,
-     "usualRam": 8
+     "usualRam": 8,
+     "family": [
+      "intel",
+      "gen-9"
+     ]
     },
     {
      "key": "iris_xe_tgl",
@@ -1699,7 +1915,11 @@
       11
      ],
      "usualThreads": 8,
-     "usualRam": 8
+     "usualRam": 8,
+     "family": [
+      "intel",
+      "gen-12-lp"
+     ]
     },
     {
      "key": "uhd730_rkl",
@@ -1724,7 +1944,11 @@
       11
      ],
      "usualThreads": 12,
-     "usualRam": 8
+     "usualRam": 8,
+     "family": [
+      "intel",
+      "gen-12-lp"
+     ]
     },
     {
      "key": "uhd630_h",
@@ -1750,15 +1974,19 @@
       11
      ],
      "usualThreads": 8,
-     "usualRam": 8
+     "usualRam": 8,
+     "family": [
+      "intel",
+      "gen-9"
+     ]
     },
     {
      "key": "rx570",
      "token": "AMD",
      "short": "Radeon RX 570 Series",
      "vendor": "Google Inc. (AMD)",
-     "renderer": "ANGLE (AMD, AMD Radeon RX 570 Series (0x000067DF) Direct3D11 vs_5_0 ps_5_0, D3D11)",
-     "name": "AMD Radeon RX 570 Series",
+     "renderer": "ANGLE (AMD, Radeon RX 570 Series (0x000067DF) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+     "name": "Radeon RX 570 Series",
      "kind": "desktop-dgpu",
      "pci": "0x000067DF",
      "maxPixels": 3686400,
@@ -1779,15 +2007,19 @@
       11
      ],
      "usualThreads": 6,
-     "usualRam": 8
+     "usualRam": 8,
+     "family": [
+      "amd",
+      "gcn-4"
+     ]
     },
     {
      "key": "rx580",
      "token": "AMD",
      "short": "Radeon RX 580 Series",
      "vendor": "Google Inc. (AMD)",
-     "renderer": "ANGLE (AMD, AMD Radeon RX 580 Series (0x000067DF) Direct3D11 vs_5_0 ps_5_0, D3D11)",
-     "name": "AMD Radeon RX 580 Series",
+     "renderer": "ANGLE (AMD, Radeon RX 580 Series (0x000067DF) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+     "name": "Radeon RX 580 Series",
      "kind": "desktop-dgpu",
      "pci": "0x000067DF",
      "maxPixels": 3686400,
@@ -1808,7 +2040,11 @@
       11
      ],
      "usualThreads": 6,
-     "usualRam": 8
+     "usualRam": 8,
+     "family": [
+      "amd",
+      "gcn-4"
+     ]
     },
     {
      "key": "rx5500xt",
@@ -1837,7 +2073,11 @@
       11
      ],
      "usualThreads": 6,
-     "usualRam": 8
+     "usualRam": 8,
+     "family": [
+      "amd",
+      "rdna-1"
+     ]
     },
     {
      "key": "rx5700xt",
@@ -1868,7 +2108,11 @@
       11
      ],
      "usualThreads": 8,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "amd",
+      "rdna-1"
+     ]
     },
     {
      "key": "rx6500xt",
@@ -1896,7 +2140,11 @@
       11
      ],
      "usualThreads": 4,
-     "usualRam": 8
+     "usualRam": 8,
+     "family": [
+      "amd",
+      "rdna-2"
+     ]
     },
     {
      "key": "rx6600",
@@ -1925,7 +2173,11 @@
       11
      ],
      "usualThreads": 6,
-     "usualRam": 8
+     "usualRam": 8,
+     "family": [
+      "amd",
+      "rdna-2"
+     ]
     },
     {
      "key": "rx6600xt",
@@ -1953,7 +2205,11 @@
       11
      ],
      "usualThreads": 6,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "amd",
+      "rdna-2"
+     ]
     },
     {
      "key": "rx6650xt",
@@ -1981,7 +2237,11 @@
       11
      ],
      "usualThreads": 6,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "amd",
+      "rdna-2"
+     ]
     },
     {
      "key": "rx6700xt",
@@ -2013,7 +2273,11 @@
       11
      ],
      "usualThreads": 8,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "amd",
+      "rdna-2"
+     ]
     },
     {
      "key": "rx7600",
@@ -2041,7 +2305,11 @@
       11
      ],
      "usualThreads": 6,
-     "usualRam": 16
+     "usualRam": 16,
+     "family": [
+      "amd",
+      "rdna-3"
+     ]
     },
     {
      "key": "vega_renoir",
@@ -2069,7 +2337,11 @@
       11
      ],
      "usualThreads": 6,
-     "usualRam": 8
+     "usualRam": 8,
+     "family": [
+      "amd",
+      "gcn-5"
+     ]
     },
     {
      "key": "vega_cezanne",
@@ -2095,7 +2367,339 @@
       11
      ],
      "usualThreads": 12,
-     "usualRam": 8
+     "usualRam": 8,
+     "family": [
+      "amd",
+      "gcn-5"
+     ]
+    },
+    {
+     "key": "rx6400",
+     "token": "AMD",
+     "short": "Radeon RX 6400",
+     "vendor": "Google Inc. (AMD)",
+     "renderer": "ANGLE (AMD, AMD Radeon RX 6400 (0x0000743F) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+     "name": "AMD Radeon RX 6400",
+     "kind": "desktop-dgpu",
+     "pci": "0x0000743F",
+     "maxPixels": 3686400,
+     "threads": [
+      4,
+      6,
+      8,
+      12
+     ],
+     "ram": [
+      8,
+      16,
+      32
+     ],
+     "windows": [
+      10,
+      11
+     ],
+     "usualThreads": 4,
+     "usualRam": 8,
+     "family": [
+      "amd",
+      "rdna-2"
+     ]
+    },
+    {
+     "key": "rx6750xt",
+     "token": "AMD",
+     "short": "Radeon RX 6750 XT",
+     "vendor": "Google Inc. (AMD)",
+     "renderer": "ANGLE (AMD, AMD Radeon RX 6750 XT (0x000073DF) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+     "name": "AMD Radeon RX 6750 XT",
+     "kind": "desktop-dgpu",
+     "pci": "0x000073DF",
+     "maxPixels": 4953600,
+     "threads": [
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24
+     ],
+     "ram": [
+      16,
+      32,
+      64
+     ],
+     "windows": [
+      10,
+      11
+     ],
+     "usualThreads": 12,
+     "usualRam": 16,
+     "family": [
+      "amd",
+      "rdna-2"
+     ]
+    },
+    {
+     "key": "rx6800",
+     "token": "AMD",
+     "short": "Radeon RX 6800",
+     "vendor": "Google Inc. (AMD)",
+     "renderer": "ANGLE (AMD, AMD Radeon RX 6800 (0x000073BF) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+     "name": "AMD Radeon RX 6800",
+     "kind": "desktop-dgpu",
+     "pci": "0x000073BF",
+     "maxPixels": null,
+     "threads": [
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      28,
+      32
+     ],
+     "ram": [
+      16,
+      32,
+      64
+     ],
+     "windows": [
+      10,
+      11
+     ],
+     "usualThreads": 12,
+     "usualRam": 16,
+     "family": [
+      "amd",
+      "rdna-2"
+     ]
+    },
+    {
+     "key": "rx6900xt",
+     "token": "AMD",
+     "short": "Radeon RX 6900 XT",
+     "vendor": "Google Inc. (AMD)",
+     "renderer": "ANGLE (AMD, AMD Radeon RX 6900 XT (0x000073BF) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+     "name": "AMD Radeon RX 6900 XT",
+     "kind": "desktop-dgpu",
+     "pci": "0x000073BF",
+     "maxPixels": null,
+     "threads": [
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      28,
+      32
+     ],
+     "ram": [
+      16,
+      32,
+      64,
+      128
+     ],
+     "windows": [
+      10,
+      11
+     ],
+     "usualThreads": 16,
+     "usualRam": 16,
+     "family": [
+      "amd",
+      "rdna-2"
+     ]
+    },
+    {
+     "key": "rx6950xt",
+     "token": "AMD",
+     "short": "Radeon RX 6950 XT",
+     "vendor": "Google Inc. (AMD)",
+     "renderer": "ANGLE (AMD, AMD Radeon RX 6950 XT (0x000073A5) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+     "name": "AMD Radeon RX 6950 XT",
+     "kind": "desktop-dgpu",
+     "pci": "0x000073A5",
+     "maxPixels": null,
+     "threads": [
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      28,
+      32
+     ],
+     "ram": [
+      16,
+      32,
+      64,
+      128
+     ],
+     "windows": [
+      10,
+      11
+     ],
+     "usualThreads": 16,
+     "usualRam": 32,
+     "family": [
+      "amd",
+      "rdna-2"
+     ]
+    },
+    {
+     "key": "rx6500m",
+     "token": "AMD",
+     "short": "Radeon RX 6500M",
+     "vendor": "Google Inc. (AMD)",
+     "renderer": "ANGLE (AMD, AMD Radeon RX 6500M (0x0000743F) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+     "name": "AMD Radeon RX 6500M",
+     "kind": "laptop-dgpu",
+     "pci": "0x0000743F",
+     "maxPixels": 3686400,
+     "threads": [
+      12,
+      16
+     ],
+     "ram": [
+      8,
+      16,
+      32
+     ],
+     "windows": [
+      10,
+      11
+     ],
+     "usualThreads": 12,
+     "usualRam": 8,
+     "family": [
+      "amd",
+      "rdna-2"
+     ]
+    },
+    {
+     "key": "rx6600m",
+     "token": "AMD",
+     "short": "Radeon RX 6600M",
+     "vendor": "Google Inc. (AMD)",
+     "renderer": "ANGLE (AMD, AMD Radeon RX 6600M (0x000073FF) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+     "name": "AMD Radeon RX 6600M",
+     "kind": "laptop-dgpu",
+     "pci": "0x000073FF",
+     "maxPixels": 3686400,
+     "threads": [
+      12,
+      16
+     ],
+     "ram": [
+      16,
+      32
+     ],
+     "windows": [
+      10,
+      11
+     ],
+     "usualThreads": 12,
+     "usualRam": 16,
+     "family": [
+      "amd",
+      "rdna-2"
+     ]
+    },
+    {
+     "key": "rx6700m",
+     "token": "AMD",
+     "short": "Radeon RX 6700M",
+     "vendor": "Google Inc. (AMD)",
+     "renderer": "ANGLE (AMD, AMD Radeon RX 6700M (0x000073DF) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+     "name": "AMD Radeon RX 6700M",
+     "kind": "laptop-dgpu",
+     "pci": "0x000073DF",
+     "maxPixels": 4096000,
+     "threads": [
+      16
+     ],
+     "ram": [
+      16,
+      32
+     ],
+     "windows": [
+      10,
+      11
+     ],
+     "usualThreads": 16,
+     "usualRam": 16,
+     "family": [
+      "amd",
+      "rdna-2"
+     ]
+    },
+    {
+     "key": "rx6800m",
+     "token": "AMD",
+     "short": "Radeon RX 6800M",
+     "vendor": "Google Inc. (AMD)",
+     "renderer": "ANGLE (AMD, AMD Radeon RX 6800M (0x000073DF) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+     "name": "AMD Radeon RX 6800M",
+     "kind": "laptop-dgpu",
+     "pci": "0x000073DF",
+     "maxPixels": 4096000,
+     "threads": [
+      16
+     ],
+     "ram": [
+      16,
+      32
+     ],
+     "windows": [
+      10,
+      11
+     ],
+     "usualThreads": 16,
+     "usualRam": 16,
+     "family": [
+      "amd",
+      "rdna-2"
+     ]
+    },
+    {
+     "key": "radeon_raphael",
+     "token": "AMD",
+     "short": "Radeon graphics (Ryzen 7000 desktop)",
+     "vendor": "Google Inc. (AMD)",
+     "renderer": "ANGLE (AMD, AMD Radeon(TM) Graphics (0x0000164E) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+     "name": "AMD Radeon(TM) Graphics",
+     "kind": "desktop-igpu",
+     "pci": "0x0000164E",
+     "maxPixels": null,
+     "threads": [
+      12,
+      16,
+      24,
+      32
+     ],
+     "ram": [
+      8,
+      16,
+      32,
+      64
+     ],
+     "windows": [
+      10,
+      11
+     ],
+     "usualThreads": 12,
+     "usualRam": 8,
+     "family": [
+      "amd",
+      "rdna-2"
+     ]
     }
    ],
    "presets": [
@@ -3697,6 +4301,604 @@
       1080
      ],
      "name": "Ryzen 5 7600 · Radeon RX 7600 · 16 GB · 1920×1080"
+    },
+    {
+     "id": "game-r5-5600h-6500m",
+     "category": "Gaming & creator laptops",
+     "cpu": "Ryzen 5 5600H",
+     "threads": 12,
+     "ram": 16,
+     "gpu": "rx6500m",
+     "panel": [
+      1920,
+      1080
+     ],
+     "name": "Ryzen 5 5600H · Radeon RX 6500M · 16 GB · 1920×1080"
+    },
+    {
+     "id": "game-r5-5600h-6600m",
+     "category": "Gaming & creator laptops",
+     "cpu": "Ryzen 5 5600H",
+     "threads": 12,
+     "ram": 16,
+     "gpu": "rx6600m",
+     "panel": [
+      1920,
+      1080
+     ],
+     "name": "Ryzen 5 5600H · Radeon RX 6600M · 16 GB · 1920×1080"
+    },
+    {
+     "id": "game-r7-5800h-6600m",
+     "category": "Gaming & creator laptops",
+     "cpu": "Ryzen 7 5800H",
+     "threads": 16,
+     "ram": 16,
+     "gpu": "rx6600m",
+     "panel": [
+      1920,
+      1080
+     ],
+     "name": "Ryzen 7 5800H · Radeon RX 6600M · 16 GB · 1920×1080"
+    },
+    {
+     "id": "game-r7-5800h-6700m",
+     "category": "Gaming & creator laptops",
+     "cpu": "Ryzen 7 5800H",
+     "threads": 16,
+     "ram": 16,
+     "gpu": "rx6700m",
+     "panel": [
+      1920,
+      1080
+     ],
+     "name": "Ryzen 7 5800H · Radeon RX 6700M · 16 GB · 1920×1080"
+    },
+    {
+     "id": "game-r9-5900hx-6800m",
+     "category": "Gaming & creator laptops",
+     "cpu": "Ryzen 9 5900HX",
+     "threads": 16,
+     "ram": 16,
+     "gpu": "rx6800m",
+     "panel": [
+      2560,
+      1440
+     ],
+     "name": "Ryzen 9 5900HX · Radeon RX 6800M · 16 GB · 2560×1440"
+    },
+    {
+     "id": "ultra-r7-5800u-vega",
+     "category": "Laptops & ultrabooks",
+     "cpu": "Ryzen 7 5800U",
+     "threads": 16,
+     "ram": 16,
+     "gpu": "vega_cezanne",
+     "panel": [
+      1920,
+      1080
+     ],
+     "name": "Ryzen 7 5800U · Radeon graphics (Vega, Ryzen 5000) · 16 GB · 1920×1080"
+    },
+    {
+     "id": "desk-i3-12100f-6400",
+     "category": "Desktops & workstations",
+     "cpu": "Core i3-12100F",
+     "threads": 8,
+     "ram": 16,
+     "gpu": "rx6400",
+     "panel": [
+      1920,
+      1080
+     ],
+     "name": "Core i3-12100F · Radeon RX 6400 · 16 GB · 1920×1080"
+    },
+    {
+     "id": "desk-i5-10400-6400",
+     "category": "Desktops & workstations",
+     "cpu": "Core i5-10400",
+     "threads": 12,
+     "ram": 16,
+     "gpu": "rx6400",
+     "panel": [
+      1920,
+      1080
+     ],
+     "name": "Core i5-10400 · Radeon RX 6400 · 16 GB · 1920×1080"
+    },
+    {
+     "id": "desk-i3-12100f-6500xt",
+     "category": "Desktops & workstations",
+     "cpu": "Core i3-12100F",
+     "threads": 8,
+     "ram": 16,
+     "gpu": "rx6500xt",
+     "panel": [
+      1920,
+      1080
+     ],
+     "name": "Core i3-12100F · Radeon RX 6500 XT · 16 GB · 1920×1080"
+    },
+    {
+     "id": "desk-r5-5500-6500xt",
+     "category": "Desktops & workstations",
+     "cpu": "Ryzen 5 5500",
+     "threads": 12,
+     "ram": 16,
+     "gpu": "rx6500xt",
+     "panel": [
+      1920,
+      1080
+     ],
+     "name": "Ryzen 5 5500 · Radeon RX 6500 XT · 16 GB · 1920×1080"
+    },
+    {
+     "id": "desk-i5-9400f-6600",
+     "category": "Desktops & workstations",
+     "cpu": "Core i5-9400F",
+     "threads": 6,
+     "ram": 16,
+     "gpu": "rx6600",
+     "panel": [
+      1920,
+      1080
+     ],
+     "name": "Core i5-9400F · Radeon RX 6600 · 16 GB · 1920×1080"
+    },
+    {
+     "id": "desk-i3-12100f-6600",
+     "category": "Desktops & workstations",
+     "cpu": "Core i3-12100F",
+     "threads": 8,
+     "ram": 16,
+     "gpu": "rx6600",
+     "panel": [
+      1920,
+      1080
+     ],
+     "name": "Core i3-12100F · Radeon RX 6600 · 16 GB · 1920×1080"
+    },
+    {
+     "id": "desk-i5-10400f-6600",
+     "category": "Desktops & workstations",
+     "cpu": "Core i5-10400F",
+     "threads": 12,
+     "ram": 16,
+     "gpu": "rx6600",
+     "panel": [
+      1920,
+      1080
+     ],
+     "name": "Core i5-10400F · Radeon RX 6600 · 16 GB · 1920×1080"
+    },
+    {
+     "id": "desk-i5-12400f-6600",
+     "category": "Desktops & workstations",
+     "cpu": "Core i5-12400F",
+     "threads": 12,
+     "ram": 16,
+     "gpu": "rx6600",
+     "panel": [
+      1920,
+      1080
+     ],
+     "name": "Core i5-12400F · Radeon RX 6600 · 16 GB · 1920×1080"
+    },
+    {
+     "id": "desk-r5-3600-6600",
+     "category": "Desktops & workstations",
+     "cpu": "Ryzen 5 3600",
+     "threads": 12,
+     "ram": 16,
+     "gpu": "rx6600",
+     "panel": [
+      1920,
+      1080
+     ],
+     "name": "Ryzen 5 3600 · Radeon RX 6600 · 16 GB · 1920×1080"
+    },
+    {
+     "id": "desk-r5-5600-6600",
+     "category": "Desktops & workstations",
+     "cpu": "Ryzen 5 5600",
+     "threads": 12,
+     "ram": 16,
+     "gpu": "rx6600",
+     "panel": [
+      1920,
+      1080
+     ],
+     "name": "Ryzen 5 5600 · Radeon RX 6600 · 16 GB · 1920×1080"
+    },
+    {
+     "id": "desk-r5-3600-6600xt",
+     "category": "Desktops & workstations",
+     "cpu": "Ryzen 5 3600",
+     "threads": 12,
+     "ram": 16,
+     "gpu": "rx6600xt",
+     "panel": [
+      1920,
+      1080
+     ],
+     "name": "Ryzen 5 3600 · Radeon RX 6600 XT · 16 GB · 1920×1080"
+    },
+    {
+     "id": "desk-r5-5600x-6650xt",
+     "category": "Desktops & workstations",
+     "cpu": "Ryzen 5 5600X",
+     "threads": 12,
+     "ram": 16,
+     "gpu": "rx6650xt",
+     "panel": [
+      2560,
+      1440
+     ],
+     "name": "Ryzen 5 5600X · Radeon RX 6650 XT · 16 GB · 2560×1440"
+    },
+    {
+     "id": "desk-i5-12400f-6650xt",
+     "category": "Desktops & workstations",
+     "cpu": "Core i5-12400F",
+     "threads": 12,
+     "ram": 16,
+     "gpu": "rx6650xt",
+     "panel": [
+      1920,
+      1080
+     ],
+     "name": "Core i5-12400F · Radeon RX 6650 XT · 16 GB · 1920×1080"
+    },
+    {
+     "id": "desk-r5-3600-6700xt",
+     "category": "Desktops & workstations",
+     "cpu": "Ryzen 5 3600",
+     "threads": 12,
+     "ram": 16,
+     "gpu": "rx6700xt",
+     "panel": [
+      2560,
+      1440
+     ],
+     "name": "Ryzen 5 3600 · Radeon RX 6700 XT · 16 GB · 2560×1440"
+    },
+    {
+     "id": "desk-r5-5600x-6700xt",
+     "category": "Desktops & workstations",
+     "cpu": "Ryzen 5 5600X",
+     "threads": 12,
+     "ram": 16,
+     "gpu": "rx6700xt",
+     "panel": [
+      2560,
+      1440
+     ],
+     "name": "Ryzen 5 5600X · Radeon RX 6700 XT · 16 GB · 2560×1440"
+    },
+    {
+     "id": "desk-i5-12400f-6700xt",
+     "category": "Desktops & workstations",
+     "cpu": "Core i5-12400F",
+     "threads": 12,
+     "ram": 16,
+     "gpu": "rx6700xt",
+     "panel": [
+      2560,
+      1440
+     ],
+     "name": "Core i5-12400F · Radeon RX 6700 XT · 16 GB · 2560×1440"
+    },
+    {
+     "id": "desk-r5-5600x-6750xt",
+     "category": "Desktops & workstations",
+     "cpu": "Ryzen 5 5600X",
+     "threads": 12,
+     "ram": 16,
+     "gpu": "rx6750xt",
+     "panel": [
+      2560,
+      1440
+     ],
+     "name": "Ryzen 5 5600X · Radeon RX 6750 XT · 16 GB · 2560×1440"
+    },
+    {
+     "id": "desk-r5-7500f-6750xt",
+     "category": "Desktops & workstations",
+     "cpu": "Ryzen 5 7500F",
+     "threads": 12,
+     "ram": 16,
+     "gpu": "rx6750xt",
+     "panel": [
+      2560,
+      1440
+     ],
+     "name": "Ryzen 5 7500F · Radeon RX 6750 XT · 16 GB · 2560×1440"
+    },
+    {
+     "id": "desk-r5-5600x-6800",
+     "category": "Desktops & workstations",
+     "cpu": "Ryzen 5 5600X",
+     "threads": 12,
+     "ram": 16,
+     "gpu": "rx6800",
+     "panel": [
+      2560,
+      1440
+     ],
+     "name": "Ryzen 5 5600X · Radeon RX 6800 · 16 GB · 2560×1440"
+    },
+    {
+     "id": "desk-r5-7600-6800",
+     "category": "Desktops & workstations",
+     "cpu": "Ryzen 5 7600",
+     "threads": 12,
+     "ram": 16,
+     "gpu": "rx6800",
+     "panel": [
+      2560,
+      1440
+     ],
+     "name": "Ryzen 5 7600 · Radeon RX 6800 · 16 GB · 2560×1440"
+    },
+    {
+     "id": "desk-r7-5800x-6900xt",
+     "category": "Desktops & workstations",
+     "cpu": "Ryzen 7 5800X",
+     "threads": 16,
+     "ram": 32,
+     "gpu": "rx6900xt",
+     "panel": [
+      2560,
+      1440
+     ],
+     "name": "Ryzen 7 5800X · Radeon RX 6900 XT · 32 GB · 2560×1440"
+    },
+    {
+     "id": "desk-r9-5900x-6900xt",
+     "category": "Desktops & workstations",
+     "cpu": "Ryzen 9 5900X",
+     "threads": 24,
+     "ram": 32,
+     "gpu": "rx6900xt",
+     "panel": [
+      3840,
+      2160
+     ],
+     "name": "Ryzen 9 5900X · Radeon RX 6900 XT · 32 GB · 3840×2160"
+    },
+    {
+     "id": "desk-r7-5800x3d-6950xt",
+     "category": "Desktops & workstations",
+     "cpu": "Ryzen 7 5800X3D",
+     "threads": 16,
+     "ram": 32,
+     "gpu": "rx6950xt",
+     "panel": [
+      2560,
+      1440
+     ],
+     "name": "Ryzen 7 5800X3D · Radeon RX 6950 XT · 32 GB · 2560×1440"
+    },
+    {
+     "id": "desk-r7-7700x-6950xt",
+     "category": "Desktops & workstations",
+     "cpu": "Ryzen 7 7700X",
+     "threads": 16,
+     "ram": 32,
+     "gpu": "rx6950xt",
+     "panel": [
+      3840,
+      2160
+     ],
+     "name": "Ryzen 7 7700X · Radeon RX 6950 XT · 32 GB · 3840×2160"
+    },
+    {
+     "id": "desk-r5-7600-radeon",
+     "category": "Desktops & workstations",
+     "cpu": "Ryzen 5 7600",
+     "threads": 12,
+     "ram": 16,
+     "gpu": "radeon_raphael",
+     "panel": [
+      1920,
+      1080
+     ],
+     "name": "Ryzen 5 7600 · Radeon graphics (Ryzen 7000 desktop) · 16 GB · 1920×1080"
+    },
+    {
+     "id": "desk-r5-7600x-radeon",
+     "category": "Desktops & workstations",
+     "cpu": "Ryzen 5 7600X",
+     "threads": 12,
+     "ram": 16,
+     "gpu": "radeon_raphael",
+     "panel": [
+      2560,
+      1440
+     ],
+     "name": "Ryzen 5 7600X · Radeon graphics (Ryzen 7000 desktop) · 16 GB · 2560×1440"
+    },
+    {
+     "id": "desk-r7-7700-radeon",
+     "category": "Desktops & workstations",
+     "cpu": "Ryzen 7 7700",
+     "threads": 16,
+     "ram": 16,
+     "gpu": "radeon_raphael",
+     "panel": [
+      1920,
+      1080
+     ],
+     "name": "Ryzen 7 7700 · Radeon graphics (Ryzen 7000 desktop) · 16 GB · 1920×1080"
+    },
+    {
+     "id": "desk-r9-7900-radeon",
+     "category": "Desktops & workstations",
+     "cpu": "Ryzen 9 7900",
+     "threads": 24,
+     "ram": 32,
+     "gpu": "radeon_raphael",
+     "panel": [
+      2560,
+      1440
+     ],
+     "name": "Ryzen 9 7900 · Radeon graphics (Ryzen 7000 desktop) · 32 GB · 2560×1440"
+    },
+    {
+     "id": "desk-i5-12400f-7600",
+     "category": "Desktops & workstations",
+     "cpu": "Core i5-12400F",
+     "threads": 12,
+     "ram": 16,
+     "gpu": "rx7600",
+     "panel": [
+      1920,
+      1080
+     ],
+     "name": "Core i5-12400F · Radeon RX 7600 · 16 GB · 1920×1080"
+    },
+    {
+     "id": "desk-r5-7600-7700xt",
+     "category": "Desktops & workstations",
+     "cpu": "Ryzen 5 7600",
+     "threads": 12,
+     "ram": 16,
+     "gpu": "rx7700xt",
+     "panel": [
+      2560,
+      1440
+     ],
+     "name": "Ryzen 5 7600 · Radeon RX 7700 XT · 16 GB · 2560×1440"
+    },
+    {
+     "id": "desk-r5-7500f-7800xt",
+     "category": "Desktops & workstations",
+     "cpu": "Ryzen 5 7500F",
+     "threads": 12,
+     "ram": 16,
+     "gpu": "rx7800xt",
+     "panel": [
+      2560,
+      1440
+     ],
+     "name": "Ryzen 5 7500F · Radeon RX 7800 XT · 16 GB · 2560×1440"
+    },
+    {
+     "id": "desk-i5-9400f-580",
+     "category": "Desktops & workstations",
+     "cpu": "Core i5-9400F",
+     "threads": 6,
+     "ram": 16,
+     "gpu": "rx580",
+     "panel": [
+      1920,
+      1080
+     ],
+     "name": "Core i5-9400F · Radeon RX 580 Series · 16 GB · 1920×1080"
+    },
+    {
+     "id": "desk-r5-3600-580",
+     "category": "Desktops & workstations",
+     "cpu": "Ryzen 5 3600",
+     "threads": 12,
+     "ram": 16,
+     "gpu": "rx580",
+     "panel": [
+      1920,
+      1080
+     ],
+     "name": "Ryzen 5 3600 · Radeon RX 580 Series · 16 GB · 1920×1080"
+    },
+    {
+     "id": "desk-i5-9400f-5500xt",
+     "category": "Desktops & workstations",
+     "cpu": "Core i5-9400F",
+     "threads": 6,
+     "ram": 16,
+     "gpu": "rx5500xt",
+     "panel": [
+      1920,
+      1080
+     ],
+     "name": "Core i5-9400F · Radeon RX 5500 XT · 16 GB · 1920×1080"
+    },
+    {
+     "id": "desk-i5-10400f-5700xt",
+     "category": "Desktops & workstations",
+     "cpu": "Core i5-10400F",
+     "threads": 12,
+     "ram": 16,
+     "gpu": "rx5700xt",
+     "panel": [
+      2560,
+      1440
+     ],
+     "name": "Core i5-10400F · Radeon RX 5700 XT · 16 GB · 2560×1440"
+    },
+    {
+     "id": "desk-r7-3700x-5700xt",
+     "category": "Desktops & workstations",
+     "cpu": "Ryzen 7 3700X",
+     "threads": 16,
+     "ram": 16,
+     "gpu": "rx5700xt",
+     "panel": [
+      2560,
+      1440
+     ],
+     "name": "Ryzen 7 3700X · Radeon RX 5700 XT · 16 GB · 2560×1440"
+    },
+    {
+     "id": "desk-i5-8400-1050ti",
+     "category": "Desktops & workstations",
+     "cpu": "Core i5-8400",
+     "threads": 6,
+     "ram": 16,
+     "gpu": "gtx1050ti",
+     "panel": [
+      1920,
+      1080
+     ],
+     "name": "Core i5-8400 · GTX 1050 Ti · 16 GB · 1920×1080"
+    },
+    {
+     "id": "desk-r5-2600-1060",
+     "category": "Desktops & workstations",
+     "cpu": "Ryzen 5 2600",
+     "threads": 12,
+     "ram": 16,
+     "gpu": "gtx1060",
+     "panel": [
+      1920,
+      1080
+     ],
+     "name": "Ryzen 5 2600 · GTX 1060 6GB · 16 GB · 1920×1080"
+    },
+    {
+     "id": "desk-i3-12100f-a380",
+     "category": "Desktops & workstations",
+     "cpu": "Core i3-12100F",
+     "threads": 8,
+     "ram": 16,
+     "gpu": "arc_a380",
+     "panel": [
+      1920,
+      1080
+     ],
+     "name": "Core i3-12100F · Arc A380 · 16 GB · 1920×1080"
+    },
+    {
+     "id": "desk-r5-5600-a750",
+     "category": "Desktops & workstations",
+     "cpu": "Ryzen 5 5600",
+     "threads": 12,
+     "ram": 16,
+     "gpu": "arc_a750",
+     "panel": [
+      1920,
+      1080
+     ],
+     "name": "Ryzen 5 5600 · Arc A750 · 16 GB · 1920×1080"
     }
    ],
    "panels": {
@@ -3925,11 +5127,129 @@
    ],
    "maxDeviceMemory": 32,
    "minDeviceMemory": 2,
+   "minRelatives": 3,
+   "familyNames": [
+    [
+     "nvidia",
+     "kepler",
+     "GeForce GTX 600 and 700"
+    ],
+    [
+     "nvidia",
+     "maxwell",
+     "GeForce GTX 900"
+    ],
+    [
+     "nvidia",
+     "pascal",
+     "GeForce GTX 10"
+    ],
+    [
+     "nvidia",
+     "turing",
+     "GeForce GTX 16 and RTX 20"
+    ],
+    [
+     "nvidia",
+     "ampere",
+     "GeForce RTX 30"
+    ],
+    [
+     "nvidia",
+     "lovelace",
+     "GeForce RTX 40"
+    ],
+    [
+     "nvidia",
+     "blackwell",
+     "GeForce RTX 50"
+    ],
+    [
+     "amd",
+     "gcn-4",
+     "Radeon RX 400 and 500"
+    ],
+    [
+     "amd",
+     "gcn-5",
+     "Radeon Vega"
+    ],
+    [
+     "amd",
+     "rdna-1",
+     "Radeon RX 5000"
+    ],
+    [
+     "amd",
+     "rdna-2",
+     "Radeon RX 6000 and 680M (RDNA 2)"
+    ],
+    [
+     "amd",
+     "rdna-3",
+     "Radeon RX 7000 and 780M (RDNA 3)"
+    ],
+    [
+     "amd",
+     "rdna-4",
+     "Radeon RX 9000 (RDNA 4)"
+    ],
+    [
+     "intel",
+     "gen-9",
+     "Intel UHD Graphics 600"
+    ],
+    [
+     "intel",
+     "gen-11",
+     "Intel Iris Plus (10th generation)"
+    ],
+    [
+     "intel",
+     "gen-12-lp",
+     "Intel Iris Xe and UHD Graphics 700"
+    ],
+    [
+     "intel",
+     "gen-12-hp",
+     "Intel Arc A"
+    ],
+    [
+     "intel",
+     "xe-lpg",
+     "Intel Arc graphics of Core Ultra"
+    ],
+    [
+     "intel",
+     "xe-2-lpg",
+     "Intel Arc graphics of Core Ultra 200V"
+    ],
+    [
+     "intel",
+     "xe-2-hpg",
+     "Intel Arc B"
+    ]
+   ],
+   "makerNames": {
+    "nvidia": "NVIDIA",
+    "amd": "AMD",
+    "intel": "Intel"
+   },
    "nameAliases": [
     [
      "AMD",
      "AMD Radeon 780M Graphics",
      "AMD Radeon(TM) 780M Graphics"
+    ],
+    [
+     "AMD",
+     "AMD Radeon RX 570 Series",
+     "Radeon RX 570 Series"
+    ],
+    [
+     "AMD",
+     "AMD Radeon RX 580 Series",
+     "Radeon RX 580 Series"
     ]
    ]
   };

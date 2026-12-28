@@ -26,8 +26,9 @@
   var GPU_BY_KEY = {}, GPU_BY_RENDERER = {}, GPU_BY_NAME = {}, PRESET_BY_ID = {};
   D.gpus.forEach(function (g) { GPU_BY_KEY[g.key] = g; GPU_BY_RENDERER[g.renderer] = g; if (!GPU_BY_NAME[g.token + '|' + g.name]) GPU_BY_NAME[g.token + '|' + g.name] = g; });   // a name shared by several chips: the first row (the old shapes carry no id)
   D.presets.forEach(function (p) { PRESET_BY_ID[p.id] = p; });
-  var ALIAS = {};
+  var ALIAS = {}, FAMILY = {};
   (D.nameAliases || []).forEach(function (a) { ALIAS[a[0] + '|' + a[1]] = a[2]; });
+  D.familyNames.forEach(function (f) { FAMILY[f[0] + '|' + f[1]] = f[2]; });
 
   function deviceMemory(ram) {
     var r = Number(ram);
@@ -116,13 +117,19 @@
     var g = GPU_BY_KEY[preset.gpu], out = [];
     var ht = hostThreads(host), hm = hostMemory(host);
     if (ht !== null && preset.threads > ht) out.push('needs ' + preset.threads + ' threads, this PC has ' + ht);
-    if (hm !== null && deviceMemory(preset.ram) !== hm) out.push('reports ' + deviceMemory(preset.ram) + ' GB memory, this PC reports ' + hm + ' GB');
+    if (hm !== null && deviceMemory(preset.ram) !== hm && !allowedRam(g, host).some(function (r) { return r >= g.usualRam; })) out.push('is not sold with the memory this PC has (' + hm + ' GB)');      // (another usual memory size of this machine is as real)
     if (!gpuWindowsOk(g, host)) out.push('is not sold with ' + hostOs(host));
     var okPanel = allowedPanels(g, host).some(function (p) { return p.w === preset.panel[0] && p.h === preset.panel[1]; });
     if (!okPanel) out.push('has a ' + preset.panel[0] + 'x' + preset.panel[1] + " screen that does not fit this PC's screen and scale");
     return out;
   }
   function fittingPresets(host) { return D.presets.filter(function (p) { return presetFitProblems(p, host).length === 0; }); }
+  // The memory this machine has when it is claimed on `host`, and its name with it (profile_rules.py preset_ram, preset_name).
+  function presetRam(preset, host) {
+    var g = GPU_BY_KEY[preset.gpu], fits = allowedRam(g, host);
+    return contains(fits, preset.ram) || !fits.length ? preset.ram : usualFirst(fits, g.usualRam)[0];
+  }
+  function presetName(preset, host) { return preset.cpu + ' \u00b7 ' + GPU_BY_KEY[preset.gpu].short + ' \u00b7 ' + presetRam(preset, host) + ' GB \u00b7 ' + preset.panel[0] + '\u00d7' + preset.panel[1]; }
 
   function vendorToken() {
     var blob = Array.prototype.slice.call(arguments).map(function (t) { return String(t || ''); }).join(' ').toLowerCase();
@@ -249,7 +256,7 @@
     if (typeof preset === 'string') preset = PRESET_BY_ID[preset];
     var g = GPU_BY_KEY[preset.gpu];
     var ramOk = allowedRam(g, host);
-    var useRam = contains(ramOk, ram) ? ram : (contains(ramOk, preset.ram) ? preset.ram : (ramOk.length ? usualFirst(ramOk, g.usualRam)[0] : preset.ram));
+    var useRam = contains(ramOk, ram) ? ram : presetRam(preset, host);
     var panOk = allowedPanels(g, host), usePanel = null;
     var cands = (panel ? [panel] : []).concat([preset.panel]);
     for (var i = 0; i < cands.length && !usePanel; i++) {
@@ -276,12 +283,32 @@
   // is_this_machine).  A random profile never does, a profile made by hand may.
   function isThisMachine(p, host) {
     var g = hostGpu(host);
-    return !!g && p.gpu === g.key && p.threads === hostThreads(host) && deviceMemory(p.ram) === hostMemory(host);
+    return !!g && p.gpu === g.key && p.threads === hostThreads(host) && deviceMemory(presetRam(p, host)) === hostMemory(host);
   }
-  function pickPreset(rng, host, category) {
-    var pool = fittingPresets(host).filter(function (p) { return !category || p.category === category; });
-    if (!pool.length) pool = fittingPresets(host);
-    if (!pool.length) pool = D.presets;
+  // Relatives of this PC's own card (profile_rules.py says why).  host.family is [maker, generation], worked out by the server (host_family).
+  function hostFamily(host) { return host && host.family && host.family[0] ? host.family : ['', '']; }
+  function familyName(family) { return FAMILY[family[0] + '|' + family[1]] || ((D.makerNames[family[0]] || '') + (family[1] ? ' ' + family[1] : '')).trim(); }
+  function kinship(gpu, host) {
+    var own = hostFamily(host);
+    if (!own[0]) return '';
+    return gpu.family[0] !== own[0] ? 'other' : own[1] && gpu.family[1] === own[1] ? 'same' : 'maker';
+  }
+  function relatedPresets(host, presets) {
+    var rings = [['same', ['same']], ['maker', ['same', 'maker']]];
+    presets = presets || fittingPresets(host);
+    for (var i = 0; i < rings.length; i++) {
+      var found = presets.filter(function (p) { return contains(rings[i][1], kinship(GPU_BY_KEY[p.gpu], host)) && !isThisMachine(p, host); }), machines = {};
+      found.forEach(function (p) { machines[p.cpu + '|' + p.gpu] = 1; });
+      if (Object.keys(machines).length >= D.minRelatives) return [found, rings[i][0]];
+    }
+    return [presets.slice(), ''];
+  }
+  function pickPreset(rng, host, category, strict) {
+    var fits = fittingPresets(host);
+    if (!fits.length) fits = D.presets;
+    if (strict) fits = relatedPresets(host, fits)[0];
+    var pool = fits.filter(function (p) { return !category || p.category === category; });
+    if (!pool.length) pool = fits;
     var others = pool.filter(function (p) { return !isThisMachine(p, host); });     // fix 20: never this PC's own CPU / GPU tuple (unless it is all there is)
     return rng.choice(others.length ? others : pool);
   }
@@ -296,8 +323,8 @@
     });
     return pool;
   }
-  function randomHardware(rng, host, category) {
-    var pre = pickPreset(rng, host, category), g = GPU_BY_KEY[pre.gpu];
+  function randomHardware(rng, host, category, strict) {
+    var pre = pickPreset(rng, host, category, strict), g = GPU_BY_KEY[pre.gpu];
     var ramList = allowedRam(g, host); if (!ramList.length) ramList = [pre.ram];
     var ram = rng.choice(usualFirst(ramList, g.usualRam));
     var panList = allowedPanels(g, host); if (!panList.length) panList = [{ w: pre.panel[0], h: pre.panel[1] }];
@@ -340,6 +367,7 @@
     data: D, pyRound: pyRound, deviceMemory: deviceMemory, gpuByKey: gpuByKey, gpuSpec: gpuSpec, presetById: function (id) { return PRESET_BY_ID[id] || null; },
     allowedThreads: allowedThreads, allowedRam: allowedRam, allowedPanels: allowedPanels, gpuWindowsOk: gpuWindowsOk,
     presetFitProblems: presetFitProblems, fittingPresets: fittingPresets, normalizeProfile: normalizeProfile, issues: issues,
+    presetRam: presetRam, presetName: presetName, hostFamily: hostFamily, familyName: familyName, kinship: kinship, relatedPresets: relatedPresets,
     hardIssues: hardIssues, profileFromPreset: profileFromPreset, hostGpu: hostGpu, isThisMachine: isThisMachine, pickPreset: pickPreset, panelPool: panelPool, randomHardware: randomHardware,
     cssScreen: cssScreen, reportedThreads: reportedThreads, reportedDeviceMemory: reportedDeviceMemory, userAgent: userAgent,
     limitsOff: limitsOff, effectiveHost: effectiveHost, hostDifferences: hostDifferences,

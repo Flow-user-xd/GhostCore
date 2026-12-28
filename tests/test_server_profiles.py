@@ -21,7 +21,9 @@ import profile_rules as pr  # noqa: E402
 COPY = sorted(n for n in os.listdir(ROOT) if n.endswith('.py')) + ['index.html', 'index.css', 'app.js', 'boot.js', 'matrix_bg.js', 'rabbit.js', 'favicon.ico']
 TOKEN = 'unit-test-token-0123456789abcdef0123456789'
 HOST_RAW = {'threads': 12, 'deviceMemory': 16, 'screen': [1920, 1080], 'avail': [1920, 1032], 'dpr': 1,
-            'uad': {'platformVersion': '19.0.0'}, 'uadPlatform': 'Windows'}
+            'uad': {'platformVersion': '19.0.0'}, 'uadPlatform': 'Windows',
+            'gl': {'vendor': 'Google Inc. (AMD)', 'renderer': 'ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001681) Direct3D11 vs_5_0 ps_5_0, D3D11)'},
+            'webgpu': {'vendor': 'amd', 'architecture': 'rdna-2'}}
 
 
 def free_port():
@@ -106,8 +108,11 @@ class ServerProfileRuleTests(unittest.TestCase):
         profs = data['profiles'] if isinstance(data, dict) else data
         self.assertGreaterEqual(len(profs), 1)
         host = self.host()
+        self.assertEqual(host['family'], ['amd', 'rdna-2'], 'the dashboard is told which family the card of this PC belongs to')
         for p in profs:
             self.assertEqual(pr.issues(p, host), [], p['name'])
+            self.assertEqual(pr.kinship(pr.gpu_spec(p['hardware']['webGlVendor'], p['hardware']['webGlRenderer']), host), 'same', p['name'])
+            self.assertNotIn('group', p, 'groups are made by the person')
 
     def test_b_deleting_every_profile_keeps_the_list_empty(self):
         # Regression: after "delete all" and a restart the two starter profiles came back, because an empty saved list was treated like

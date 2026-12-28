@@ -37,6 +37,9 @@ backups/
 # The dashboard access token (anyone holding it can drive your profiles)
 ghostcore.token
 
+# Whole profiles in one file, with cookies and logins ("Take to another PC")
+*.gcprofile
+
 # Safety copies made before automated fixes
 _pre_fix_backup/
 

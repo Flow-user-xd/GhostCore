@@ -375,6 +375,13 @@ def choices(profile, host, report, place, seen=None):
         out.append('WebRTC is switched off. Websites can tell, and hardly any ordinary Chrome is like that.')
     out += [f'You allowed more than this PC has. {text[0].upper() + text[1:]}.' if text[:9] != 'navigator' else f'You allowed more than this PC has: {text}.'
             for _code, text in profile_rules.host_differences(profile, host)]
+    hw = profile.get('hardware') or {}
+    card = profile_rules.gpu_spec(hw.get('webGlVendor'), hw.get('webGlRenderer'))
+    kin, family = profile_rules.kinship(card, host) if card else '', profile_rules.host_family(host)
+    if kin in ('maker', 'other'):
+        real = profile_rules.family_name(family)
+        out.append(f'The profile says it has a graphics card called {card.name}. The real card is {"of another generation" if kin == "maker" else "from " + profile_rules.MAKER_NAMES[family[0]]} ({real}). '
+                   'Only the name is changed: what the card can do and the pictures it draws are those of the real one, and a website that knows the cards well can notice.')
     if profile.get('automationPort') is True:
         out.append('The automation port is open while this profile runs: any program on this PC can use it to control the browser and read its cookies.')
     if proxied and proxy.get('privateNetwork') is True:

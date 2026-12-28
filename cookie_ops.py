@@ -110,6 +110,16 @@ def to_cdp_cookie(c, now=None):
         exp = 0
     if c.get('session'):
         exp = 0
+    # Where the cookie was set: Chrome is about to send a cookie from an http page to http pages only.  Not known: like a cookie from before that rule.
+    if c.get('sourceScheme') in ('Secure', 'NonSecure', 'Unset'):
+        param['sourceScheme'] = c['sourceScheme']
+        port = c.get('sourcePort')
+        param['sourcePort'] = port if type(port) is int and (port == -1 or 0 < port < 65536) else -1
+    elif not secure:
+        param['sourceScheme'], param['sourcePort'] = 'Unset', -1
+    if c.get('priority') in ('Low', 'Medium', 'High'):
+        param['priority'] = c['priority']
+
     persisted_session = False
     if exp > 0:
         param['expires'] = exp
@@ -239,8 +249,9 @@ def export_cookies(conn):
             item['expirationDate'] = int(c['expires'])
         if c.get('sameSite'):
             item['sameSite'] = c['sameSite']
-        if c.get('partitionKey'):
-            item['partitionKey'] = c['partitionKey']
+        for key in ('partitionKey', 'sourceScheme', 'sourcePort', 'priority'):
+            if c.get(key):
+                item[key] = c[key]
         out.append(item)
     return out
 

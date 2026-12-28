@@ -1,7 +1,7 @@
 """The pool Randomize draws from must be wide (so a random profile is rarely a copy of the PC it runs on) and every entry must be real.
 
-Fix 7 added 30 graphics chips and 53 machines.  These tests keep three promises:
-  * every PCI id is the one in the public PCI-ID listing (the numbers below were checked against pci-ids.ucw.cz, version 2026.12.04),
+Fix 7 added 30 graphics chips and 53 machines, wave 5 another 10 and 46.  These tests keep three promises:
+  * every PCI id is the one in the public PCI-ID listing (the numbers below were checked against pci-ids.ucw.cz, versions 2026.12.04 and 2026.12.27),
   * every CPU label carries the thread count that CPU really has,
   * on a 12-thread / 16 GB laptop (the PC this was built on) a random profile is the PC's own graphics chip only rarely.
 """
@@ -29,6 +29,9 @@ LISTING = {
     'rx6600xt': (0x73FF, 'Radeon RX 6600 XT'), 'rx6650xt': (0x73EF, 'Radeon RX 6650 XT'), 'rx6700xt': (0x73DF, 'Radeon RX 6700 XT'),
     'rx7600': (0x7480, 'Radeon RX 7600'), 'vega_renoir': (0x1636, 'Renoir [Radeon Vega Series]'),
     'vega_cezanne': (0x1638, 'Cezanne [Radeon Vega Series]'),
+    'rx6400': (0x743F, 'Radeon RX 6400'), 'rx6750xt': (0x73DF, 'Radeon RX 6750 XT'), 'rx6800': (0x73BF, 'Radeon RX 6800'), 'rx6900xt': (0x73BF, 'Radeon RX 6900 XT'),
+    'rx6950xt': (0x73A5, 'Radeon RX 6950 XT'), 'rx6500m': (0x743F, 'Radeon RX 6500M'), 'rx6600m': (0x73FF, 'Radeon RX 6600M'), 'rx6700m': (0x73DF, 'Radeon RX 6700M'),
+    'rx6800m': (0x73DF, 'Radeon RX 6800M'), 'radeon_raphael': (0x164E, 'Raphael'),
 }
 
 # CPU label -> threads the CPU really has (cores x SMT; Intel hybrid cores counted as the OS counts them).  Every CPU a fix-7 preset
@@ -40,6 +43,8 @@ CPU_THREADS = {
     'Core i5-9400F': 6, 'Core i7-9700': 8, 'Core i3-10100F': 8, 'Core i5-10400F': 12, 'Core i5-11400F': 12, 'Core i5-11400': 12,
     'Ryzen 5 2600': 12, 'Ryzen 5 3500': 6, 'Ryzen 3 3100': 8, 'Ryzen 5 3600': 12, 'Ryzen 5 4500': 12, 'Ryzen 5 5500': 12,
     'Ryzen 5 5600': 12, 'Ryzen 5 5600X': 12, 'Core i5-12400F': 12, 'Ryzen 5 7500F': 12, 'Ryzen 5 7600': 12,
+    'Ryzen 7 5800H': 16, 'Ryzen 9 5900HX': 16, 'Ryzen 7 5800U': 16, 'Core i3-12100F': 8, 'Core i5-10400': 12, 'Ryzen 7 5800X': 16, 'Ryzen 9 5900X': 24, 'Ryzen 7 5800X3D': 16,
+    'Ryzen 7 7700X': 16, 'Ryzen 5 7600X': 12, 'Ryzen 7 7700': 16, 'Ryzen 9 7900': 24, 'Ryzen 7 3700X': 16,
 }
 
 # The PC this was developed on (what host_info reads from a real browser): Windows 11 laptop, Ryzen 6000 with a Radeon 680M.

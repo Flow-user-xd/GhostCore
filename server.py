@@ -22,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 import uuid
@@ -38,12 +39,14 @@ import firewall
 import geo_lookup
 import host_info
 import profile_check
+import profile_move
 import profile_rules
 import report as report_mod
 import secure_store
 import setup_portable_chromium as setup
 import stealth_engine
 import store as store_mod
+import tray
 from proxy_bridge import is_local_address, split_host_port
 
 if sys.platform == 'win32':
@@ -106,7 +109,7 @@ PROFILES_FILE = os.path.join(BASE_DIR, 'profiles.json')
 PROXIES_FILE = os.path.join(BASE_DIR, 'proxies.json')
 PROFILES_BASE_DIR = stealth_engine.PROFILES_DIR            # one folder per profile: <id>_<name>
 settings = app_settings.Settings(os.path.join(BASE_DIR, 'settings.json'), logger)
-activity = activity_mod.Activity(os.path.join(BASE_DIR, 'activity.json'), logger)             # traffic, and where each profile came out the last time
+activity = activity_mod.Activity(None, logger)             # traffic, and where each profile came out the last time.  main() gives it its file: who only imports this module (the tests) leaves the numbers alone
 GEO_LOOKUP_ENABLED = os.environ.get('GHOSTCORE_GEO_LOOKUP', '1').strip() != '0'
 
 
@@ -176,6 +179,7 @@ def _forget_process(profile_id):
     info = running_processes.pop(profile_id, None)
     if not isinstance(info, dict):
         return
+    activity.closed(profile_id)
     stealth_engine.stop_supervisor(way_to(info))
     if info.get('bridge') is not None:
         try:
@@ -230,6 +234,8 @@ def _default_profiles(host=None):
     first fitting machine of each kind in profile_rules.PRESETS, so they follow the same rules as every other profile)."""
     out = []
     fits = profile_rules.fitting_presets(host) or list(profile_rules.PRESETS)
+    if settings.get('strictGpu'):
+        fits = profile_rules.related_presets(host, fits)[0]
     picks = []
     for cats in (('Laptops & ultrabooks', 'Gaming & creator laptops'), ('Desktops & workstations',)):
         found = next((p for p in fits if p.category in cats), None) or fits[0]
@@ -241,8 +247,7 @@ def _default_profiles(host=None):
         gpu = profile_rules.GPU_BY_KEY[preset.gpu]
         out.append({
             "id": "prof-%d" % i,
-            "name": preset.name,
-            "group": "Desktops" if preset.category.startswith('Desktops') else "Laptops",
+            "name": profile_rules.preset_name(preset, host),
             "tags": [hw['os'], gpu.short if hasattr(gpu, 'short') and gpu.short else preset.gpu, "Stealth"],
             "status": "stopped",
             "os": hw['os'],
@@ -299,10 +304,15 @@ def _convert_to_windows(data):
         logger.error(f"Failed to convert non-Windows profiles: {e}")
 
 
+def _with_family(host):
+    """... and to which family its graphics card belongs (['amd', 'rdna-2']): the dashboard cannot work that out by itself."""
+    return dict(host, family=list(profile_rules.host_family(host))) if host else host
+
+
 def _host(wait=0.0):
     """What this PC really is (host_info): threads, memory, screen, scale, Windows version.  Never raises."""
     try:
-        return host_info.limits(CHROME_EXEC, wait=wait)
+        return _with_family(host_info.limits(CHROME_EXEC, wait=wait))
     except Exception as e:
         logger.warning(f"[Host] {e}")
         return None
@@ -824,6 +834,113 @@ def clear_profile_cookies(profile_id):
     return True, None
 
 
+# ---------------------------------------------------------------------------------------------- moving a whole profile (profile_move.py)
+_incoming = {}                     # ticket -> {'unpack', 'at', 'n'}: profiles that are being brought in; the dashboard sends the decrypted stream piece by piece
+_incoming_lock = threading.Lock()
+INCOMING_SECONDS = 1200            # one that nobody goes on with is dropped
+# What a profile from outside may bring with it.  Its extensions come as folders of their own; an open door (automation port, private addresses) stays closed until the person opens it here.
+_MOVED_KEYS = {'id', 'name', 'group', 'notes', 'tags', 'os', 'browser', 'useragent', 'resolution', 'hardware', 'proxy', 'storage', 'startUrl', 'keepCache', 'fingerprintSeed', 'canvasSeed',
+               'acceptLanguage', 'locale', 'timezone', 'lat', 'lng'}
+
+
+def pack_profile(profile, close_it):
+    """(what is in it, the stream) for one profile.  The caller holds its lock until the stream is read to the end.  `close_it`: an open browser may be closed for this; it hands
+    out its cookies first, because many logins end with the browser."""
+    pid = profile['id']
+    folder = get_profile_user_data_dir(pid)
+    sweep_closed_browsers()
+    is_open = lambda: pid in running_processes or cdp_client.find_running_browser(folder)
+    if pid in _launching or (is_open() and not close_it):
+        raise ApiError(409, 'The browser of this profile is open, so its files change all the time. Stop it first.', open=True)
+    try:
+        cookies = export_profile_cookies(pid)
+    except (cookie_ops.CookieError, cdp_client.CdpError) as e:
+        raise ApiError(409, f'The cookies could not be read, so nothing was packed. {e}')
+    if is_open():
+        stop_profile(pid)
+        if is_open():
+            raise ApiError(409, 'The browser of this profile could not be closed, so nothing was packed.', open=True)
+    record = {k: v for k, v in profile.items() if k in _MOVED_KEYS}
+    if secure_store.is_protected(str((record.get('proxy') or {}).get('password') or '')):
+        record['proxy'] = dict(record['proxy'], password='')            # sealed by another Windows user: of no use to anybody
+    own, _notes = stealth_engine.usable_extensions(profile.get('customExtensions'), folder)
+    extensions = [profile_move.own_extension(f) for f in own] + profile_move.installed_extensions(folder)
+    files = profile_move.files_of(folder)
+    about = {'profile': record, 'engine': stealth_engine.get_installed_chromium_version()[1], 'created': int(time.time()), 'cookies': len(cookies), 'bytes': sum(size for _r, _p, size in files),
+             'extensions': [{'name': e['name'], 'id': e['id']} for e in extensions]}
+    logger.info(f"[Move] '{pid}' is packed: {len(files)} files, {about['bytes'] // 1048576} MB, {len(cookies)} cookies, {len(extensions)} extensions.")
+    return about, profile_move.pack(about, cookies, files, extensions)
+
+
+def _drop_incoming(ticket=None):
+    """Forget one, or all that nobody goes on with."""
+    with _incoming_lock:
+        gone = [_incoming.pop(t) for t in list(_incoming) if t == ticket or time.time() - _incoming[t]['at'] > INCOMING_SECONDS]
+    for one in gone:
+        one['unpack'].close()
+
+
+def _machine_of(profile):
+    hw, res = profile.get('hardware') or {}, profile.get('resolution') or {}
+    card = profile_rules.gpu_spec(hw.get('webGlVendor'), hw.get('webGlRenderer'))
+    return {'graphics card': card.name if card else str(hw.get('webGlRenderer'))[:80], 'CPU threads': hw.get('cpuCores'), 'memory': f"{hw.get('memoryGb')} GB",
+            'screen': f"{res.get('width')} x {res.get('height')}", 'system': profile.get('os')}
+
+
+def _place_for(record):
+    """The folder for a profile that is brought in.  It keeps its id when that is free here; another id must not change its canvas and audio noise."""
+    ids, old = {p.get('id') for p in load_profiles()}, record.get('id')
+    seed = record.get('fingerprintSeed') or record.get('canvasSeed') or old
+    for new in (old, f'prof-{int(time.time() * 1000)}-{secrets.token_hex(3)}'):
+        if is_valid_profile_id(new) and new not in ids:
+            folder = stealth_engine.resolve_user_data_dir(PROFILES_BASE_DIR, new, record.get('name'))
+            if not os.path.exists(folder):
+                if new != old:
+                    record.update(id=new, fingerprintSeed=str(seed)[:200])
+                return folder
+    raise ApiError(409, 'There is no free place for this profile. Try again.')
+
+
+def take_in_profile(unpack, with_extensions):
+    """The unpacked files become a profile of this GhostCore.  Either all of it is there afterwards, or nothing."""
+    record = {k: v for k, v in unpack.about['profile'].items() if k in _MOVED_KEYS}
+    if isinstance(record.get('proxy'), dict):
+        record['proxy'].pop('privateNetwork', None)
+    folder = _place_for(record)
+    _checked_profiles([record])
+    known, stored = unpack.about['extensions'], os.path.join(unpack.folder, profile_move.EXTENSIONS_FOLDER)
+    if not with_extensions:
+        shutil.rmtree(profile_move.long_path(stored), ignore_errors=True)
+    os.makedirs(os.path.join(unpack.folder, 'Default'), exist_ok=True)
+    for attempt in range(12):
+        try:
+            os.rename(unpack.folder, folder)
+            break
+        except OSError:
+            if attempt == 11:
+                raise
+            time.sleep(0.5)                                             # a virus scanner looks at the new files
+    try:
+        stealth_engine.remember_folder_owner(folder, record['id'])
+        record['customExtensions'] = []
+        for n, e in enumerate(known if with_extensions else []):
+            place = os.path.join(folder, profile_move.extension_place(known, n))
+            if os.path.isfile(os.path.join(place, 'manifest.json')):
+                record['customExtensions'].append(place)
+                if e['id'] and e['id'] not in profile_move.extension_ids(place):
+                    profile_move.rename_data(folder, e['id'], profile_move.extension_ids(place)[0])
+        before = _machine_of(record)
+        update_profiles([record])
+        after = _machine_of(record)
+        cookies = import_profile_cookies(record['id'], unpack.cookies)
+    except Exception:
+        update_profiles(remove=[record['id']])
+        shutil.rmtree(profile_move.long_path(folder), ignore_errors=True)
+        raise
+    logger.info(f"[Move] '{record['id']}' was brought in: {unpack.files} files, {cookies['count']} cookies ({cookies['failed']} refused), {len(record['customExtensions'])} extensions.")
+    return record, cookies, [f'{what}: {before[what]} \u2192 {after[what]}' for what in before if before[what] != after[what]]
+
+
 # ---------------------------------------------------------------------------------------------- proxies: test and watch
 def test_single_proxy(px, look_up=True):
     """Does this proxy really work (reached, logged in, a connection to a website opened through it), and where does it come out?"""
@@ -1095,6 +1212,7 @@ def open_profile(profile, port=None, url=None, accept=frozenset()):
     pid, port, bridge = stealth_engine.launch_stealth_profile(
         port=port, port_reserved=port is not None, wait=True, details=details, url=url or _safe_start_url(profile.get('startUrl')), engine=engine, **arguments, **place)
     count_traffic(bridge, profile['id'], profile.get('proxy') or {})
+    activity.opened(profile['id'])
     if now:
         activity.came_out(profile['id'], now)
     info = {"id": profile['id'], "pid": pid, "port": port, "line": details.get('where') if port is None else None, "bridge": bridge, "user_data_dir": details['user_data_dir'],
@@ -1262,6 +1380,19 @@ def _looks_like_browser_data(path):
     return os.path.isdir(path) and not os.path.islink(path) and any(os.path.exists(os.path.join(path, n)) for n in ('Default', 'Local State', 'ghostcore_ext'))
 
 
+PASSING_FOLDERS = ('_erasing_', '_incoming_')         # on their way out of the disk, or into the list (see "moving a whole profile")
+
+
+def tidy_profiles_folder():
+    """Remove what a GhostCore that was killed in the middle of it left behind."""
+    try:
+        for name in os.listdir(PROFILES_BASE_DIR):
+            if name.startswith(PASSING_FOLDERS):
+                shutil.rmtree(profile_move.long_path(os.path.join(PROFILES_BASE_DIR, name)), ignore_errors=True)
+    except OSError as e:
+        logger.warning(f'[Profiles] {e}')
+
+
 def erase_browser_data(path):
     """Delete one profile's browser folder (cookies, logins, history ...) for good.  Raises OSError / ValueError when it does not."""
     base = os.path.realpath(PROFILES_BASE_DIR)
@@ -1283,6 +1414,7 @@ def erase_browser_data(path):
             if attempt == 11:
                 raise
             time.sleep(0.5)                          # a browser that has just closed holds its files a moment longer
+    doomed = profile_move.long_path(doomed)          # (websites with long names make files that Windows finds, and deletes, only under this kind of path)
     shutil.rmtree(doomed, ignore_errors=True)
     if os.path.isdir(doomed):
         time.sleep(1.0)
@@ -1312,7 +1444,7 @@ def leftover_folders():
         owner = stealth_engine.folder_owner(path)
         if os.path.normcase(os.path.abspath(path)) in used or owner in ids or not _looks_like_browser_data(path):
             continue
-        if name.startswith('_erasing_') or (owner is None and any(name.startswith(i + '_') for i in ids)):
+        if name.startswith(PASSING_FOLDERS) or (owner is None and any(name.startswith(i + '_') for i in ids)):
             continue
         out.append({'folder': name, 'megabytes': round(_folder_size(path, deadline) / 1048576, 1), 'lastUsed': int(os.path.getmtime(path))})
     return out
@@ -1861,6 +1993,18 @@ def _records(data, key):
     return value
 
 
+GROUP_LIMIT, NOTES_LIMIT = 60, 4000
+
+
+def _plain_text(value, limit, lines=False):
+    """What a person typed, without control characters; '' for anything that is no text.  `lines`: it may have several, and keeps its spaces."""
+    if not isinstance(value, str):
+        return ''
+    text = ''.join(c if c == '\n' or unicodedata.category(c) not in ('Cc', 'Cs', 'Zl', 'Zp') else ' ' for c in value.replace('\r\n', '\n').replace('\r', '\n'))
+    text = '\n'.join(row.rstrip() for row in text.split('\n')) if lines else ' '.join(text.split())
+    return text.strip()[:limit].rstrip()
+
+
 def _checked_profiles(profiles):
     seen = set()
     for p in profiles:
@@ -1877,6 +2021,12 @@ def _checked_profiles(profiles):
         if not isinstance(p.get('name'), str) or not p['name'].strip():
             p['name'] = p['id']
         p['name'] = p['name'][:120]
+        for key, limit in (('group', GROUP_LIMIT), ('notes', NOTES_LIMIT)):
+            text = _plain_text(p.get(key), limit, lines=key == 'notes')
+            if text:
+                p[key] = text
+            else:
+                p.pop(key, None)
     return profiles
 
 
@@ -1933,7 +2083,7 @@ def notes_for(info):
 
 def api_version(req, data):
     major_v, full_v = stealth_engine.get_installed_chromium_version()
-    return {"major": major_v, "full": full_v}
+    return {"major": major_v, "full": full_v, "icon": _icon['tray'] is not None}
 
 
 def api_host(req, data):
@@ -1945,7 +2095,7 @@ def api_host(req, data):
 
 
 def api_host_refresh(req, data):
-    return {"host": host_info.refresh(CHROME_EXEC), "pending": False}
+    return {"host": _with_family(host_info.refresh(CHROME_EXEC)), "pending": False}
 
 
 def api_profiles(req, data):
@@ -2138,6 +2288,96 @@ def api_report(req, data):
     return {"text": report_text()}
 
 
+_pack_problem = {'text': ''}
+
+
+def api_pack(req, data):
+    """{"id": ..., "close": true}: one whole profile as a stream.  The dashboard encrypts it while it arrives.  `close`: its browser may be closed for this."""
+    pid = data.get('id')
+    profile = next((p for p in load_profiles() if p.get('id') == pid), None)
+    if profile is None or not is_valid_profile_id(pid):
+        raise ApiError(404, 'This profile does not exist any more.')
+    _pack_problem['text'] = ''
+    with profile_lock(pid):                                 # nobody starts it meanwhile
+        about, blocks = pack_profile(profile, data.get('close') is True)
+        try:
+            req.send_stream(blocks)
+        except (profile_move.MoveError, OSError) as e:      # too late for an answer: the stream breaks off, and the dashboard asks why
+            if not isinstance(e, ConnectionError):
+                logger.warning(f"[Move] '{pid}' could not be packed: {e}")
+                _pack_problem['text'] = str(e) if isinstance(e, profile_move.MoveError) else f'A file could not be read ({e.strerror or e}).'
+
+
+def api_pack_problem(req, data):
+    return {"problem": _pack_problem['text']}
+
+
+def api_unpack_start(req, data):
+    if not get_chrome_executable():
+        raise ApiError(409, 'Install the browser engine first: it has to put the cookies in.', notInstalled=True)
+    if chromium_install_state.get('status') in ENGINE_BUSY:
+        raise ApiError(409, 'The browser engine is being installed. Try again when that is finished.')
+    _drop_incoming()
+    ticket = secrets.token_urlsafe(16)
+    with _incoming_lock:
+        if len(_incoming) >= 3:
+            raise ApiError(409, 'Other profiles are being brought in right now. Wait until they are done.')
+        _incoming[ticket] = {'unpack': profile_move.Unpack(os.path.join(PROFILES_BASE_DIR, f'_incoming_{uuid.uuid4().hex[:12]}')), 'at': time.time(), 'n': 0, 'lock': threading.Lock()}
+    return {"success": True, "ticket": ticket}
+
+
+def _incoming_one(ticket):
+    with _incoming_lock:
+        one = _incoming.get(str(ticket))
+    if one is None:
+        raise ApiError(404, 'This was stopped, or it took too long. Start again.')
+    one['at'] = time.time()
+    return one
+
+
+def api_unpack_part(req, body):
+    """The next piece of the decrypted stream (?ticket=...&n=0, 1, 2 ...; the body is the piece itself).  Says what is in the file as soon as that is known."""
+    ticket = req.query.get('ticket', '')
+    one = _incoming_one(ticket)
+    unpack = one['unpack']
+    try:
+        with one['lock']:
+            if req.query.get('n') != str(one['n']):
+                raise profile_move.MoveError('A piece of the file got lost on the way. Start again.')
+            one['n'] += 1
+            unpack.feed(body)
+        about = unpack.about
+        if about and setup.version_key(about['engine'])[:1] > setup.version_key(stealth_engine.get_installed_chromium_version()[1])[:1]:
+            raise profile_move.MoveError(f"This profile was used with Chromium {about['engine']}, and an older engine cannot read its files. Update the browser engine on this PC first.")
+    except (profile_move.MoveError, OSError) as e:
+        _drop_incoming(ticket)
+        raise ApiError(400, str(e) if isinstance(e, profile_move.MoveError) else f'The files could not be written ({e.strerror or e}).')
+    shown = about and {'name': str(about['profile'].get('name') or about['profile']['id'])[:120], 'created': about['created'], 'cookies': about['cookies'], 'bytes': about['bytes'],
+                       'extensions': [e['name'] for e in about['extensions']], 'here': any(p.get('id') == about['profile']['id'] for p in load_profiles())}
+    return {"success": True, "about": shown, "complete": unpack.complete}
+
+
+def api_unpack_finish(req, data):
+    """{"ticket": ..., "extensions": true or false}"""
+    one = _incoming_one(data.get('ticket'))
+    unpack = one['unpack']
+    try:
+        if not unpack.complete:
+            raise ApiError(400, 'The file ends too early: it was not copied completely.')
+        record, cookies, changes = take_in_profile(unpack, data.get('extensions') is True)
+    except (cookie_ops.CookieError, cdp_client.CdpError, OSError) as e:
+        raise ApiError(500, f'The profile was not brought in: {getattr(e, "strerror", None) or e}')
+    finally:
+        _drop_incoming(data.get('ticket'))
+    return {"success": True, "id": record['id'], "name": record['name'], "cookies": {'count': cookies['count'], 'failed': cookies['failed']}, "changes": changes,
+            "extensions": len(record['customExtensions']), "profiles": with_status(load_profiles()), "revision": _revision['n']}
+
+
+def api_unpack_stop(req, data):
+    _drop_incoming(str(data.get('ticket')))
+    return {"success": True}
+
+
 def api_cookies_export(req, data):
     profile_id = req.query.get('id', '')
     prof_name = next((p.get('name', '') for p in load_profiles() if p.get('id') == profile_id), '')
@@ -2215,15 +2455,34 @@ def _keys_of_proxies():
     return {px['id']: activity_mod.proxy_key(px) for px in stored if isinstance(px, dict) and px.get('id')} if isinstance(stored, list) else {}
 
 
+_used_before = {}               # profile id -> when its folder was written the last time (for profiles that were used before GhostCore kept a record)
+
+
+def _last_used():
+    """{profile id: when it was used the last time}; now for an open one, nothing for one that was never opened."""
+    used, now, since = activity.all_used(), int(time.time()), activity.since()
+    for pid in _profile_names():
+        if pid not in used:
+            if pid not in _used_before:
+                try:
+                    _used_before[pid] = int(os.path.getmtime(os.path.join(get_profile_user_data_dir(pid), 'Local State')))     # the browser writes it while it runs
+                except (OSError, ValueError):
+                    _used_before[pid] = 0
+            if 0 < _used_before[pid] < since:                     # (later: the hidden browser that reads and sets cookies wrote it)
+                used[pid] = _used_before[pid]
+    used.update({pid: now for pid in list(running_processes)})
+    return used
+
+
 def api_activity(req, data):
-    """Traffic of every profile and saved proxy (bytes: [from the proxy, to the proxy]), and where each profile came out at its last start."""
+    """Traffic of every profile and saved proxy (bytes: [from the proxy, to the proxy]), where each profile came out at its last start, and when it was used the last time."""
     proxies, total = activity.all_traffic('proxies'), {'month': [0, 0], 'total': [0, 0], 'since': 0}
     for one in proxies.values():
         for span in ('month', 'total'):
             total[span] = [a + b for a, b in zip(total[span], one[span])]
         total['since'] = min(one['since'], total['since'] or one['since'])
     return {"traffic": {"profiles": activity.all_traffic('profiles'), "proxies": {pid: proxies[key] for pid, key in _keys_of_proxies().items() if key in proxies}, "all": total},
-            "exits": activity.all_exits()}
+            "exits": activity.all_exits(), "used": _last_used()}
 
 
 def api_activity_reset(req, data):
@@ -2384,8 +2643,13 @@ def api_quit(req, data):
     """Used by a newer GhostCore that takes over: ends this server (open browsers stay open)."""
     _token_only(req)
     logger.info('[GhostCore] A newer GhostCore takes over; this one ends.')
-    for server in SERVERS:
-        threading.Thread(target=server.shutdown, daemon=True).start()
+    end_program(False)
+    return {"success": True}
+
+
+def api_exit(req, data):
+    """{"close": true}: ends GhostCore and closes the open browsers.  Without `close` they stay open, but load nothing new until GhostCore runs again."""
+    threading.Thread(target=lambda: (time.sleep(0.5), end_program(data.get('close') is True)), daemon=True).start()          # (the answer goes out first)
     return {"success": True}
 
 
@@ -2402,6 +2666,7 @@ GET_ROUTES = {
     '/api/profiles/diagnostics': api_profiles_diagnostics,
     '/api/profiles/check': api_check,
     '/api/profiles/leftovers': api_leftovers,
+    '/api/profiles/pack/problem': api_pack_problem,
     '/api/profiles/cookies/export': api_cookies_export,
     '/api/profile/prepare-cli': api_prepare_cli,
     '/api/profile/download-launcher': api_download_launcher,
@@ -2426,6 +2691,10 @@ POST_ROUTES = {
     '/api/profiles/stop': api_stop,
     '/api/profiles/check': api_check_start,
     '/api/profiles/check/stop': api_check_stop,
+    '/api/profiles/pack': api_pack,
+    '/api/profiles/unpack/start': api_unpack_start,
+    '/api/profiles/unpack/finish': api_unpack_finish,
+    '/api/profiles/unpack/stop': api_unpack_stop,
     '/api/profiles/cookies/import': api_cookies_import,
     '/api/profiles/cookies/clear': api_cookies_clear,
     '/api/proxies/save': api_proxies_save,
@@ -2441,8 +2710,12 @@ POST_ROUTES = {
     '/api/settings': api_settings_change,
     '/api/activity/reset': api_activity_reset,
     '/api/system/quit': api_quit,
+    '/api/system/exit': api_exit,
     '/api/session/login-code': api_login_code,
     '/api/session/logout': api_logout,
+}
+RAW_ROUTES = {                       # the body is not JSON but the thing itself
+    '/api/profiles/unpack/part': api_unpack_part,
 }
 
 
@@ -2503,6 +2776,19 @@ class GhostCoreRequestHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         if self.command != 'HEAD':
             self.wfile.write(body)
+
+    def send_stream(self, blocks):
+        """An answer whose length nobody knows yet.  It is sent in chunks, so the browser notices when it breaks off."""
+        self.protocol_version, self.close_connection = 'HTTP/1.1', True
+        self.connection.settimeout(120)                      # (the other side has work to do with every piece)
+        self.send_response(200)
+        for name, value in (('Content-Type', 'application/octet-stream'), ('Transfer-Encoding', 'chunked'), ('Connection', 'close')):
+            self.send_header(name, value)
+        self.end_headers()
+        for block in blocks:
+            if block:
+                self.wfile.write(b'%x\r\n%s\r\n' % (len(block), block))
+        self.wfile.write(b'0\r\n\r\n')
 
     def _json(self, value, status=200):
         self._send(json.dumps(value).encode('utf-8'), 'application/json', status)
@@ -2667,6 +2953,10 @@ class GhostCoreRequestHandler(SimpleHTTPRequestHandler):
                 return self._log_in()
             time.sleep(0.5)
             return self._send_locked_page('That is not the text in ghostcore.token.')
+        if path in RAW_ROUTES:
+            if (self.headers.get('Content-Type') or '').split(';')[0].strip().lower() != 'application/octet-stream':
+                return self._json({"success": False, "error": "This address takes application/octet-stream."}, 415)
+            return self._run(RAW_ROUTES[path], body)
         route = POST_ROUTES.get(path)
         if route is None:
             return self._json({"success": False, "error": "Not found"}, 404)
@@ -2740,6 +3030,110 @@ def open_servers():
     return 'localhost'
 
 
+# ---------------------------------------------------------------------------------------------- the icon beside the clock (tray.py)
+# start.bat starts GhostCore without a window.  A black window that somebody closes by accident took the proxy connection of every open profile with it.
+_link, _icon, _ending = {'host': 'localhost'}, {'tray': None}, threading.Event()
+
+
+def end_program(close_browsers):
+    """The end of this program, from the icon, the dashboard, a newer GhostCore, or Windows."""
+    if _ending.is_set():
+        return
+    _ending.set()
+    logger.info(f"[GhostCore] Ends{', and closes ' + str(len(running_processes)) + ' browsers' if close_browsers and running_processes else ''}.")
+    if close_browsers and running_processes:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(stop_profile, list(running_processes)))
+    for server in SERVERS:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+    if _icon['tray']:
+        _icon['tray'].stop()
+
+
+def open_dashboard():
+    _open_in_browser(f"http://{_link['host']}:{PORT}/?gc_login={new_login_code()}")
+
+
+def _start_from_icon(pid, name):
+    """There is no page that could show what goes wrong, so the icon says it."""
+    icon = _icon['tray']
+    try:
+        api_launch(None, {'id': pid})
+        for _ in range(600):
+            if pid not in _launching:
+                break
+            time.sleep(0.2)
+        failed = launch_errors.get(pid)
+        news = ' '.join((running_processes.get(pid) or {}).get('warnings') or [])
+    except ApiError as e:
+        failed, news = {'text': str(e)}, ''
+    if news and icon and not failed:
+        icon.say(name[:63], news)
+    if failed and icon:
+        icon.say(f'{name}: {"waits for your yes" if failed.get("ask") else "not started"}'[:63], failed['text'])
+        if failed.get('ask'):
+            open_dashboard()
+
+
+def _exit_from_icon():
+    count, answer = len(running_processes), 'yes'
+    if count:
+        answer = _icon['tray'].ask('Exit GhostCore', f"{'One profile is' if count == 1 else f'{count} profiles are'} open.\n\nClose {'its browser' if count == 1 else 'their browsers'} as well?\n\n"
+                                   'Yes: closed as with a click on the X. Logins stay.\nNo: the windows stay open, but load nothing new until GhostCore runs again.')
+    if answer != 'cancel':
+        end_program(answer == 'yes')
+
+
+def icon_menu():
+    """What stands in the menu of the icon: asked every time it opens."""
+    sweep_closed_browsers()
+    names = {p['id']: str(p.get('name') or p['id']) for p in load_profiles() if p.get('id')}
+    title = lambda pid: names.get(pid, pid)
+    now, starting = sorted(running_processes, key=lambda pid: title(pid).lower()), sorted(set(_launching) - set(running_processes))
+    items = [tray.Item('Open the dashboard', do=open_dashboard, main=True), tray.LINE]
+    items += [tray.Item(title(pid), sub=[tray.Item('Show its windows', do=lambda pid=pid: tray.bring_to_front((running_processes.get(pid) or {}).get('pid'))),
+                                         tray.Item('Stop', do=lambda pid=pid: stop_profile(pid))]) for pid in now[:25]]
+    items += [tray.Item(f'{title(pid)} (starting)') for pid in starting[:5]]
+    if len(now) > 1:
+        items.append(tray.Item(f'Stop all {len(now)}', do=lambda: [stop_profile(pid) for pid in list(running_processes)]))
+    if not now and not starting:
+        items.append(tray.Item('No profile is open'))
+    used = _last_used()
+    recent = sorted((pid for pid in names if pid not in running_processes and pid not in _launching), key=lambda pid: -used.get(pid, 0))[:12]
+    if recent:
+        items.append(tray.Item('Start a profile', sub=[tray.Item(title(pid), do=lambda pid=pid: _start_from_icon(pid, title(pid))) for pid in recent]))
+    return items + [tray.LINE, tray.Item('Show the log', do=lambda: os.startfile(LOG_FILE)), tray.Item('Exit GhostCore', do=_exit_from_icon)]
+
+
+def icon_tip():
+    return f'GhostCore: {len(running_processes)} open' if running_processes else 'GhostCore'
+
+
+def serve_with_icon():
+    """The server in a thread, and the icon in this one until GhostCore ends.  Without the icon the server still runs: the dashboard can end it too."""
+    server = threading.Thread(target=SERVERS[0].serve_forever, daemon=True)
+    server.start()
+    icon = _icon['tray'] = tray.Tray('GhostCore', os.path.join(BASE_DIR, 'favicon.ico'), icon_menu, open_dashboard, icon_tip, activity.save, lambda text: logger.warning(f'[Icon] {text}'))
+    if not settings.get('trayHint'):
+        icon.say('GhostCore runs here', 'A click opens the dashboard. To end GhostCore: right-click, then Exit. Windows may hide the icon behind the small arrow beside the clock.')
+        try:
+            settings.change({'trayHint': True})
+        except (ValueError, store_mod.StoreError):
+            pass
+    for handle in (1, 2):                                # what is said from now on is in ghostcore.log; the file of the start does not grow
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), handle)
+        except OSError:
+            pass
+    try:
+        icon.run()
+        end_program(False)                               # (nothing new when the end came from us; when Windows or the Task Manager closed the icon, GhostCore must not run on unseen)
+    except OSError as e:
+        logger.error(f'[Icon] The icon beside the clock could not be shown: {e}. GhostCore runs on; you can end it on the Settings page of the dashboard.')
+        _icon['tray'] = None
+    server.join()
+
+
 # ---------------------------------------------------------------------------------------------- start
 def _ask_local(method, path, token, timeout=5.0):
     """(status, parsed answer) from whatever listens on our port, or (None, None)."""
@@ -2778,7 +3172,7 @@ def _open_in_browser(url):
 
 
 def hand_over(open_browser=True):
-    """Something already listens on our port.  Returns True when this start may go on (the port is free now), False when it should end.
+    """Something already listens on our port.  Returns True when this start may go on (the port is free now), None when GhostCore runs already, False when something is in the way.
     A running GhostCore is never killed just because start.bat was clicked twice: its open profiles would lose their proxy connection."""
     status, data = _ask_local('POST', '/api/session/login-code', API_TOKEN)
     if status == 200 and data.get('app') == 'GhostCore':
@@ -2787,13 +3181,14 @@ def hand_over(open_browser=True):
             print('  An older GhostCore is still running. This one takes over.', flush=True)
             _ask_local('POST', '/api/system/quit', API_TOKEN)
             return _wait_for_free_port(10)
-        if data.get('build') != BUILD:
-            print('\n  An older GhostCore is still running and has open profiles. Stop them in the dashboard, then start GhostCore again.\n', flush=True)
+        older = data.get('build') != BUILD
+        if older:
+            print('\n  An older GhostCore is still running and has open profiles. Stop them in the dashboard, which is being opened, then start GhostCore again.\n', flush=True)
         else:
             print('\n  GhostCore is already running. The dashboard is being opened.\n', flush=True)
         if open_browser:
             _open_in_browser(link)
-        return False
+        return False if older else None
     for token in filter(None, (_previous_token, API_TOKEN)):       # a GhostCore from before this version
         status, data = _ask_local('GET', '/api/profiles/active', token)
         if status == 200 and isinstance(data.get('activePids'), dict):
@@ -2828,18 +3223,24 @@ def _seal_stored_passwords():
 
 def main(argv):
     log_to_file()
+    activity.keep_in(os.path.join(BASE_DIR, 'activity.json'))
     open_browser = '--no-browser' not in argv
-    if is_port_open(PORT) and not hand_over(open_browser):
-        return 0
+    goes_on = hand_over(open_browser) if is_port_open(PORT) else True
+    if not goes_on:
+        return 0 if goes_on is None else 1
     try:
         link_host = open_servers()
     except OSError as e:
+        if is_port_open(PORT):                           # started twice at the same moment: the other one was quicker
+            return 0 if hand_over(open_browser) is None else 1
         logger.error(f"[GhostCore Engine] Could not start on port {PORT}: {e.strerror or e}. Set GHOSTCORE_PORT to another number (for example 3100) and start again.")
         return 1
+    _link['host'] = link_host
     _seal_stored_passwords()
     reconcile_running_processes()
     host_info.start_background(CHROME_EXEC)        # reads this PC through the real browser once (about 3 s); profiles are limited to it
     threading.Thread(target=profile_check.sweep, daemon=True).start()
+    threading.Thread(target=tidy_profiles_folder, daemon=True).start()
     threading.Thread(target=housekeeping_loop, daemon=True).start()
     logger.info(f"[GhostCore Engine] Server on http://{link_host}:{PORT} (listening on {BIND_HOST}{' - LAN access enabled' if ALLOW_LAN else ', this PC only'})")
     if ALLOW_LAN:
@@ -2849,14 +3250,21 @@ def main(argv):
     logger.info(f"[GhostCore Engine] Profiles Storage Directory: {PROFILES_BASE_DIR}")
     if open_browser:
         threading.Thread(target=_open_in_browser, args=(f"http://{link_host}:{PORT}/?gc_login={new_login_code()}",), daemon=True).start()
-    print(f"\n  GhostCore dashboard: http://{link_host}:{PORT}/?gc_login={new_login_code()}\n"
-          f"  (this link works once, within {LOGIN_CODE_SECONDS // 60} minutes; start GhostCore again whenever you need a new one)\n", flush=True)
+    with_icon = '--tray' in argv and tray.AVAILABLE
+    if with_icon:                                        # what is printed now lands in ghostcore_start.log, and a login code has no place in a file
+        print(f'\n  GhostCore dashboard: http://{link_host}:{PORT}/\n', flush=True)
+    else:
+        print(f"\n  GhostCore dashboard: http://{link_host}:{PORT}/?gc_login={new_login_code()}\n"
+              f"  (this link works once, within {LOGIN_CODE_SECONDS // 60} minutes; start GhostCore again whenever you need a new one)\n", flush=True)
     for server in SERVERS[1:]:
         threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        SERVERS[0].serve_forever()
-    except KeyboardInterrupt:
-        pass
+    if with_icon:
+        serve_with_icon()
+    else:
+        try:
+            SERVERS[0].serve_forever()
+        except KeyboardInterrupt:
+            pass
     activity.save()
     if running_processes:
         print('  GhostCore has ended. Its open windows stay open, but load nothing new until GhostCore runs: start it again and it takes them over.', flush=True)

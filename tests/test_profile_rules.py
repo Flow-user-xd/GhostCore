@@ -53,7 +53,7 @@ class CatalogTests(unittest.TestCase):
             with self.subTest(preset=p.id):
                 self.assertEqual(g.kind.startswith('laptop'), laptop_cat, '%s (%s) is in category %s' % (g.name, g.kind, p.category))
                 if g.kind == 'laptop-dgpu':
-                    self.assertIn('Laptop GPU', g.name)
+                    self.assertRegex(g.name, r'Laptop GPU$|^AMD Radeon RX \d{4}M$')
 
     def test_names_are_unique_and_ids_are_unique(self):
         self.assertEqual(len({p.id for p in pr.PRESETS}), len(pr.PRESETS))
@@ -134,10 +134,11 @@ class GeneratorTests(unittest.TestCase):
 
     def test_presets_that_do_not_fit_say_why(self):
         host = HOSTS['this-pc (12 threads, 16 GB, FHD 100%, Win11)']
-        pre = pr.PRESET_BY_ID['desk-i9-14900k-4090']
+        pre = pr.PRESET_BY_ID['desk-i9-14900k-4090']                                 # usually sold with 32 GB or more
         why = pr.preset_fit_problems(pre, host)
         self.assertTrue(any('threads' in w for w in why), why)
         self.assertTrue(any('memory' in w for w in why), why)
+        self.assertEqual(pr.preset_fit_problems(pr.PRESET_BY_ID['desk-i7-12700k-3070ti'], host), ['needs 20 threads, this PC has 12'], 'a machine that is also sold with 16 GB')
 
     def test_unknown_pc_allows_every_preset(self):
         self.assertEqual(len(pr.fitting_presets(None)), len(pr.PRESETS))

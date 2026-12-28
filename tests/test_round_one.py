@@ -238,7 +238,7 @@ class Api(unittest.TestCase):
             for bad in ({'askCountryChange': 'yes'}, {'nope': True}, {'engineLater': '1'}, {}):
                 status, answer = s.call('POST', '/api/settings', bad)
                 self.assertEqual((status, 'nothing was changed' in answer['error']), (400, True), bad)
-            self.assertEqual(s.call('GET', '/api/activity')[1], {'traffic': {'profiles': {}, 'proxies': {}, 'all': {'month': [0, 0], 'total': [0, 0], 'since': 0}}, 'exits': {}})
+            self.assertEqual(s.call('GET', '/api/activity')[1], {'traffic': {'profiles': {}, 'proxies': {}, 'all': {'month': [0, 0], 'total': [0, 0], 'since': 0}}, 'exits': {}, 'used': {}})
             self.assertEqual(s.call('POST', '/api/activity/reset', {})[0], 400)
             self.assertEqual(s.call('POST', '/api/activity/reset', {'all': True})[0], 200)
             news = s.call('GET', '/api/system/engine-news')[1]

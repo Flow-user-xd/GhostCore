@@ -69,8 +69,8 @@ class TrafficCounter(unittest.TestCase):
             self.assertEqual(got, down)
 
     def agree(self, b, at_least):
-        for _ in range(100):                                 # the last piece is told when the connection ends
-            if b.traffic == self.totals:
+        for _ in range(100):                                 # the last piece is told when the connection ends (and right after the page neither of the two may have counted anything)
+            if b.traffic == self.totals and self.totals[0] > at_least[0] and self.totals[1] > at_least[1]:
                 break
             time.sleep(0.05)
         self.assertEqual(b.traffic, self.totals)

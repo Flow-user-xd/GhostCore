@@ -302,12 +302,28 @@ code { font-family: var(--font-mono); font-size: 0.78rem; color: var(--text-stro
 .gc-ask-field { display: flex; flex-direction: column; gap: 6px; font-size: 0.82rem; color: var(--text-muted); }
 .gc-ask-list { max-height: 260px; overflow: auto; border: 1px solid var(--border-color); border-radius: 10px; padding: 10px 14px; display: flex; flex-direction: column; gap: 10px; }
 .gc-ask-buttons { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 10px; margin-top: 4px; }
+.gc-ask-shade[hidden] { display: none; }
+#gc-work progress { width: 100%; height: 10px; accent-color: var(--primary); }
+.gc-ask-body ul { margin: 0; padding-left: 20px; }
 .gc-ask-error, .gc-modal-error { color: var(--danger); font-size: 0.85rem; font-weight: 600; line-height: 1.45; }
 .gc-modal-error { padding: 10px 24px; background: rgba(185, 28, 28, 0.07); border-top: 1px solid rgba(185, 28, 28, 0.25); }
 .gc-ask-error[hidden], .gc-modal-error[hidden] { display: none; }
 
 .gc-row-note { margin-top: 5px; max-width: 260px; font-size: 0.75rem; line-height: 1.4; color: var(--warning); display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
 .gc-row-note.bad { color: var(--danger); }
+.gc-chip-group { display: inline-flex; align-items: center; gap: 4px; max-width: 220px; min-height: 0; border: 0; cursor: pointer; font: inherit; font-size: 0.72rem; font-weight: 700; color: #0f766e; background: rgba(15, 118, 110, 0.1); }
+.gc-chip-group span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gc-chip-group:hover { background: rgba(15, 118, 110, 0.18); }
+/* (contain: a long note is cut off where its column ends; it never makes the column wider) */
+.gc-memo { display: flex; align-items: center; gap: 6px; contain: inline-size; width: 100%; max-width: 520px; min-height: 0; margin-top: 5px; padding: 1px 0; border: 0; background: none; cursor: pointer; font: inherit; font-size: 0.78rem; color: var(--text-muted); text-align: left; }
+.gc-memo:hover { color: var(--primary); }
+.gc-memo svg { flex: 0 0 auto; }
+.gc-memo span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gc-list-select { width: auto; max-width: 240px; height: 40px; }
+.gc-table .gc-group-row td { padding-top: 10px; padding-bottom: 8px; background: var(--surface-sunk); position: static; font-size: 0.85rem; color: var(--text-muted); }
+.gc-table .gc-group-row:hover td { background: var(--surface-sunk); }
+.gc-group-row strong { color: var(--text-strong); font-size: 0.92rem; margin-right: 8px; }
+.gc-group-row input { cursor: pointer; width: 18px; height: 18px; accent-color: var(--primary); }
 .gc-port { margin-top: 4px; font-size: 0.75rem; color: var(--text-muted); white-space: nowrap; }
 .gc-table tbody tr.has-notes { border-bottom: none; }
 .gc-table .gc-note-row td { padding: 0 24px 14px 60px; background: transparent; }

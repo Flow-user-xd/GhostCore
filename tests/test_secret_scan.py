@@ -25,7 +25,8 @@ class SecretScanTests(unittest.TestCase):
     def test_private_file_names_blocked(self):
         with tempfile.TemporaryDirectory() as d:
             for name in ('profiles.json', 'proxies.json', 'proxies.json.bak', 'a/profiles.json', 'x.bak', 'ghostcore.log', 'ghostcore.token', 'profiles.json.bak.1', 'proxies.json.corrupt-20260101-000000', 'cookies_Rig_prof-1.json',
-                         'profiles-2026-12-26.json', 'proxies-2026-12-26.json', 'host_snapshot.json', 'activity.json', 'settings.json', 'settings.json.bak'):
+                         'profiles-2026-12-26.json', 'proxies-2026-12-26.json', 'host_snapshot.json', 'activity.json', 'settings.json', 'settings.json.bak',
+                         'ghostcore_start.log', 'Shop Berlin 2026-12-28.gcprofile', 'moved/x.GCPROFILE'):
                 self.assertTrue(secret_scan.scan_file(self.write(d, name, '{}')), name)
             self.assertTrue(secret_scan.scan('backups/anything.txt', b'x'))
             self.assertTrue(secret_scan.scan('activity.json.corrupt-20260101-000000', b'{}'))

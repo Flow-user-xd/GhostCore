@@ -24,14 +24,14 @@ def _helpers():
     src = _read('app.js')
     start = src.index('const GC_WEBRTC_TEXT')
     end = src.index('function renderProfileView()')
-    return src[start:end]
+    return re.search(r'^ *const gcGroupOf = .*$', src, re.M)[0] + '\n' + src[start:end]
 
 
 PROFILES = [
     {'name': 'legacy', 'tags': ['Custom', 'Chrome'], 'proxy': {'webrtc': 'Proxy IP'}},
     {'name': 'nothing', 'tags': ['Randomized', 'Chrome']},
     {'name': 'public', 'tags': ['Custom', 'Chrome'], 'proxy': {'webrtc': 'Chrome'}},
-    {'name': 'off', 'tags': ['Bulk', 'Windows'], 'proxy': {'webrtc': 'Disabled'}},
+    {'name': 'off', 'tags': ['Bulk', 'Windows'], 'proxy': {'webrtc': 'Disabled'}, 'group': 'Shops Berlin', 'notes': 'Ask Ina\nabout the login'},
     {'name': 'proxied', 'tags': [' chrome ', 'x'], 'proxy': {'enabled': True, 'ip': '1.2.3.4', 'port': '1080', 'webrtc': 'Chrome'}},
     {'name': 'plain', 'os': 'Windows 11', 'browser': 'Chrome 158', 'proxy': {'ip': '9.9.9.9'}},
 ]
@@ -51,7 +51,7 @@ process.stdout.write(JSON.stringify(out));
 class ListHelpers(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        queries = ['', 'webrtc', 'public ip', 'engine', 'disable', 'chrome', 'custom', '1.2.3.4', 'nomatch']
+        queries = ['', 'webrtc', 'public ip', 'engine', 'disable', 'chrome', 'custom', '1.2.3.4', 'nomatch', 'shops', 'about the']
         res = subprocess.run([NODE, '-e', JS % _helpers(), os.path.join(ROOT, 'src', 'data', 'profileRules.js'), json.dumps(PROFILES), json.dumps(queries)],
                              capture_output=True, text=True, encoding='utf-8', timeout=60)
         if res.returncode:
@@ -89,6 +89,9 @@ class ListHelpers(unittest.TestCase):
         self.assertEqual(h['1.2.3.4'], ['proxied'])
         self.assertEqual(h['nomatch'], [])
 
+    def test_the_search_finds_groups_and_notes(self):
+        self.assertEqual((self.out['hits']['shops'], self.out['hits']['about the']), (['off'], ['off']))
+
 
 class WiredIntoTheDashboard(unittest.TestCase):
     def test_the_row_uses_the_helpers_and_the_list_and_select_all_share_one_search_rule(self):
@@ -96,7 +99,9 @@ class WiredIntoTheDashboard(unittest.TestCase):
         self.assertIn('gcRowTags(p).map(', src)
         self.assertNotIn("(p.tags || []).map(t => `<span class=\"gc-chip\">", src)
         self.assertIn('class="gc-chip gc-chip-rtc"', src)
-        self.assertEqual(src.count('state.profiles.filter(p => gcProfileMatches(p, q))'), 2)
+        self.assertEqual(len(re.findall(r'gcProfileMatches\(p, q\)', src)), 2, 'its definition, and gcShownProfiles')
+        self.assertIn('const filtered = gcShownProfiles()', src)
+        self.assertIn('choose(gcShownProfiles(), selectAllCb.checked)', src)
         self.assertIn('.gc-chip-rtc', _read('index.css'))
 
 

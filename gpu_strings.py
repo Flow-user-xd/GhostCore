@@ -79,8 +79,8 @@ PCI_IDS = {
     ('Intel', 'Intel(R) Arc(TM) A580 Graphics'): 0x56A2,
     ('Intel', 'Intel(R) UHD Graphics 620'): 0x5917,
     # AMD desktop
-    ('AMD', 'AMD Radeon RX 570 Series'): 0x67DF,
-    ('AMD', 'AMD Radeon RX 580 Series'): 0x67DF,
+    ('AMD', 'Radeon RX 570 Series'): 0x67DF,           # (the drivers of these two print no "AMD" in front: DxDiag and GPU-Z reports)
+    ('AMD', 'Radeon RX 580 Series'): 0x67DF,
     ('AMD', 'AMD Radeon RX 5500 XT'): 0x7340,
     ('AMD', 'AMD Radeon RX 5700 XT'): 0x731F,
     ('AMD', 'AMD Radeon RX 6500 XT'): 0x743F,
@@ -89,12 +89,24 @@ PCI_IDS = {
     ('AMD', 'AMD Radeon RX 6650 XT'): 0x73EF,
     ('AMD', 'AMD Radeon RX 6700 XT'): 0x73DF,
     ('AMD', 'AMD Radeon RX 7600'): 0x7480,
+    # --- added in wave 5: more cards of the RDNA 2 family (Radeon RX 6000), so that a PC with one of them has enough relatives to choose from.  Every id was checked
+    # --- against the PCI-ID database (github.com/pciutils/pciids, version 2026.12.27).
+    ('AMD', 'AMD Radeon RX 6400'): 0x743F,
+    ('AMD', 'AMD Radeon RX 6750 XT'): 0x73DF,
+    ('AMD', 'AMD Radeon RX 6800'): 0x73BF,
+    ('AMD', 'AMD Radeon RX 6900 XT'): 0x73BF,
+    ('AMD', 'AMD Radeon RX 6950 XT'): 0x73A5,
+    ('AMD', 'AMD Radeon RX 6500M'): 0x743F,
+    ('AMD', 'AMD Radeon RX 6600M'): 0x73FF,
+    ('AMD', 'AMD Radeon RX 6700M'): 0x73DF,
+    ('AMD', 'AMD Radeon RX 6800M'): 0x73DF,
 }
 
 # One name, several chips: Chrome prints the same name for them and only the id differs.  Rows in profile_rules._GPU_ROWS_FIX7 that need
 # another id than the one PCI_IDS holds for their name carry it themselves; these are the ids they use (checked against the same listing).
 SHARED_NAME_IDS = {
-    ('AMD', 'AMD Radeon(TM) Graphics'): {0x1681: 'Rembrandt (Ryzen 6000)', 0x1638: 'Cezanne (Ryzen 5000)', 0x1636: 'Renoir (Ryzen 4000)'},
+    ('AMD', 'AMD Radeon(TM) Graphics'): {0x1681: 'Rembrandt (Ryzen 6000)', 0x1638: 'Cezanne (Ryzen 5000)', 0x1636: 'Renoir (Ryzen 4000)',
+                                        0x164E: 'Raphael (Ryzen 7000, desktop)'},
     ('Intel', 'Intel(R) Iris(R) Xe Graphics'): {0x46A6: 'Alder Lake-P', 0x9A49: '11th Gen (Tiger Lake)'},
     ('Intel', 'Intel(R) UHD Graphics 730'): {0x4682: 'Alder Lake-S', 0x4C8B: 'Rocket Lake-S'},
     ('Intel', 'Intel(R) UHD Graphics 630'): {0x3E92: 'Coffee Lake-S (desktop)', 0x3E9B: 'Coffee Lake-H (laptop)'},
@@ -112,9 +124,9 @@ UNVERIFIED = {
     ('NVIDIA', 'NVIDIA GeForce RTX 3060'), ('NVIDIA', 'NVIDIA GeForce RTX 3050'),
     ('Intel', 'Intel(R) Iris(R) Xe Graphics'), ('Intel', 'Intel(R) UHD Graphics 730'), ('Intel', 'Intel(R) UHD Graphics 630'),
     ('AMD', 'AMD Radeon RX 7700 XT'), ('AMD', 'AMD Radeon RX 7600 XT'),
-    # fix 7: the id is in the listing, the exact spelling Chrome prints for these (the "Series" suffix of the Polaris drivers, the Laptop GPU
-    # names, the Arc names) follows the pattern of the other rows and is worth a capture on a real machine
-    ('AMD', 'AMD Radeon RX 570 Series'), ('AMD', 'AMD Radeon RX 580 Series'),
+    # the id is in the listing, the exact spelling Chrome prints for these (the laptop cards, the Arc names) follows the pattern of the other rows and is worth a
+    # capture on a real machine
+    ('AMD', 'AMD Radeon RX 6500M'), ('AMD', 'AMD Radeon RX 6600M'), ('AMD', 'AMD Radeon RX 6700M'), ('AMD', 'AMD Radeon RX 6800M'),
     ('NVIDIA', 'NVIDIA GeForce RTX 3050 Ti Laptop GPU'), ('NVIDIA', 'NVIDIA GeForce RTX 3060 Laptop GPU'),
     ('Intel', 'Intel(R) Arc(TM) A380 Graphics'), ('Intel', 'Intel(R) Arc(TM) A580 Graphics'), ('Intel', 'Intel(R) UHD Graphics 620'),
 }
@@ -127,6 +139,8 @@ LINUX_NVIDIA_DRIVER = '535.154.05'
 # Names older GhostCore versions wrote that a real Chrome does not print: they are rewritten to the real name.
 NAME_ALIASES = {
     ('AMD', 'AMD Radeon 780M Graphics'): 'AMD Radeon(TM) 780M Graphics',
+    ('AMD', 'AMD Radeon RX 570 Series'): 'Radeon RX 570 Series',
+    ('AMD', 'AMD Radeon RX 580 Series'): 'Radeon RX 580 Series',
 }
 
 

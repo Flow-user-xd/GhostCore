@@ -94,10 +94,13 @@ class Traffic(InAFolder):
         a = self.fresh()
         a.add('p-1', 'k', 1, 1)
         a.save(force=False)
-        self.assertFalse(os.path.exists(self.path))
+        self.assertGreater(json.load(open(self.path, encoding='utf-8'))['since'], 0, 'the beginning of the record is written at once')
+        a.add('p-1', 'k', 5, 5)
+        a.save(force=False)
+        self.assertEqual(json.load(open(self.path, encoding='utf-8'))['profiles']['p-1']['total'], [1, 1])
         a._saved -= activity.SAVE_EVERY + 1
         a.save(force=False)
-        self.assertTrue(os.path.exists(self.path))
+        self.assertEqual(json.load(open(self.path, encoding='utf-8'))['profiles']['p-1']['total'], [6, 6])
         changed = os.path.getmtime(self.path)
         a._saved -= activity.SAVE_EVERY + 1
         os.utime(self.path, (changed - 50, changed - 50))

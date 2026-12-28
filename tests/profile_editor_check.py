@@ -25,10 +25,19 @@ import host_info  # noqa: E402
 import profile_rules as pr  # noqa: E402
 
 TOKEN = 'unit-test-token-0123456789abcdef0123456789'
+
+
+def card(maker, name, number, architecture):
+    return {'gl': {'vendor': f'Google Inc. ({maker})', 'renderer': f'ANGLE ({maker}, {name} (0x{number:08X}) Direct3D11 vs_5_0 ps_5_0, D3D11)'}, 'webgpu': {'vendor': maker.lower(), 'architecture': architecture}}
+
+
 HOSTS = {
-    'this-pc': {'threads': 12, 'deviceMemory': 16, 'screen': [1920, 1080], 'avail': [1920, 1032], 'dpr': 1, 'uad': {'platformVersion': '19.0.0'}, 'uadPlatform': 'Windows'},
-    'qhd-125': {'threads': 20, 'deviceMemory': 32, 'screen': [2048, 1152], 'avail': [2048, 1104], 'dpr': 1.25, 'uad': {'platformVersion': '15.0.0'}, 'uadPlatform': 'Windows'},
-    'win10-small': {'threads': 8, 'deviceMemory': 8, 'screen': [1366, 768], 'avail': [1366, 728], 'dpr': 1, 'uad': {'platformVersion': '10.0.0'}, 'uadPlatform': 'Windows'},
+    'this-pc': {'threads': 12, 'deviceMemory': 16, 'screen': [1920, 1080], 'avail': [1920, 1032], 'dpr': 1, 'uad': {'platformVersion': '19.0.0'}, 'uadPlatform': 'Windows',
+                **card('AMD', 'AMD Radeon(TM) Graphics', 0x1681, 'rdna-2')},
+    'qhd-125': {'threads': 20, 'deviceMemory': 32, 'screen': [2048, 1152], 'avail': [2048, 1104], 'dpr': 1.25, 'uad': {'platformVersion': '15.0.0'}, 'uadPlatform': 'Windows',
+                **card('NVIDIA', 'NVIDIA GeForce RTX 4070', 0x2786, 'lovelace')},
+    'win10-small': {'threads': 8, 'deviceMemory': 8, 'screen': [1366, 768], 'avail': [1366, 728], 'dpr': 1, 'uad': {'platformVersion': '10.0.0'}, 'uadPlatform': 'Windows',
+                    **card('Intel', 'Intel(R) UHD Graphics 620', 0x5917, 'gen-9')},
 }
 COPY = sorted(n for n in os.listdir(ROOT) if n.endswith('.py')) + ['index.html', 'index.css', 'app.js', 'boot.js', 'matrix_bg.js', 'rabbit.js', 'favicon.ico']
 
@@ -97,7 +106,7 @@ READ_EDITOR = """() => {
     return { os: v('modal-os'), resolution: { width: wh[0], height: wh[1], dpr: 1 }, useragent: v('modal-ua'),
       hardware: { cpuCores: parseInt(v('modal-cpu'), 10), memoryGb: parseInt(v('modal-ram'), 10), webGlVendor: v('modal-webgl-vendor'), webGlRenderer: v('modal-webgl-renderer'), ...((document.getElementById('modal-beyond') || {}).checked ? { beyondPc: true } : {}) }, gpuKey: v('modal-gpu') }; })();
   const opts = id => Array.from(document.getElementById(id).options).map(o => ({ value: o.value, disabled: o.disabled, text: o.textContent }));
-  return { hw, issues: R.issues(hw, host), coherence: (document.getElementById('modal-coherence') || {}).innerText || '',
+  return { hw, issues: R.issues(hw, host), kin: ((document.querySelector('#modal-coherence [data-kin]') || {}).dataset || {}).kin || '', coherence: (document.getElementById('modal-coherence') || {}).innerText || '',
            cpu: opts('modal-cpu'), ram: opts('modal-ram'), res: opts('modal-res-preset'), os: opts('modal-os'), ua: hw.useragent,
            beyondNow: (document.getElementById('modal-beyond-now') || {}).innerText || '', beyondOn: !!(document.getElementById('modal-beyond') || {}).checked };
 }"""
@@ -124,6 +133,7 @@ def verify_editor(page, label, real_host, major, unusual_pairing_ok=False, beyon
         check(set(codes) <= soft_ok, f'{label}: rules say {st["issues"]}')
         shown = [c for c in codes if c not in BEYOND]
         check(st['coherence'].startswith('⚠' if shown else '✓'), f'{label}: coherence line is "{st["coherence"][:80]}" for {codes}')
+        check(st['kin'] == pr.kinship(g, real_host), f'{label}: says "{st["kin"]}" about the relation to the real card, the rules say "{pr.kinship(g, real_host)}"')
     else:
         check(not [i for i in st['issues'] if not i[0].startswith('soft:')], f'{label}: hard issues {st["issues"]}')
         check(st['coherence'].startswith('⚠'), f'{label}: coherence line should warn: "{st["coherence"][:80]}"')
@@ -183,6 +193,12 @@ def run(args):
             page.click('#btn-create-modal')
             page.wait_for_selector('#modal-gpu')
             st = verify_editor(page, 'new profile (default)', host, major)
+            related, ring = pr.related_presets(host)
+            check(st['hw']['gpuKey'] in {p.gpu for p in related}, f'a new profile starts with {st["hw"]["gpuKey"]}, which is not one of the related cards')
+            groups = page.evaluate("() => Array.from(document.querySelectorAll('#modal-gpu optgroup')).map(g => [g.label, Array.from(g.children).map(o => o.value)])")
+            check(groups[0] == [f"Related to this PC's card: {pr.family_name(pr.host_family(host))}", [g.key for g in pr.GPUS if pr.kinship(g, host) == 'same']], f'the first group of cards is {groups[0]}')
+            check(sorted(k for _l, keys in groups for k in keys) == sorted(g.key for g in pr.GPUS), 'the list of cards does not hold every card once')
+            print(f'  {len(related)} machines for random profiles (ring "{ring}")')
             gpu_opts = page.evaluate("() => Array.from(document.getElementById('modal-gpu').options).map(o => ({v: o.value, d: o.disabled, t: o.textContent}))")
             usable = [o['v'] for o in gpu_opts if not o['d']]
             blocked = [o for o in gpu_opts if o['d']]
@@ -231,8 +247,9 @@ def run(args):
                 page.wait_for_timeout(120)
             page.click('#btn-bulk-create-modal')
             page.wait_for_selector('#bulk-count')
-            cats = page.evaluate("() => Array.from(document.getElementById('bulk-category').options).map(o => o.value)")
-            check(cats[0] == 'all' and set(cats[1:]) == set(pr.CATEGORIES), f'bulk categories {cats}')
+            cats = page.evaluate("() => Array.from(document.getElementById('bulk-category').options).map(o => [o.value, o.disabled, Number((/(\\d+)\\)$/.exec(o.textContent) || [])[1])])")
+            check(cats[0][0] == 'all' and {c for c, _d, _n in cats[1:]} == set(pr.CATEGORIES), f'bulk categories {cats}')
+            check([n for _c, _d, n in cats] == [len(related)] + [sum(p.category == c for p in related) for c, _d, _n in cats[1:]] and all(d == (not n) for _c, d, n in cats), f'numbers of machines {cats}')
             page.fill('#bulk-count', '30')
             page.select_option('#bulk-category', 'all')
             page.click('#btn-submit-bulk-create')
@@ -242,7 +259,25 @@ def run(args):
             for p in profs:
                 check(set(i[0] for i in pr.issues(p, host)) <= RARE, f'stored {p["name"]}: {pr.issues(p, host)}')
                 check(p['useragent'].count(f'Chrome/{major}.0.0.0') == 1, f'stored {p["name"]}: UA {p["useragent"]}')
-            print(f'  {len(profs)} stored profiles, all believable on this PC')
+            wanted = {'same': {'same'}, 'maker': {'same', 'maker'}, '': {'same', 'maker', 'other', ''}}[ring]
+            kin = [pr.kinship(pr.gpu_spec(p['hardware']['webGlVendor'], p['hardware']['webGlRenderer']), host) for p in profs]
+            check(set(kin) <= wanted, f'random profiles are {set(kin)}, wanted {wanted}')
+            print(f'  {len(profs)} stored profiles, all believable on this PC, related to its card: {", ".join(sorted(set(kin)))}')
+            page.click('[data-nav=settings]')
+            page.wait_for_selector('#set-strictGpu:not([disabled])')
+            check(page.is_checked('#set-strictGpu') and pr.family_name(pr.host_family(host)) in page.inner_text('#gc-family'), 'the Settings page shows the switch and the family')
+            page.click('#set-strictGpu')
+            page.wait_for_timeout(300)
+            page.click('[data-nav=profiles]')
+            before = {p['id'] for p in stored_profiles(port)}
+            page.click('#btn-bulk-create-modal')
+            check(f'({len(pr.fitting_presets(host))}' in page.inner_text('#bulk-category option') or str(len(pr.fitting_presets(host))) in page.inner_text('#bulk-category'), 'switched off: the numbers are those of all machines')
+            page.fill('#bulk-count', '40')
+            page.click('#btn-submit-bulk-create')
+            page.wait_for_timeout(2000)
+            kin = [pr.kinship(pr.gpu_spec(p['hardware']['webGlVendor'], p['hardware']['webGlRenderer']), host) for p in stored_profiles(port) if p['id'] not in before]
+            check(len(kin) == 40 and 'other' in kin, f'switched off: {len(kin)} new profiles, {set(kin)}')
+            api(port, 'POST', '/api/settings', {'strictGpu': True})
 
             # --- 5. open a broken profile (written behind the dashboard's back) and save it
             broken = {'id': 'broken-1', 'name': 'Broken import', 'os': 'macOS', 'browser': 'Chrome 100', 'tags': ['x'],

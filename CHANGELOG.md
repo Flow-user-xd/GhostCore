@@ -1,5 +1,47 @@
 # Changelog
 
+## Wave 5, round 4 - many profiles, related graphics cards, moving a profile, no black window (28 Dec 2026)
+
+No. 5, 8, 9 and 10 of the improvement list.
+
+### New
+
+- **Groups, notes and "last used".** A profile can be in a group and have a note (in the editor, or "Group and note" in its menu; "Group" for several at once; "Create many" puts all new ones into one). The list can show one group alone, and
+  sorts by last use, name or group, with a heading for each group whose box selects it. The search looks into groups and notes. The choice stays for the next time.
+- **Random profiles use only graphics cards that are related to the real one.** A profile gives the card another name; its limits, functions and pictures stay those of the real card. Within one family (the same maker and generation) they are
+  the same, so that only the speed differs. The switch is on the Settings page, on from the start. In the editor the related cards stand first, and a line says what a website could notice about any other. "Check this profile" lists an
+  unrelated card under "Chosen by you".
+- 10 more graphics cards and 46 more machines, most of them of AMD's RDNA 2 family (Radeon RX 6000, the graphics inside Ryzen 6000 and 7000): 79 cards and 169 machines now.
+- **Take a whole profile to another PC.** One encrypted file with settings, proxy login, cookies, website data, history, bookmarks and extensions with their data. If the browser is open, its cookies are read before it is closed, so logins that
+  end with the browser come along. On the other PC GhostCore shows what is in the file before it adds anything, and says what had to change because that PC is another machine.
+- **No black window any more.** GhostCore runs without one; its icon beside the clock opens the dashboard, shows and stops open profiles, starts one of the last used, and ends GhostCore. Closing the black window by accident used to cut the
+  proxy connection of every open profile. `start.bat --window` brings it back.
+- "Exit GhostCore" on the Settings page.
+- API: `POST /api/profiles/pack`, `/api/profiles/unpack/start`, `/part`, `/finish`, `/stop`, `/api/system/exit`; `used` in `GET /api/activity`; the setting `strictGpu`.
+
+### Different from before
+
+- A new profile in the editor starts as another random machine every time. It used to be the same one, so profiles made by hand had the same hardware unless somebody changed it.
+- A machine of the list fits this PC when it is *also* sold with this PC's memory, not only when the list names exactly that size. On a PC with 12 threads and 32 GB nothing used to fit, and random profiles were cut to size from far bigger
+  machines.
+- The Radeon RX 570 and 580 are called "Radeon RX 580 Series" now, without "AMD" in front, as their drivers do. Profiles with the old name get the right one.
+- A fresh installation no longer puts its two first profiles into groups.
+- The plain backup file says that your notes can be read in it.
+- Cookies that are exported and imported again keep whether they came from an https page, their port and their priority.
+- News in the list appear although a drop-down list has the focus; only an open one is waited for.
+- Erasing what a browser stored also removes files whose path is longer than 260 characters. Websites with long names make such files, and Windows did not find them under their ordinary path.
+- Tests that are run in the GhostCore folder no longer write into `activity.json` (traffic, addresses, last use): only a GhostCore that really runs does.
+- An older GhostCore that is still open with profiles is not a successful start any more: the window that `start.bat` opened stays and says what to do. Two starts at the same moment no longer end in an error message.
+
+### Tests
+
+- The first run on GitHub's Windows machines since wave 4 had two red tests out of 757, both faults of the tests: one gave Node a script of 35,000 characters on the command line (Windows takes 32,766), the other looked at the traffic
+  counter before anything had been counted.
+- New: `test_groups_and_use`, `test_card_family` (server and dashboard have to choose the same cards on seven kinds of PC), `test_profile_move` (a real profile moves between two installations with cookies, local storage, a database and an
+  extension; forged files cannot leave their folder, fill the disk or bring in what no profile holds), `test_tray`; `groups_and_notes_check.py` and `move_profile_check.py` in a real dashboard. `profile_editor_check.py` knows the families.
+- All 923 unit tests, both audits, the ten checks of the dashboard and the probe (157 of 157) pass; the unit tests also on Windows Python (826 of them, the others need a browser).
+- Also run on Windows Python (3.12 and 3.14) with the Windows engine: a profile was packed on one Windows and brought into a second one, and the icon, its menu, the start without a window, a second start and the end.
+
 ## Wave 5, after round 3 - what the first checks on a real PC found (28 Dec 2026)
 
 "Check this profile" on a PC with an AMD Radeon: everything fine but four canvas checks. A canvas keeps half-transparent colours multiplied by their transparency, and somebody has to divide them again for a page. In Chromium 158 on Windows

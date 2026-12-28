@@ -282,9 +282,10 @@ class TheLog(unittest.TestCase):
         """The tests and tools import the server's code as well.  What they do must not stand in the person's log (and so in a copied report)."""
         s = Server([profile('p-1')], [], start=False)
         self.addCleanup(s.close)
-        r = subprocess.run([sys.executable, '-c', 'import server; server.logger.warning("from a test")'], cwd=s.app, env=s.env, capture_output=True, text=True, timeout=60, encoding='utf-8', errors='replace')
+        r = subprocess.run([sys.executable, '-c', 'import server; server.logger.warning("from a test"); server.activity.opened("p-1"); server.activity.save()'], cwd=s.app, env=s.env, capture_output=True, text=True,
+                           timeout=60, encoding='utf-8', errors='replace')
         self.assertIn('from a test', r.stdout + r.stderr)
-        self.assertFalse(os.path.exists(os.path.join(s.app, 'ghostcore.log')))
+        self.assertEqual([n for n in ('ghostcore.log', 'activity.json') if os.path.exists(os.path.join(s.app, n))], [], 'nor in the record of what was used')
         s.start()
         end = time.time() + 10
         while time.time() < end and 'Server on http://' not in s.output():          # (the port is open a moment before that line)

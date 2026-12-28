@@ -4,6 +4,7 @@
             directions, which is what sellers of proxies count too (some add a few per cent for the network's own overhead).
   exits     the address and the country each profile came out at when it was started the last time.  A jump to another country, or two profiles at one address, is a
             frequent reason why a website asks for a security check.
+  used      when the browser of each profile was opened and closed the last time, and how often it was opened; `since`: when this record began.
 
 No websites, no pages, no passwords.  The user name of a proxy often holds the customer number, so only a fingerprint of it is kept.
 """
@@ -55,6 +56,11 @@ class Activity:
         self._saved = time.time()
 
     # ------------------------------------------------------------------ the file
+    def keep_in(self, path):
+        """From now on everything is read from this file and written to it."""
+        with self._lock:
+            self._store, self._data, self._changed, self._saved = store.get_store(path, self._logger), None, False, time.time()
+
     def _loaded(self):
         """What is known, read once (the caller holds the lock).  Whatever does not have the right form is left out."""
         if self._data is not None:
@@ -64,9 +70,11 @@ class Activity:
         except store.StoreError as e:                   # held by another program: start empty, but do not write over the file before it could be read
             if self._logger:
                 self._logger.warning(f'[Activity] {e}')
-            return {'profiles': {}, 'proxies': {}, 'exits': {}}
+            return {'since': int(time.time()), 'profiles': {}, 'proxies': {}, 'exits': {}, 'used': {}}
         raw = raw if isinstance(raw, dict) else {}
-        data = {'profiles': {}, 'proxies': {}, 'exits': {}}
+        data = {'since': _number(raw.get('since')) or int(time.time()), 'profiles': {}, 'proxies': {}, 'exits': {}, 'used': {}}
+        if data['since'] != raw.get('since'):
+            self._changed, self._saved = True, 0.0             # (written with the next beat: what happens from now on must not look like something from before)
         for group in ('profiles', 'proxies'):
             for name, entry in (raw.get(group) if isinstance(raw.get(group), dict) else {}).items():
                 total = _pair(entry.get('total')) if isinstance(entry, dict) else None
@@ -78,6 +86,9 @@ class Activity:
             if isinstance(e, dict) and e.get('ip'):
                 data['exits'][name] = {'ip': _text(e['ip'], 45), 'countryCode': _text(e.get('countryCode'), 2), 'country': _text(e.get('country')), 'city': _text(e.get('city')),
                                        'proxy': _text(e.get('proxy'), 300), 'at': _number(e.get('at')), 'moves': _number(e.get('moves')), 'jumps': _number(e.get('jumps'))}
+        for name, e in (raw.get('used') if isinstance(raw.get('used'), dict) else {}).items():
+            if isinstance(e, dict) and _number(e.get('opened')):
+                data['used'][name] = {k: _number(e.get(k)) for k in ('opened', 'closed', 'times')}
         self._data = data
         return data
 
@@ -169,20 +180,45 @@ class Activity:
             found = [(name, e['at']) for name, e in self._loaded()['exits'].items() if name != profile_id and e['at'] > oldest and _network(e['ip']) == place]
         return sorted(found, key=lambda f: -f[1])
 
+    # ------------------------------------------------------------------ when profiles are used
+    def opened(self, profile_id):
+        with self._lock:
+            before, data = self._loaded()['used'].get(profile_id) or {}, self._loaded()
+            data['used'][profile_id] = {'opened': int(time.time()), 'closed': 0, 'times': before.get('times', 0) + 1}
+            self._changed = True
+        self.save()
+
+    def closed(self, profile_id):
+        """Its browser is gone.  Written with the next save: nothing is lost that opened() has not stored."""
+        with self._lock:
+            entry = self._loaded()['used'].get(profile_id)
+            if entry:
+                entry['closed'] = int(time.time())
+                self._changed = True
+
+    def since(self):
+        with self._lock:
+            return self._loaded()['since']
+
+    def all_used(self):
+        """{profile id: when it was used the last time}: when its browser was closed, or opened if nobody saw it close."""
+        with self._lock:
+            return {name: max(e['opened'], e['closed']) for name, e in self._loaded()['used'].items()}
+
     # ------------------------------------------------------------------ profiles that are gone
     def forget(self, profile_ids):
         with self._lock:
             data = self._loaded()
             for name in profile_ids:
-                data['profiles'].pop(name, None)
-                data['exits'].pop(name, None)
+                for group in ('profiles', 'exits', 'used'):
+                    data[group].pop(name, None)
             self._changed = True
         self.save()
 
     def keep_only(self, profile_ids):
         with self._lock:
             keep, data = set(profile_ids), self._loaded()
-            gone = (set(data['profiles']) | set(data['exits'])) - keep
+            gone = (set(data['profiles']) | set(data['exits']) | set(data['used'])) - keep
         if gone:
             self.forget(gone)
 

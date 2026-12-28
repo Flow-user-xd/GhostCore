@@ -40,11 +40,16 @@ one to run after a change to the bridge or the launch switches: it looks at a pr
   without it the worker lives on with the files of the first start. Test things that concern the extension with a second and a third start of the same profile.
 * **Tests must not lean on `TZ`.** Linux browsers take the time zone from that variable, Windows browsers do not, so it can hide a missing override.
 * **Security first for anything that touches the API.** New calls go into `GET_ROUTES` / `POST_ROUTES`, check their input before they change anything, and raise `ApiError` with a sentence for the person.
-* Windows is the supported platform: keep paths and process handling Windows-friendly. `.bat` files must have Windows line endings (`.gitattributes` takes care of it).
+* **What stays behind when a profile is taken to another PC** is listed at the top of `profile_move.py`, and the same lists are applied on the way in, because a file can come from anybody. When Chromium gets a new file or permission that
+  only means something on one PC (keys, devices, folders, the network), it belongs there.
+* **GhostCore usually has no window** (`tools/start_in_tray.py`): nobody sees what is printed. What the person has to know belongs in the dashboard, at the profile, or in a message of the icon (`_icon` in `server.py`).
+  `start.bat --window` shows everything while you work on it.
+* Windows is the supported platform: keep paths and process handling Windows-friendly. `.bat` files must have Windows line endings (`.gitattributes` takes care of it). A batch file is read by position while it runs: whatever follows a
+  command that can take long (`server.py`) belongs into the same pair of brackets, because an update may replace the file meanwhile.
 
 ## Never commit
 
-`profiles.json`, `proxies.json`, `activity.json`, `settings.json`, `backups/`, `*.bak`, `ghostcore.token`, cookie exports, or logs. They contain proxy logins, sessions and addresses. The pre-commit hook
+`profiles.json`, `proxies.json`, `activity.json`, `settings.json`, `backups/`, `*.bak`, `*.gcprofile`, `ghostcore.token`, cookie exports, or logs. They contain proxy logins, sessions and addresses. The pre-commit hook
 (`tools/secret_scan.py`) blocks them; `.gitignore` lists them. In examples and tests use addresses reserved for examples (`203.0.113.x`, `198.51.100.x`, `example.com`): the scan lets those pass.
 
 ## Pull requests

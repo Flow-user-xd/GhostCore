@@ -54,6 +54,16 @@ class Structure(unittest.TestCase):
         self.assertIn('Python Software Foundation', text[check:start])
 
 
+    def test_the_file_may_be_replaced_while_ghostcore_runs(self):
+        """Windows reads a batch file by position, also after hours.  What follows server.py is in one pair of brackets with it, which is read before it runs.  And a window that an older
+        start.bat opened goes on at byte 4129 of whatever the file is by then: the same lines stand there."""
+        data = raw('start.bat')
+        block = re.search(rb'\r\n\(\r\ncall %PY% server\.py\r\n(.*?)\r\n\)\r\n', data, re.S)
+        self.assertEqual(block[1].split(b'\r\n'), [b'echo.', b'echo   GhostCore has stopped.', b'pause', b'exit /b 0'])
+        self.assertEqual(block.start(1), 4129)
+        self.assertEqual(data.count(b'server.py'), 1)
+
+
 class Packages(unittest.TestCase):
     def test_versions(self):
         for have, rules, ok in (('17.4', '>=12.0,<18', True), ('12.0', '>=12.0,<18', True), ('12', '>=12.0', True), ('11.0.3', '>=12.0,<18', False), ('18.0', '>=12.0,<18', False), ('9.1', '>=12', False),

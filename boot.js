@@ -7,6 +7,7 @@ try {
   if (req.status === 200) {
     var data = JSON.parse(req.responseText);
     window.detectedMajorVersion = data.major;
+    window.GC_ICON = data.icon === true;             // GhostCore runs without a window and has an icon beside the clock
     window.detectedFullVersion = data.full;
   }
 } catch (e) { /* the defaults below */ }

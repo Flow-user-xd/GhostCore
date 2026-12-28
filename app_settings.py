@@ -12,11 +12,13 @@ DEFAULTS = {
     'warnExitChange': True,          # say so when a profile comes out in another country or at another address than at its last start
     'askCountryChange': False,       # another country: do not open the browser before the person says yes
     'warnSharedExit': True,          # say so when two profiles come out at the same address
+    'strictGpu': True,               # random profiles: only graphics cards of the same family as this PC's own (profile_rules.py, "relatives")
     'killSwitch': False,             # the person wants the rule in the Windows Firewall (firewall.py): say so when it is gone
+    'trayHint': False,               # the message that shows where the icon beside the clock is was seen once
     'engineLater': '',               # "Later" was clicked for this engine version ...
     'engineLaterUntil': 0,           # ... until then (seconds since 1970)
 }
-SWITCHES = ('engineCheck', 'warnExitChange', 'askCountryChange', 'warnSharedExit')         # what may be changed just like that (the kill switch takes a yes in Windows)
+SWITCHES = ('engineCheck', 'warnExitChange', 'askCountryChange', 'warnSharedExit', 'strictGpu')         # what may be changed just like that (the kill switch takes a yes in Windows)
 TEXT_LIMIT = 100
 
 
