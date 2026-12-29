@@ -28,7 +28,7 @@ def expect(ok, text):
 class Page:
     def __init__(self, browser, server):
         self.s, self.sent, self.check, self.refuse = server, [], {'state': 'none'}, ''
-        self.ctx = browser.new_context(viewport={'width': 1400, 'height': 950}, accept_downloads=True, extra_http_headers={'X-GhostCore-Token': h.TOKEN})
+        self.ctx = browser.new_context(viewport={'width': 1400, 'height': 950}, accept_downloads=True)
         self.page = p = self.ctx.new_page()
         p.on('pageerror', lambda e: problems.append('page error: ' + str(e)))
         p.on('dialog', lambda d: (problems.append('a browser message window came up: ' + d.message[:80]), d.accept()))
@@ -54,7 +54,7 @@ class Page:
         self.check = dict({'state': state, 'id': profile_id, 'name': name, 'at': int(time.time()), 'steps': [], 'error': '', 'seconds': 12}, **more)
 
     def open(self):
-        self.page.goto(f'http://127.0.0.1:{self.s.port}/')
+        self.page.goto(f'http://127.0.0.1:{self.s.port}/?gc_token={h.TOKEN}')
         self.page.wait_for_selector('.btn-row-menu')
 
     def menu(self, profile_id):

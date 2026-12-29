@@ -187,8 +187,10 @@ class TheDirectCopy(unittest.TestCase):
             made = os.stat(copy).st_ino, os.stat(copy).st_mtime_ns
             firewall.direct_engine(engine)
             self.assertEqual((os.stat(copy).st_ino, os.stat(copy).st_mtime_ns), made)
+            before = os.stat(engine)
             with open(engine, 'wb') as f:
-                f.write(b'two')                                                     # a newer engine of the same size
+                f.write(b'two')                                                     # a newer engine of the same size, and of the very same date
+            os.utime(engine, ns=(before.st_atime_ns, before.st_mtime_ns))
             with open(firewall.direct_engine(engine), 'rb') as f:
                 self.assertEqual(f.read(), b'two')
             self.assertEqual(sorted(os.listdir(folder)), ['chrome.exe', 'chrome_direct.exe'])

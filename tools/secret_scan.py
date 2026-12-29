@@ -13,8 +13,8 @@ import subprocess
 import sys
 
 # Files that hold private data whatever is in them: the two data files, their copies (also the daily ones in backups/), whole profiles, traffic and addresses of the profiles, the
-# settings and templates (of GhostCore itself, not those of an editor in a folder of its own), the logs, the access token, what this PC's real browser reports, exported cookies.
-FORBIDDEN_NAMES = re.compile(r'(^|/)(profiles|proxies)\.json(\.[^/]*)?$|(^|/)backups/|(^|/)(profiles|proxies)-\d[^/]*\.json$|\.bak$|\.gcprofile$|(^|/)ghostcore(_start)?\.(log|token)|(^|/)(host_snapshot|activity)\.json|^(settings|templates)\.json|(^|/)cookies?[_-].*\.(json|txt)$', re.I)
+# settings, templates, deleted profiles, password and backup note (of GhostCore itself, not those of an editor in a folder of its own), backup files, the logs, the access token, what this PC's real browser reports, exported cookies.
+FORBIDDEN_NAMES = re.compile(r'(^|/)(profiles|proxies)\.json(\.[^/]*)?$|(^|/)(backups|extension_library)/|(^|/)(profiles|proxies)-\d[^/]*\.json$|\.bak$|\.gcprofile$|(^|/)ghostcore(_start)?\.(log|token)|(^|/)(host_snapshot|activity)\.json|^(settings|templates|timetable|recycle_bin|auto_backup|password|script_tokens)\.json|(^|/)ghostcore_backup[^/]*\.json$|(^|/)cookies?[_-].*\.(json|txt)$', re.I)
 SKIP_DIRS = {'.git', 'node_modules', '__pycache__', 'browser_core', 'browser_core_new', 'browser_core_previous', 'browser_core_previous_old', 'browser_core_swap', '_pre_fix_backup'}
 BIGGEST = 5 * 1024 * 1024      # a text file of this project is far smaller; nobody writes a login into a larger one by hand
 URL_CRED = re.compile(r'\b(?:https?|socks[45h]?)://([^\s:/@"\']{1,64}):([^\s@"\']{3,128})@(\[[0-9a-f:]+\]|[\w.\-]+)', re.I)
@@ -23,7 +23,7 @@ DPAPI_BLOB = re.compile(r'ghostcore-dpapi:v1:[A-Za-z0-9+/=]{20,}')
 PROXY_LINE = re.compile(r'(?<![\w.:/-])((?:\d{1,3}\.){3}\d{1,3}|(?:[a-z0-9-]+\.)+[a-z]{2,}(?=:\d+:[^\s]*[a-z])):\d{2,5}:([^\s:/"\'`<>{}()|,]{2,64}):([^\s:/"\'`<>{}()|,]{3,128})', re.I)
 # Addresses that are reserved for examples (RFC 5737, 3849, 2606) or mean this PC: no proxy can be rented there, so a login next to one is an example
 EXAMPLE_HOST = re.compile(r'^(127\.\d|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|\[?2001:db8:|1\.2\.3\.4$|5\.6\.7\.8$)|(^|\.)(example(\.(com|net|org))?|test|invalid|localhost)$', re.I)
-KEYS = (('a GhostCore access token', re.compile(r'\bgc2?_[A-Za-z0-9_-]{30,}')),
+KEYS = (('a GhostCore access token', re.compile(r'\bgc[2s]?_[A-Za-z0-9_-]{30,}')),
         ('a GitHub token', re.compile(r'\bgh[pousr]_[A-Za-z0-9]{36,}|\bgithub_pat_[A-Za-z0-9_]{40,}')),
         ('an AWS key', re.compile(r'\bAKIA[0-9A-Z]{16}\b')), ('a Google key', re.compile(r'\bAIza[0-9A-Za-z_-]{35}\b')), ('a Slack token', re.compile(r'\bxox[abprs]-[0-9A-Za-z-]{10,}')),
         ('an API key (sk-...)', re.compile(r'\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{32,}')), ('a private key', re.compile('-----BEGIN ' + r'(?:[A-Z]+ )*PRIVATE KEY-----')))

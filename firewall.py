@@ -251,6 +251,7 @@ def switch_rule(engine, on, run=None):
 def direct_engine(engine):
     """The same browser under another name, next to the original (it needs the files there).  Made when it is missing or from an older engine."""
     copy = os.path.join(os.path.dirname(engine), DIRECT_NAME)
+    filecmp.clear_cache()                                    # (it remembers results by size and date, and a file can change twice within one tick of the clock)
     if not (os.path.isfile(copy) and os.path.getsize(copy) == os.path.getsize(engine) and filecmp.cmp(engine, copy, shallow=False)):
         shutil.copy(engine, copy + '.new')
         os.replace(copy + '.new', copy)

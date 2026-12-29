@@ -25,11 +25,11 @@ def expect(ok, text):
 class Page:
     def __init__(self, browser, server, host=None):
         self.s = server
-        self.ctx = browser.new_context(viewport={'width': 1400, 'height': 950}, accept_downloads=True, extra_http_headers={'X-GhostCore-Token': h.TOKEN})
+        self.ctx = browser.new_context(viewport={'width': 1400, 'height': 950}, accept_downloads=True)
         self.page = p = self.ctx.new_page()
         p.on('pageerror', lambda e: problems.append('page error: ' + str(e)))
         p.on('dialog', lambda d: (problems.append('a browser message window came up: ' + d.message[:80]), d.accept()))
-        p.goto(f'http://127.0.0.1:{self.s.port}/')
+        p.goto(f'http://127.0.0.1:{self.s.port}/?gc_token={h.TOKEN}')
         p.wait_for_function('() => window.GC_HOST !== undefined && window.__GHOSTCORE_STATE__.chromeAvailable')
 
     def toasts(self):
@@ -138,7 +138,7 @@ def broken_files(d, folder, data):
     attempt('two pieces swapped', data[:head] + pieces[0] + pieces[2] + pieces[1] + b''.join(pieces[3:]), 'not copied completely')
     attempt('one bit in the last piece', data[:-500] + bytes([data[-500] ^ 1]) + data[-499:], 'not copied completely')
     expect(d.profiles() == [], 'nothing was brought in')
-    expect([n for n in os.listdir(os.path.join(d.s.tmp, 'GhostCoreProfiles'))] == [], 'and nothing is left on the disk')
+    expect(d.until(lambda: os.listdir(os.path.join(d.s.tmp, 'GhostCoreProfiles')) == []), 'and nothing is left on the disk')
 
 
 def bringing_in(d, path):

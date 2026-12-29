@@ -1,5 +1,74 @@
 # Changelog
 
+## Wave 5, round 6, part 3 - extensions, cookies, windows, lists, timetable, dark look (29 Dec 2026)
+
+No. 25, 38, 39, 40, 41, 43 and 46 of the improvement list.
+
+### New
+
+- **Extensions once for many profiles**, by the address of the page in the Chrome Web Store, or from a folder, `.crx` or `.zip`. Before one is added you read what it may do; whatever is serious (all websites, cookies, the proxy, other extensions)
+  is marked. The signature of a file from the store is checked, and the extension keeps the id it has there. "Newer version?" asks the store; a version that wants more than before needs your yes.
+- **Cookies per website.** The window shows which websites have cookies and how many. Export or delete those of the ones you tick. An import adds, replaces the cookies of the websites in the file, or replaces everything; the older ones only
+  go when the new ones are in.
+- **"Show window"** at every open profile, and **"Arrange the open windows..."**: side by side, one behind the other, forward, or into the taskbar.
+- **Profiles from a list**: CSV, Excel, JSON, and the files of AdsPower. Each column shows an example and what it is taken for, and you can change that. A row whose proxy cannot be used makes no profile, so nothing goes out from your own address
+  by mistake.
+- **Timetable**: opens and closes profiles by the clock, single ones or a whole group, on the days you choose, if you like some minutes later each day.
+- **Dark look**, or as Windows is set (Settings, "Look and keys").
+- **Keys**: `Ctrl+K` finds profiles and commands; `/`, `N`, `T`, `A`, `L`, `W`, `1` to `3` and `?` work when you are not typing. None of them stops or deletes anything.
+
+### Fixed
+
+- The count in the cookie window was the one of the last import. Now it is what is really there.
+- The copy of the browser for profiles without a proxy (kill switch) is compared anew each time. Python remembers such a comparison by size and date, and a file that changed twice within one tick of the clock counted as the same. Found by the test
+  run on GitHub.
+- Some small texts had too little contrast (light green, orange and grey). They are a little darker.
+
+### Tests
+
+- New: `test_extension_library` (signed files, changed ones, a store that sends something else, a real browser with the same extension in two profiles), `test_cookie_websites` (a real browser), `test_import_table`, `test_import_row`,
+  `test_timetable`, `test_window_layout` (real windows on Windows); in a real dashboard `extensions_check`, `cookies_check`, `import_list_check`, `timetable_check`, and `look_and_keys_check`, which measures the contrast of every text on every page
+  in both looks.
+
+## Wave 5, round 6, parts 1 and 2 - safekeeping, proxies, scripts (29 Dec 2026)
+
+Round 6 takes the rest of the improvement list, without the single .exe, in six parts. In these two: no. 20, 22, 23, 27, 29, 32, 33, 34, 35, 42, 50 and 51.
+
+### New
+
+- **Recycle bin.** A deleted profile waits there for 30 days with everything it had, cookies and logins included. "Undo" appears right after deleting; later the three dots at the top, "Recycle bin...". "Erase for good" takes a profile out of
+  the backup copies of the list too.
+- **A password for the dashboard**, and a lock (Settings, "Password and lock"). Asked for after a start of GhostCore and when nobody has used the dashboard for a while. Before a proxy password, cookies, a whole profile or an encrypted backup
+  is given out, it is asked for again. Open profiles and scripts run on.
+- **Automatic backup** (Settings). An encrypted copy of all settings in a folder you choose, whenever something changed: one file a day, the newest 14. Every file is read back and opened before it counts.
+- **Proxy passwords stay in GhostCore.** The dashboard runs in your everyday browser, beside its extensions, and does not get them any more: it shows "Saved, not shown", and "Show" fetches the one you ask for.
+- **"A newer GhostCore is in the folder"**: after an update the dashboard says that the running one is older, with a button that starts it again.
+- **Proxies: label, group, sorting, "Edit".** A change can be passed on to the profiles that use the proxy.
+- **New address.** Save the link your seller gave you for this with the proxy; one click opens it and waits until the proxy comes out somewhere else.
+- **"Use another proxy..."** at a profile whose proxy does not answer: working ones no profile uses, the same country first.
+- **Encrypted only** for proxies of the type HTTPS: with TLS and a valid certificate, or not at all.
+- **Leave out pictures, video, advertising** in a profile or a template, to save paid traffic. The browser itself does it. Off by default, because a website can notice it.
+- **Tokens for scripts** with limited rights (Settings, "Access for scripts"): start and stop profiles, with or without an automation port. Each can be taken back alone.
+
+### Different from before
+
+- "Delete" does not ask whether to erase the browser data any more: it goes into the recycle bin, unless you tick "Erase it for good now". For scripts: `POST /api/profiles/delete` and a list saved without a profile put it into the bin;
+  `erase: true` erases.
+- The user name of a proxy is sealed for your Windows account, as its password was before. A list from another PC therefore asks for the logins again. Take a backup file with a password, or "Take to another PC", to move them.
+- Answers to the dashboard's session carry stand-ins (`gckept:...`) instead of proxy passwords. Scripts that send the text of `ghostcore.token` get them as before.
+- `Referrer-Policy` is `same-origin` now.
+
+### Fixed
+
+- **The lock page never took the token in a real browser.** It is shown when the dashboard is opened without its icon or `start.bat`. With `Referrer-Policy: no-referrer` a browser sends its form with `Origin: null`, and that was refused as
+  foreign. Tests that did not use a browser could not see it.
+
+### Tests
+
+- New: `test_recycle_bin`, `test_dashboard_lock`, `test_auto_backup`, `test_stand_in`, `test_newer`, `test_proxy_extras` (also with a proxy whose certificate is wrong), `test_data_saver` (a real browser that must not ask for a picture),
+  `test_script_access`; in a real dashboard `safekeeping_check.py` and `proxy_pool_check.py`.
+- The encryption of the backup files was also run on Windows Python with Windows' own library, and files made on one side were opened on the other.
+
 ## Wave 5, after round 5 - windows that open in the background (29 Dec 2026)
 
 Found by the user: "Check this profile" ended with "did not finish the test page" every time, while its window lay behind the dashboard.

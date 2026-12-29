@@ -1,9 +1,11 @@
 """
 GhostCore secret storage.
 
-Proxy passwords used to sit in profiles.json / proxies.json as plain text. On Windows they are
+Proxy logins used to sit in profiles.json / proxies.json as plain text. On Windows they are
 now sealed with DPAPI (CryptProtectData), which ties them to the current Windows user account:
-another user, another PC or a copied-off file cannot read them.
+another user, another PC or a copied-off file cannot read them.  That goes for the password, for
+the user name (it often holds a customer number) and for the seller's link that gives a proxy a
+new address (it holds a key).
 
 Design rules (this protects data, so it is deliberately conservative):
   * Every protect() is verified by decrypting the result again; if that does not round-trip
@@ -27,7 +29,7 @@ import time
 
 PREFIX = 'ghostcore-dpapi:v1:'
 _ENTROPY = b'GhostCore.proxy-secret.v1'   # app-specific salt; not a secret
-_SECRET_KEYS = ('password',)
+_SECRET_KEYS = ('password', 'username', 'rotateUrl')
 
 
 # --------------------------------------------------------------------------- backends
@@ -91,6 +93,15 @@ _backend_checked = False
 _backend_error = ''
 _backend_failed_at = 0.0
 _RETRY_AFTER = 2.0          # seconds: a failed self-test is repeated after this long, so one bad moment is not permanent
+# What was sealed or opened before is not asked again: the lists are read many times a minute, and a save that changes nothing leaves the file as it was.
+_plain_of, _sealed_of, _MOST_KEPT = {}, {}, 20000
+
+
+def _keep(plain, sealed):
+    if len(_plain_of) >= _MOST_KEPT:
+        _plain_of.clear()
+        _sealed_of.clear()
+    _plain_of[sealed], _sealed_of[plain] = plain, sealed
 
 
 def _get_backend():
@@ -132,6 +143,8 @@ def _set_backend_for_tests(backend):
     _backend = backend
     _backend_checked = backend is not None
     _backend_error, _backend_failed_at = '', 0.0
+    _plain_of.clear()
+    _sealed_of.clear()
 
 
 # --------------------------------------------------------------------------- public API
@@ -155,12 +168,16 @@ def protect_secret(value):
     backend = _get_backend()
     if backend is None:
         return value
+    if value in _sealed_of:
+        return _sealed_of[value]
     try:
         raw = value.encode('utf-8')
         blob = backend.protect(raw)
-        if backend.unprotect(blob) != raw:      # round-trip check on every write
+        if backend.unprotect(blob) != raw:      # opened once before it is trusted
             return value
-        return PREFIX + base64.b64encode(blob).decode('ascii')
+        sealed = PREFIX + base64.b64encode(blob).decode('ascii')
+        _keep(value, sealed)
+        return sealed
     except Exception:
         return value
 
@@ -169,12 +186,16 @@ def reveal_secret(value):
     """Sealed string -> plain text. Plain text passes through; undecryptable values stay unchanged."""
     if not is_protected(value):
         return value
+    if value in _plain_of:
+        return _plain_of[value]
     backend = _get_backend()
     if backend is None:
         return value
     try:
         blob = base64.b64decode(value[len(PREFIX):].encode('ascii'), validate=True)
-        return backend.unprotect(blob).decode('utf-8')
+        plain = backend.unprotect(blob).decode('utf-8')
+        _keep(plain, value)
+        return plain
     except Exception:
         return value
 
@@ -193,12 +214,12 @@ def _walk(obj, fn):
 
 
 def protect_all(data):
-    """Return a deep copy of ``data`` with every password field sealed (input is not modified)."""
+    """Return a deep copy of ``data`` with every secret field sealed (input is not modified)."""
     return _walk(copy.deepcopy(data), protect_secret)
 
 
 def reveal_all(data):
-    """Decrypt every password field in place and return ``data``."""
+    """Decrypt every secret field in place and return ``data``."""
     return _walk(data, reveal_secret)
 
 
@@ -215,7 +236,7 @@ def count_plaintext(data) -> int:
 
 
 def migrate_file(path, logger=None) -> str:
-    """Seal plain-text passwords in one JSON file. Returns 'migrated', 'clean', 'skipped' or 'failed'.
+    """Seal plain-text logins in one JSON file. Returns 'migrated', 'clean', 'skipped' or 'failed'.
 
     The new file is re-read and compared with the original (after decrypting) before it replaces
     the old one, so a failure at any step leaves the original untouched.
@@ -246,7 +267,7 @@ def migrate_file(path, logger=None) -> str:
             os.remove(tmp)
             return 'failed'
         os.replace(tmp, path)
-        log(f'[Secrets] Sealed stored passwords in {os.path.basename(path)}')
+        log(f'[Secrets] Sealed stored logins in {os.path.basename(path)}')
         return 'migrated'
     except Exception:
         try:
@@ -258,7 +279,7 @@ def migrate_file(path, logger=None) -> str:
 
 
 def load_json_revealed(path):
-    """Read a JSON file and decrypt its password fields (for scripts such as test_fingerprint.py)."""
+    """Read a JSON file and decrypt its secret fields (for scripts such as test_fingerprint.py)."""
     with open(path, 'r', encoding='utf-8') as f:
         return reveal_all(json.load(f))
 

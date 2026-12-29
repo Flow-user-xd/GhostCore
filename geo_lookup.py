@@ -119,7 +119,7 @@ def fetch_json_via_bridge(bridge_port, url, timeout=6.0, bridge_secret=''):
             pass
 
 
-def fetch_exit_geo_raw(ptype, ip, port, username='', password='', timeout=6.0, use_cache=True):
+def fetch_exit_geo_raw(ptype, ip, port, username='', password='', timeout=6.0, use_cache=True, tls_only=False):
     """Ask the lookup service about the proxy's exit address, going through the proxy itself.
 
     Returns the service's raw JSON object (the caller normalises it), or None when the lookup is switched off, the
@@ -137,7 +137,7 @@ def fetch_exit_geo_raw(ptype, ip, port, username='', password='', timeout=6.0, u
     try:
         # the few seconds this bridge exists it wants a login too, like the one a profile uses
         secret = secrets.token_urlsafe(24)
-        bridge = ProxyBridge(bridge_type(ptype), ip, int(port), username, password, secret, ready_wait=0, private_network=True)       # (our own question, no page's)
+        bridge = ProxyBridge(bridge_type(ptype), ip, int(port), username, password, secret, ready_wait=0, private_network=True, tls_only=tls_only)       # (our own question, no page's)
         _count(bridge, ip, port, username)
         bridge.start()
         for url in lookup_urls():
@@ -167,10 +167,11 @@ def bridge_type(ptype):
     return 'HTTPS' if t == 'HTTPS' else 'HTTP'
 
 
-def check_proxy(ptype, ip, port, username='', password='', timeout=8.0):
+def check_proxy(ptype, ip, port, username='', password='', timeout=8.0, tls_only=False):
     """Does this proxy really work: reach it, log in, open a connection to a website through it.
     Returns {'online', 'type', 'latency', 'kind', 'error', 'notice'}.  kind (when offline): login / unreachable / silent / protocol / target.
-    The old check only looked for an open port, so a wrong password and a dead proxy were both "online"."""
+    The old check only looked for an open port, so a wrong password and a dead proxy were both "online".
+    `tls_only`: an HTTPS proxy that is to be used encrypted or not at all."""
     first = bridge_type(ptype)
     target = PLAIN_TARGET
     override = os.environ.get('GHOSTCORE_GEO_URL', '').strip()
@@ -178,8 +179,8 @@ def check_proxy(ptype, ip, port, username='', password='', timeout=8.0):
         parts = urllib.parse.urlsplit(override)
         target = (parts.hostname or 'localhost', parts.port or (443 if parts.scheme == 'https' else 80))
     failure = None
-    for kind in [first] + [t for t in ('HTTP', 'SOCKS5', 'SOCKS4') if t != first]:
-        b = ProxyBridge(kind, ip, int(port), username, password, connect_timeout=timeout if kind == first else min(timeout, 4.0))
+    for kind in [first] + [t for t in ('HTTP', 'SOCKS5', 'SOCKS4') if t != first and not (tls_only and first == 'HTTPS')]:
+        b = ProxyBridge(kind, ip, int(port), username, password, connect_timeout=timeout if kind == first else min(timeout, 4.0), tls_only=tls_only)
         b.running = True
         _count(b, ip, port, username)
         try:

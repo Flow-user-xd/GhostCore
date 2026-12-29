@@ -14,16 +14,21 @@ DEFAULTS = {
     'warnSharedExit': True,          # say so when two profiles come out at the same address
     'strictGpu': True,               # random profiles: only graphics cards of the same family as this PC's own (profile_rules.py, "relatives")
     'killSwitch': False,             # the person wants the rule in the Windows Firewall (firewall.py): say so when it is gone
+    'lockMinutes': 15,               # with a password (dashboard_lock.py): the dashboard locks itself after so long without use; 0: never by itself
     'trayHint': False,               # the message that shows where the icon beside the clock is was seen once
     'engineLater': '',               # "Later" was clicked for this engine version ...
     'engineLaterUntil': 0,           # ... until then (seconds since 1970)
 }
 SWITCHES = ('engineCheck', 'warnExitChange', 'askCountryChange', 'warnSharedExit', 'strictGpu')         # what may be changed just like that (the kill switch takes a yes in Windows)
+CHOICES = {'lockMinutes': (0, 5, 10, 15, 30, 60)}
+CHANGEABLE = SWITCHES + tuple(CHOICES)               # by the dashboard; the rest is GhostCore's own notes
 TEXT_LIMIT = 100
 
 
 def _fits(name, value):
     """`value` in the form it is stored in, or None when it is not of the right type.  (True is a number for Python, but not here.)"""
+    if name in CHOICES:
+        return value if isinstance(value, int) and not isinstance(value, bool) and value in CHOICES[name] else None
     wanted = type(DEFAULTS[name])
     if wanted is bool:
         return value if isinstance(value, bool) else None

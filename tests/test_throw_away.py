@@ -94,11 +94,15 @@ class Rules(OwnFiles):
         for pid in ('p-1', 'p-2'):
             os.makedirs(os.path.join(self.data, pid, 'Default'))
         for name, value in (('_profiles_store', self.stored), ('PROFILES_BASE_DIR', self.data), ('get_profile_user_data_dir', lambda pid: os.path.join(self.data, pid)), ('_doomed', {}),
-                            ('update_profiles', lambda upsert=(), remove=(), position='start': self.profiles.__setitem__(slice(None), [p for p in self.profiles if p['id'] not in remove])),
+                            ('update_profiles', self.update),
                             ('launch_errors', {})):
             patch = mock.patch.object(server, name, value)
             patch.start()
             self.addCleanup(patch.stop)
+
+    def update(self, upsert=(), remove=(), position='start', for_good=()):
+        self.assertEqual(set(remove), set(for_good), 'never into the recycle bin')
+        self.profiles[:] = [p for p in self.profiles if p['id'] not in remove]
 
     def left(self):
         return [p['id'] for p in self.profiles], sorted(os.listdir(self.data))

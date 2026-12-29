@@ -96,7 +96,7 @@ class ServerSecurityTests(unittest.TestCase):
         self.assertNotIn("script-src 'self' 'unsafe-inline'", h['content-security-policy'])
         self.assertEqual(h['x-frame-options'], 'DENY')
         self.assertEqual(h['x-content-type-options'], 'nosniff')
-        self.assertEqual(h['referrer-policy'], 'no-referrer')
+        self.assertEqual(h['referrer-policy'], 'same-origin')
         self.assertNotIn(b'<script>', body.replace(b'<script src', b''))        # no inline scripts
 
     def test_no_third_party_requests_in_dashboard(self):

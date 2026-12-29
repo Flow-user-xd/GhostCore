@@ -91,7 +91,7 @@ def known_secrets(profiles, proxies, token=''):
     known = {}
 
     def proxy(px):
-        for key, instead in (('password', '[password]'), ('username', '[login]'), ('ip', '[address]'), ('exitIp', '[address]')):
+        for key, instead in (('password', '[password]'), ('username', '[login]'), ('rotateUrl', '[link]'), ('label', '[name]'), ('ip', '[address]'), ('exitIp', '[address]')):
             if px.get(key):
                 known.setdefault(str(px[key]), instead)
     for n, p in enumerate((p for p in profiles or [] if isinstance(p, dict)), 1):

@@ -22,10 +22,22 @@
     settings: null,                 // the switches of the Settings page
     killSwitch: null,               // the rule in the Windows Firewall, as /api/system/kill-switch says
     engineNews: null,               // is there a newer browser engine?
+    newer: false,                   // a newer GhostCore lies in the folder than the one that is running
+    restarting: false,
+    binned: 0,                      // how many profiles lie in the recycle bin
+    hasPassword: false,             // the dashboard has a password
+    autoBackup: null,               // where the automatic backup goes, and how the last one went (Settings page)
+    noBackup: '',                   // why there was none for days
+    scripts: null,                  // the tokens with limited rights (Settings page)
     engineLook: 0,                  // when the server looked for one
     revision: 0,                    // the server's change counter this window has seen
     templates: [],                  // what new profiles can start from (see "Templates, and profiles for one visit")
     templatesOpen: false,
+    extensions: [],                 // the library (extension_library.py)
+    extensionsOpen: false,
+    extensionsBusy: '',             // what is being fetched or looked for just now
+    timetable: null,                // null: not loaded yet
+    timetableOpen: false,
     bulkTemplate: '',
     searchQuery: '',
     listGroup: 'all',               // which profiles the list shows: 'all', 'none' (without a group) or 'g:' and the name of a group
@@ -45,6 +57,10 @@
     proxySearchQuery: '',
     proxyFilterStatus: 'all',
     proxyFilterProtocol: 'all',
+    proxyGroup: '',                 // '' all of them, 'none' the ones without a group, 'g:NAME' one group
+    proxySort: 'added',
+    rotating: [],                   // proxies that are getting a new address right now
+    proxyTrouble: [],               // open profiles whose proxy does not let them through
     testingProxies: [],
     testingAll: false,
     rowMenuId: null,
@@ -73,8 +89,8 @@
   const copyOf = v => JSON.parse(JSON.stringify(v));
 
   // ---- Messages and questions ----------------------------------------------------------------------------------------
-  // Short messages in a corner instead of windows that stop everything.  kind: ok, info, warn, bad (the last two stay longer).
-  function gcToast(text, kind) {
+  // Short messages in a corner instead of windows that stop everything.  kind: ok, info, warn, bad (the last two stay longer).  `more`: { label, do } for a button in it.
+  function gcToast(text, kind, more) {
     let box = el('gc-toasts');
     if (!box) {
       box = document.createElement('div');
@@ -91,10 +107,19 @@
     close.textContent = '✕';
     close.setAttribute('aria-label', 'Close this message');
     close.addEventListener('click', () => t.remove());
-    t.append(words, close);
+    t.append(words);
+    if (more) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'gc-toast-do';
+      button.textContent = more.label;
+      button.addEventListener('click', () => { t.remove(); more.do(); });
+      t.append(button);
+    }
+    t.append(close);
     while (box.children.length >= 4) box.firstElementChild.remove();
     box.appendChild(t);
-    setTimeout(() => t.remove(), kind === 'bad' || kind === 'warn' ? 25000 : Math.max(5000, text.length * 70));
+    setTimeout(() => t.remove(), kind === 'bad' || kind === 'warn' ? 25000 : Math.max(more ? 12000 : 5000, text.length * 70));
     return t;
   }
 
@@ -172,14 +197,15 @@
 
   // ---- Talking to the server -----------------------------------------------------------------------------------------
   // One place for every call: returns the answer, or throws an Error whose message is a sentence for the person.
-  async function gcApi(path, body) {
+  async function gcApi(path, body, headers) {
     let res, data = null;
     try {
-      res = await fetch(path, body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      res = await fetch(path, body === undefined ? { headers: headers || {} } : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     } catch (e) {
       throw new Error('GhostCore does not answer. Does it still run?');
     }
     try { data = await res.json(); } catch (e) {}
+    if (res.status === 403 && data && data.ask === 'password' && await gcTypeAgain()) return gcApi(path, body, headers);
     if (!res.ok || !data) {
       const problem = new Error((data && data.error) || `GhostCore answered with an error (${res.status}).`);
       problem.status = res.status;
@@ -187,6 +213,61 @@
       throw problem;
     }
     return data;
+  }
+
+  // ---- The password of the dashboard (dashboard_lock.py) ---------------------------------------------------------------
+  // It is asked for again before a password or a cookie leaves GhostCore, unless it was typed in just now.  True: it was right.
+  async function gcTypeAgain() {
+    for (let wrong = ''; ;) {
+      const answer = await gcAsk({
+        title: 'Type the password of the dashboard',
+        body: `<p>GhostCore asks again before it gives out something secret.</p><label class="gc-ask-field">Password<input type="password" name="entered" class="input-field" autocomplete="current-password"></label>${wrong ? `<p class="gc-ask-error">${esc(wrong)}</p>` : ''}`,
+        buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Go on', kind: 'primary' }]
+      });
+      if (!answer) return false;
+      try { await gcApi('/api/lock/confirm', { entered: answer.form.entered }); return true; } catch (e) { if (e.status !== 400) throw e; wrong = e.message; }
+    }
+  }
+  async function gcLockNow() {
+    try { await gcApi('/api/lock/now', {}); location.reload(); } catch (e) { gcToast(e.message, 'bad'); }
+  }
+  async function gcSetDashboardPassword(what) {          // 'set', 'change' or 'remove'
+    const old = what !== 'set', fresh = what !== 'remove';
+    for (let wrong = ''; ;) {
+      const answer = await gcAsk({
+        title: { set: 'Set a password for the dashboard', change: 'Change the password of the dashboard', remove: 'Remove the password of the dashboard?' }[what],
+        body: `${what === 'set' ? '<p>GhostCore asks for it when it was started, and after some minutes without use. Open profiles run on.</p>' : what === 'remove' ? '<p>Then everybody who sits at this PC can open the dashboard again.</p>' : ''}
+          ${old ? '<label class="gc-ask-field">The password now<input type="password" name="old" class="input-field" autocomplete="current-password"></label>' : ''}
+          ${fresh ? `<label class="gc-ask-field">${old ? 'New password' : 'Password'}<input type="password" name="new" class="input-field" autocomplete="new-password"></label>
+          <label class="gc-ask-field">The same again<input type="password" name="again" class="input-field" autocomplete="new-password"></label>` : ''}
+          ${what === 'set' ? '<p class="gc-ask-hint">It keeps out somebody who sits down at this PC. It does not protect the files on the disk: whoever can open your folders gets past it. That is also how you get in when you forget it (README.md, Password and lock).</p>' : ''}
+          ${wrong ? `<p class="gc-ask-error">${esc(wrong)}</p>` : ''}`,
+        buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: { set: 'Set the password', change: 'Change it', remove: 'Remove it' }[what], kind: what === 'remove' ? 'danger' : 'primary' }],
+        check: f => fresh && f.new.length < 6 ? 'Use at least 6 characters.' : fresh && f.new !== f.again ? 'The two passwords are not the same.' : ''
+      });
+      if (!answer) return;
+      try {
+        state.hasPassword = (await gcApi('/api/lock/password', { old: answer.form.old, new: fresh ? answer.form.new : '' })).hasPassword;
+        renderPage();
+        gcToast({ set: 'The dashboard has a password now.', change: 'The password was changed. Other browsers have to type it in again.', remove: 'The dashboard has no password any more.' }[what]);
+        return;
+      } catch (e) { if (e.status !== 400) { gcToast(e.message, 'bad'); return; } wrong = e.message; }
+    }
+  }
+  // How long nobody has touched this page: the server puts it together with what other windows say, and locks the dashboard when the time is over.
+  let gcTouched = Date.now();
+  ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstart'].forEach(what => window.addEventListener(what, () => { gcTouched = Date.now(); const bar = el('gc-locks-soon'); if (bar) bar.remove(); }, { passive: true, capture: true }));
+  const gcIdleSeconds = () => el('gc-work') ? 0 : Math.floor((Date.now() - gcTouched) / 1000);      // (packing a big profile takes a while, and must not be cut off)
+  function gcLocksSoon(seconds) {
+    let bar = el('gc-locks-soon');
+    if (typeof seconds !== 'number' || seconds > 60 || gcIdleSeconds() < 3) { if (bar) bar.remove(); return; }
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.id = 'gc-locks-soon';
+      bar.setAttribute('role', 'alert');
+      document.body.appendChild(bar);
+    }
+    bar.textContent = `Nobody is using the dashboard. It locks itself in ${seconds} seconds; what you have not saved here is lost then. Move the mouse to stay.`;
   }
 
   // Profiles this window has changed and is still saving: they are shown as changed, whatever list arrives in between.
@@ -216,8 +297,8 @@
   // Fetch profiles, proxies and proxy health
   async function fetchProfiles() {
     try {
-      const [data, pool, health, templates] = await Promise.all([gcApi('/api/profiles'), gcApi('/api/proxies').catch(() => null), gcApi('/api/proxies/health').catch(() => null),
-        gcApi('/api/templates').catch(() => null)]);
+      const [data, pool, health, templates, library] = await Promise.all([gcApi('/api/profiles'), gcApi('/api/proxies').catch(() => null), gcApi('/api/proxies/health').catch(() => null),
+        gcApi('/api/templates').catch(() => null), gcApi('/api/extensions').catch(() => null)]);
       state.revision = 0;
       gcTakeProfiles(data.profiles || [], data.revision);
       if (pool) {
@@ -226,9 +307,12 @@
       }
       if (health) state.proxyHealthMap = health.health || {};
       if (templates) state.templates = templates.templates || [];
+      if (library) state.extensions = library.extensions || [];
       state.chromePath = data.chromePath || '';
       state.profilesDir = data.profilesDir || '';
       state.chromeAvailable = data.chromeAvailable;
+      state.binned = data.binned || 0;
+      state.hasPassword = data.hasPassword === true;
       state.profiles.forEach(p => { if (p.status === 'running' && p.pid) state.activeRunningPids[p.id] = p.pid; });
       gcRefreshPage();
       pollActivity();
@@ -261,36 +345,53 @@
     }
   }
 
-  async function gcSaveProxies(change) {
+  async function gcSaveProxies(change, path) {
     try {
-      const data = await gcApi('/api/proxies/update', change);
+      const data = await gcApi(path || '/api/proxies/update', change);
       state.proxies = data.proxies || [];
       if (typeof data.revision === 'number') state.revision = Math.max(state.revision, data.revision);
       renderPage();
-      return true;
+      return data;
     } catch (e) {
       gcToast('Not saved: ' + e.message, 'bad');
       await fetchProfiles();
-      return false;
+      return null;
     }
   }
 
-  // Add proxies to the pool; one that is there already (same address, port and user name) is updated instead of added again.
-  async function gcAddProxies(found) {
-    const known = new Map(state.proxies.map(px => [GCProxy.key(px), px])), send = new Map();
-    let fresh = 0, same = 0;
-    found.forEach(f => {
-      const key = GCProxy.key(f), old = send.get(key) || known.get(key);
-      if (old) {
-        same++;
-        if ((f.password && f.password !== old.password) || (!f.guessed && f.type !== old.type)) send.set(key, { ...old, password: f.password || old.password, type: f.guessed ? old.type : f.type });
-      } else {
-        fresh++;
-        send.set(key, { id: gcNewId('px'), type: f.type, ip: f.ip, port: f.port, username: f.username, password: f.password, location: '', latency: 0 });
+  // Add proxies to the pool; one that is there already (same address, port and user name) is updated instead of added again.  Says how many: { fresh, same, updated }.
+  const gcAddProxies = found => gcSaveProxies({ proxies: found }, '/api/proxies/add');
+
+  // Proxy passwords stay in the server.  What this page gets is a stand-in for each of them ("gckept:..."): good for saving, testing and comparing, but no password.
+  // A password field with a stored one is empty and says so; typing replaces it.
+  const gcIsKept = v => String(v || '').startsWith('gckept:');
+  const gcPasswordHint = v => gcIsKept(v) ? 'Saved, not shown' : 'Password';
+  function gcSetPassword(id, value) {
+    const x = el(id);
+    if (!x) return;
+    x.type = 'password';
+    x.value = gcIsKept(value) ? '' : value || '';
+    x.placeholder = gcPasswordHint(value);
+    if (gcIsKept(value)) x.dataset.kept = value; else delete x.dataset.kept;
+    gcPaintEye(x);
+  }
+  const gcPassword = id => { const x = el(id); return x ? x.value || x.dataset.kept || '' : ''; };
+  function gcPaintEye(x) {
+    const eye = document.querySelector(`[data-shows="${x.id}"]`);
+    if (eye) { eye.textContent = x.type === 'text' ? 'Hide' : 'Show'; eye.hidden = !x.value && !x.dataset.kept; }
+  }
+  function gcBindPassword(id, userId) {
+    const x = el(id), eye = document.querySelector(`[data-shows="${id}"]`), user = el(userId);
+    x.addEventListener('input', () => gcPaintEye(x));
+    user.addEventListener('input', () => { if (!user.value.trim() && x.dataset.kept) gcSetPassword(id, ''); });        // no user name any more: then its password goes too
+    eye.addEventListener('click', async () => {
+      if (x.type === 'text') { x.type = 'password'; gcPaintEye(x); return; }
+      if (!x.value && x.dataset.kept) {
+        try { const { plain } = await gcApi('/api/proxy/password', { password: x.dataset.kept }); gcSetPassword(id, plain); } catch (e) { gcToast(e.message, 'bad'); return; }
       }
+      x.type = 'text';
+      gcPaintEye(x);
     });
-    if (send.size && !await gcSaveProxies({ upsert: Array.from(send.values()), position: 'end' })) return null;
-    return { fresh, same, updated: send.size - fresh };
   }
   let gcIdCount = 0;
   const gcNewId = kind => `${kind}-${Date.now()}-${(++gcIdCount).toString(36)}${Math.random().toString(36).slice(2, 6)}`;
@@ -355,7 +456,7 @@
   const gcOpenedAt = Math.floor(Date.now() / 1000);
   const gcSeenErrors = {}, gcSeenWarnings = {};          // which failed starts, and which warnings, have been announced
   let gcPollBusy = false, gcMisses = 0;
-  const gcLook = () => JSON.stringify([state.activeRunningPids, state.launching, state.notes, state.launchErrors]);
+  const gcLook = () => JSON.stringify([state.activeRunningPids, state.launching, state.notes, state.launchErrors, state.newer, state.noBackup, state.proxyTrouble]);
 
   function gcConnectionLost(lost) {
     let bar = el('gc-offline');
@@ -372,7 +473,8 @@
     if (gcPollBusy) return;
     gcPollBusy = true;
     try {
-      const data = await gcApi('/api/profiles/active');
+      const data = await gcApi('/api/profiles/active', undefined, { 'X-GhostCore-Idle': String(gcIdleSeconds()) });
+      gcLocksSoon(data.locksIn);
       const wasAway = gcMisses >= 3;
       gcMisses = 0;
       gcConnectionLost(false);
@@ -382,6 +484,9 @@
       state.launching = data.launching || [];
       state.notes = data.notes || {};
       state.launchErrors = data.errors || {};
+      state.newer = data.newer === true;
+      state.proxyTrouble = data.proxyTrouble || [];
+      state.noBackup = data.noBackup || '';
       Object.keys(state.launchErrors).forEach(id => {
         const e = state.launchErrors[id];
         if (gcSeenErrors[id] === e.at) return;
@@ -401,7 +506,7 @@
         gcRefreshPage();
       }
     } catch (e) {
-      if (e.status === undefined && ++gcMisses === 3) gcConnectionLost(true);
+      if (e.status === undefined && !state.restarting && ++gcMisses === 3) gcConnectionLost(true);
     } finally {
       gcPollBusy = false;
     }
@@ -506,6 +611,47 @@
   const GC_BUSY = ['starting', 'downloading', 'extracting'];
   function gcInstalling() { return GC_BUSY.includes((state.chromiumInstallProgress || {}).status); }
 
+  // ---- A newer GhostCore ---------------------------------------------------------------------------------------------
+  // After an update this page is the new one already (it is read from the folder), but the program behind it is the old one until it starts again.
+  function renderNewer() {
+    if (state.restarting) return '<div class="gc-news" id="gc-newer" role="status"><div><strong>GhostCore starts again...</strong><p>This page goes on by itself in a few seconds.</p></div></div>';
+    if (!state.newer && window.GC_BUILD !== 'old') return '';
+    const open = Object.keys(state.activeRunningPids).length, byItself = window.GC_ICON && window.GC_BUILD !== 'old';
+    return `
+      <div class="gc-news" id="gc-newer" role="status">
+        <div>
+          <strong>GhostCore was updated. Start it again to use the new version.</strong>
+          <p>Until then some of what is new on this page does not work.${byItself ? '' : ` ${open ? 'Stop the open profiles first, then' : 'To do that,'} start it once more with start.bat${window.GC_ICON ? '' : ', after you have closed its window'}.`}</p>
+        </div>
+        ${byItself ? '<div class="gc-news-buttons"><button class="btn-primary" id="btn-start-again">Start again</button></div>' : ''}
+      </div>`;
+  }
+  async function gcStartAgain() {
+    const open = Object.keys(state.activeRunningPids);
+    if (open.length || state.launching.length) {
+      const answer = await gcAsk({
+        title: 'Start GhostCore again?',
+        body: `<p>${open.length === 1 ? 'One profile is open' : `${open.length || state.launching.length} profiles are open`}. ${open.length === 1 ? 'It is' : 'They are'} closed first, as with a click on the X. Cookies and logins stay.</p>`,
+        buttons: [{ value: 'cancel', label: 'Not now' }, { value: 'ok', label: 'Close them and start again', kind: 'primary' }]
+      });
+      if (!answer) return;
+      await Promise.all(open.map(stopRealChrome));
+    }
+    try { await gcApi('/api/system/restart', {}); } catch (e) { gcToast(e.message, 'bad'); return; }
+    state.restarting = true;
+    renderPage();
+    for (let i = 0; i < 180; i++) {
+      await new Promise(r => setTimeout(r, 500));
+      try {
+        const res = await fetch('/api/version');
+        if (res.status === 401 || (res.ok && (await res.json()).build !== window.GC_BUILD)) { location.reload(); return; }
+      } catch (e) {}
+    }
+    state.restarting = false;
+    renderPage();
+    gcToast('GhostCore did not start again. Start it with start.bat; ghostcore.log says more.', 'bad');
+  }
+
   // ---- A newer engine ------------------------------------------------------------------------------------------------
   async function gcLoadEngineNews(look) {
     if (look) state.engineLook = look;                   // (set first: the next look at the server must not ask again meanwhile)
@@ -607,6 +753,7 @@
       stop: '<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/>',
       folder: '<path d="M3 7.5V18a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V9.5a2 2 0 0 0-2-2h-7.2L9.6 5H5a2 2 0 0 0-2 2z"/>',
       note: '<path d="M6 3h12a1.5 1.5 0 0 1 1.5 1.5V15L14 21H6a1.5 1.5 0 0 1-1.5-1.5v-15A1.5 1.5 0 0 1 6 3zM8.5 8.5h7M8.5 12.5h7"/>',
+      lock: '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
       chev: '<path d="M6 9l6 6 6-6"/>'
     }[name] || '';
     return '<svg aria-hidden="true" width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex: 0 0 auto;">' + d + '</svg>';
@@ -648,6 +795,8 @@
         <button class="gc-menu-item btn-sandbox-prof" role="menuitem" data-id="${id}" title="What this profile tells websites about itself">Profile summary</button>
         <button class="gc-menu-item btn-check-prof" role="menuitem" data-id="${id}" title="What a website that looks closely finds out about it">Check this profile…</button>
         <button class="gc-menu-item btn-memo-prof" role="menuitem" data-id="${id}">Group and note…</button>
+        ${p.proxy && p.proxy.enabled ? `${(px => px && px.rotateUrl ? `<button class="gc-menu-item btn-rotate-of" role="menuitem" data-id="${esc(px.id)}" ${state.rotating.includes(px.id) ? 'disabled' : ''}>New address of its proxy</button>` : '')(gcPoolOf(p))}
+        <button class="gc-menu-item btn-other-proxy" role="menuitem" data-id="${id}" title="Another working one, from the same country if there is one">Use another proxy…</button>` : ''}
         <button class="gc-menu-item btn-clone-prof" role="menuitem" data-id="${id}">Clone</button>
         <button class="gc-menu-item btn-template-of" role="menuitem" data-id="${id}" title="For new profiles that have the same start page, extensions, group and so on">Make a template of it…</button>
         ${once ? '' : `<button class="gc-menu-item btn-move-prof" role="menuitem" data-id="${id}" title="The whole profile in one encrypted file, with cookies and logins">Take to another PC…</button>`}
@@ -680,7 +829,7 @@
   // The proxy part of a profile for a proxy from the pool.  `keep`: the profile's own choices (WebRTC, typed location) that stay.
   function gcProxyFrom(px, keep) {
     return {
-      ...(keep || {}), enabled: true, type: px.type || 'SOCKS5', ip: px.ip, port: String(px.port), username: px.username || '', password: px.password || '',
+      ...(keep || {}), enabled: true, type: px.type || 'SOCKS5', ip: px.ip, port: String(px.port), username: px.username || '', password: px.password || '', ...(px.tlsOnly ? { tlsOnly: true } : {}),
       ...(px.location ? { location: px.location, countryCode: px.countryCode || '', country: px.country || '', city: px.city || '', timezone: px.timezone || '', geoFor: GCProxy.address(px) } : {})
     };
   }
@@ -720,8 +869,8 @@
       title: list.length === 1 ? 'Delete this profile?' : `Delete ${list.length} profiles?`,
       body: `<p>${names}${running ? `<br>${running === 1 ? 'One browser is' : running + ' browsers are'} open and will be closed.` : ''}</p>
         ${once === list.length ? `<p>${once === 1 ? 'It is a throw-away profile: what its browser' : 'They are throw-away profiles: what their browsers'} stored is erased with ${once === 1 ? 'it' : 'them'}.</p>` : `
-        <label class="gc-ask-check"><input type="checkbox" name="erase"> <span>Also erase what ${list.length === 1 ? 'its browser' : 'their browsers'} stored on this PC: cookies, logins, history. This cannot be undone.</span></label>
-        <p class="gc-ask-hint">Without the tick the browser data stays on this PC. You find it later under ⋯, Left-over browser data.${once ? ' The data of throw-away profiles is erased in any case.' : ''}</p>`}`,
+        <p>${list.length === 1 ? 'It goes' : 'They go'} into the recycle bin with everything: settings, cookies and logins. For 30 days you can bring ${list.length === 1 ? 'it' : 'them'} back (⋯, Recycle bin).${once ? ' Throw-away profiles are erased in any case.' : ''}</p>
+        <label class="gc-ask-check"><input type="checkbox" name="erase"> <span>Erase ${list.length === 1 ? 'it' : 'them'} for good now, with everything ${list.length === 1 ? 'its browser' : 'their browsers'} stored: cookies, logins, history. This cannot be undone.</span></label>`}`,
       buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Delete', kind: 'danger' }]
     });
     if (!answer) return;
@@ -729,17 +878,66 @@
     list.forEach(p => gcDeleting.add(p.id));
     try {
       const data = await gcApi('/api/profiles/delete', { ids: list.map(p => p.id), erase });
+      state.binned = data.binned || 0;
       if (!gcTakeProfiles(data.profiles, data.revision)) await fetchProfiles();
       renderPage();
-      const left = data.notErased || [];
+      const left = data.notErased || [], back = erase ? [] : list.filter(p => p.throwAway !== true).map(p => p.id);
       if (left.length) gcToast(`Deleted, but the browser data of ${many(left.length, 'profile')} could not be erased (${left[0].error}). You find it under ⋯, Left-over browser data.`, 'bad');
-      else gcToast(`${many(list.length, 'profile')} deleted${erase ? ', browser data erased' : ''}.`);
+      else if (erase) gcToast(`${many(list.length, 'profile')} erased for good.`);
+      else gcToast(`${list.length === 1 ? `"${list[0].name}" is` : `${list.length} profiles are`} in the recycle bin for 30 days.`, 'ok', { label: 'Undo', do: () => gcBringBack(back) });
     } catch (e) {
       gcToast('Not deleted: ' + e.message, 'bad');
       fetchProfiles();
     } finally {
       list.forEach(p => gcDeleting.delete(p.id));
     }
+  }
+
+  // ---- The recycle bin: deleted profiles wait there for 30 days, with their browser data -------------------------------
+  async function gcBringBack(ids) {
+    try {
+      const data = await gcApi('/api/profiles/bin/restore', { ids });
+      state.binned = data.binned || 0;
+      if (!gcTakeProfiles(data.profiles, data.revision)) await fetchProfiles();
+      renderPage();
+      pollActivity();
+      const names = state.profiles.filter(p => data.restored.includes(p.id)).map(p => p.name);
+      gcToast(names.length === 1 ? `"${names[0]}" is back, with its cookies and logins.` : `${data.restored.length} profiles are back, with their cookies and logins.`);
+    } catch (e) { gcToast(e.message, 'bad'); }
+  }
+  async function gcShowBin() {
+    let found;
+    try { found = (await gcApi('/api/profiles/bin')).profiles; } catch (e) { gcToast(e.message, 'bad'); return; }
+    state.binned = found.length;
+    renderPage();
+    if (!found.length) { gcToast('The recycle bin is empty.', 'info'); return; }
+    const day = at => new Date(at * 1000).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+    const answer = await gcAsk({
+      title: 'Recycle bin', wide: true,
+      body: `<p>${found.length === 1 ? 'This profile was' : 'These profiles were'} deleted. You can bring ${found.length === 1 ? 'it' : 'them'} back until the day shown here, with cookies and logins.</p>
+        ${found.length > 1 ? '<label class="gc-ask-check"><input type="checkbox" data-all> <span>All</span></label>' : ''}
+        <div class="gc-ask-list">${found.map(p => `<label class="gc-ask-check"><input type="checkbox" name="ids" value="${esc(p.id)}" ${found.length === 1 ? 'checked' : ''}> <span><strong>${esc(p.name)}</strong>${p.group ? ` <span class="gc-chip">${esc(p.group)}</span>` : ''}<br>deleted ${esc(day(p.deletedAt))}, ${p.megabytes ? gcSize(p.megabytes * 1048576) : 'nothing stored by a browser'}, erased for good on ${esc(day(p.erasedAt))}</span></label>`).join('')}</div>`,
+      buttons: [{ value: 'cancel', label: 'Close' }, { value: 'erase', label: 'Erase for good…', kind: 'danger' }, { value: 'back', label: 'Bring back', kind: 'primary' }],
+      check: form => (form.ids || []).length ? '' : 'Tick at least one profile.',
+      ready: form => { const all = form.querySelector('[data-all]'); if (all) all.addEventListener('change', () => form.querySelectorAll('input[name=ids]').forEach(x => { x.checked = all.checked; })); }
+    });
+    if (!answer) return;
+    const ids = answer.form.ids;
+    if (answer.value === 'back') { gcBringBack(ids); return; }
+    const sure = await gcAsk({
+      title: `Erase ${ids.length === 1 ? 'this profile' : `${ids.length} profiles`} for good?`,
+      body: `<p>${found.filter(p => ids.includes(p.id)).slice(0, 5).map(p => `<strong>${esc(p.name)}</strong>`).join(', ')}${ids.length > 5 ? ` and ${ids.length - 5} more` : ''}</p><p>Settings, cookies, logins and history are gone then. This cannot be undone.</p>`,
+      buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Erase for good', kind: 'danger' }]
+    });
+    if (!sure) return;
+    try {
+      const data = await gcApi('/api/profiles/bin/erase', { ids });
+      state.binned = data.binned || 0;
+      renderPage();
+      const left = data.notErased;
+      if (left.length) gcToast(`${left.length === 1 ? `"${left[0].name}" could` : `${left.length} profiles could`} not be erased (${left[0].error}).`, 'bad');
+      if (ids.length > left.length) gcToast(`${many(ids.length - left.length, 'profile')} erased for good.`);
+    } catch (e) { gcToast(e.message, 'bad'); }
   }
 
   // Browser folders on the disk that no profile uses any more
@@ -750,7 +948,7 @@
     const size = mb => mb >= 1024 ? (mb / 1024).toFixed(1) + ' GB' : Math.round(mb) + ' MB';
     const answer = await gcAsk({
       title: 'Left-over browser data', wide: true,
-      body: `<p>These folders belong to profiles that were deleted. They still hold cookies, logins and history.</p>
+      body: `<p>These folders belong to no profile, and none in the recycle bin either. They still hold cookies, logins and history.</p>
         <div class="gc-ask-list">${found.map(f => `<label class="gc-ask-check"><input type="checkbox" name="folders" value="${esc(f.folder)}" checked> <span><strong>${esc(f.folder)}</strong><br>${size(f.megabytes)}, last used ${esc(new Date(f.lastUsed * 1000).toLocaleDateString())}</span></label>`).join('')}</div>
         <p class="gc-ask-hint">Erasing cannot be undone. Total: ${size(found.reduce((n, f) => n + f.megabytes, 0))}.</p>`,
       buttons: [{ value: 'cancel', label: 'Keep everything' }, { value: 'ok', label: 'Erase the ticked folders', kind: 'danger' }],
@@ -910,34 +1108,15 @@
 
   // ---- Backup and restore --------------------------------------------------------------------------------------------
   // The file holds the settings of all profiles and the proxy pool; cookies and logins stay in the browser folders.  Proxy passwords are left
-  // out, or everything is encrypted with a password of the person's choice (AES-256-GCM, key from PBKDF2-SHA-256).
-  const GC_ROUNDS = 600000;
-  const gcB64 = buffer => { let s = ''; new Uint8Array(buffer).forEach(b => { s += String.fromCharCode(b); }); return btoa(s); };
-  const gcFromB64 = text => Uint8Array.from(atob(text), c => c.charCodeAt(0));
-  async function gcBackupKey(password, salt, rounds) {
-    const raw = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']);
-    return crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: rounds }, raw, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
-  }
-  async function gcEncryptBackup(content, password) {
-    const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
-    const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await gcBackupKey(password, salt, GC_ROUNDS), new TextEncoder().encode(JSON.stringify(content)));
-    return { ghostcoreBackup: 2, encrypted: true, rounds: GC_ROUNDS, salt: gcB64(salt), iv: gcB64(iv), data: gcB64(data) };
-  }
-  async function gcDecryptBackup(file, password) {
-    const rounds = Math.min(5000000, Math.max(1, Number(file.rounds) || GC_ROUNDS));
-    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: gcFromB64(file.iv) }, await gcBackupKey(password, gcFromB64(file.salt), rounds), gcFromB64(file.data));
-    return JSON.parse(new TextDecoder().decode(plain));
-  }
-
+  // out, or everything is encrypted with a password of the person's choice.  The server makes and opens the file (sealed_file.py): this page does not know the proxy passwords.
   async function gcBackup() {
     const kept = state.profiles.filter(p => p.throwAway !== true), once = state.profiles.length - kept.length;
     if (!kept.length && !state.proxies.length) { gcToast('There is nothing to back up yet.', 'info'); return; }
-    const canEncrypt = !!(window.crypto && crypto.subtle);
     const answer = await gcAsk({
       title: 'Back up all profiles',
       body: `<p>${many(kept.length, 'profile')}${state.templates.length ? `, ${many(state.templates.length, 'template')}` : ''} and ${many(state.proxies.length, 'proxy', 'proxies')} go into one file. Cookies and logins are not in it: they stay in the browser folders on this PC.${once ? ` Throw-away profiles are left out.` : ''}</p>
         <label class="gc-ask-check"><input type="radio" name="how" value="plain" checked> <span><strong>Without proxy passwords</strong><br>Whoever has the file can read the rest, your notes too. You type the passwords in again after a restore on another PC.</span></label>
-        <label class="gc-ask-check"><input type="radio" name="how" value="secret" ${canEncrypt ? '' : 'disabled'}> <span><strong>With proxy passwords, encrypted</strong><br>${canEncrypt ? 'Choose a password for the file. Without it nobody can open the backup, also not you.' : 'Only possible when the dashboard is opened on this PC itself (localhost).'}</span></label>
+        <label class="gc-ask-check"><input type="radio" name="how" value="secret"> <span><strong>With proxy passwords, encrypted</strong><br>Choose a password for the file. Without it nobody can open the backup, also not you.</span></label>
         <label class="gc-ask-field gc-ask-secret">Password for the file<input type="password" name="password" class="input-field" autocomplete="new-password"></label>
         <label class="gc-ask-field gc-ask-secret">The same password again<input type="password" name="again" class="input-field" autocomplete="new-password"></label>`,
       buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Save the file', kind: 'primary' }],
@@ -945,10 +1124,10 @@
     });
     if (!answer) return;
     const secret = answer.form.how === 'secret';
-    const clean = v => { const c = copyOf(v); [c, c.proxy].forEach(x => { if (x && x.password !== undefined && !secret) x.password = ''; }); delete c.status; delete c.pid; return c; };
-    let content = { ghostcoreBackup: 2, created: new Date().toISOString(), passwords: secret, profiles: kept.map(clean), proxies: state.proxies.map(clean), templates: state.templates };
-    try { if (secret) content = await gcEncryptBackup(content, answer.form.password); } catch (e) { gcToast('The file could not be encrypted: ' + e.message, 'bad'); return; }
-    gcDownload(`ghostcore_backup_${gcStamp()}${secret ? '_encrypted' : ''}.json`, JSON.stringify(content, null, 2), 'application/json');
+    try {
+      const { file } = await gcApi('/api/backup', { filePassword: secret ? answer.form.password : '' });
+      gcDownload(`ghostcore_backup_${gcStamp()}${secret ? '_encrypted' : ''}.json`, file, 'application/json');
+    } catch (e) { gcToast(e.message, 'bad'); return; }
     gcToast(secret ? 'Encrypted backup saved. Keep its password in a safe place.' : 'Backup saved without proxy passwords.');
   }
 
@@ -957,16 +1136,13 @@
     let file;
     try { file = JSON.parse(text); } catch (e) { throw new Error('This file is not a GhostCore backup.'); }
     if (file && file.encrypted) {
-      if (!(window.crypto && crypto.subtle)) throw new Error('An encrypted backup can only be opened when the dashboard runs on this PC itself (localhost).');
-      let inside = null;
       const answer = await gcAsk({
         title: 'This backup is encrypted',
         body: '<label class="gc-ask-field">Password of the file<input type="password" name="password" class="input-field" autocomplete="off"></label>',
         buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Open', kind: 'primary' }], check: f => f.password ? '' : 'Type the password.'
       });
       if (!answer) return null;
-      try { inside = await gcDecryptBackup(file, answer.form.password); } catch (e) { throw new Error('The password is wrong, or the file is damaged.'); }
-      file = inside;
+      file = (await gcApi('/api/backup/open', { file, filePassword: answer.form.password })).content;
     }
     const listOf = v => (Array.isArray(v) ? v : []).filter(x => x && typeof x === 'object' && !Array.isArray(x));
     const profiles = listOf(Array.isArray(file) ? file : file && file.profiles), proxies = listOf(file && file.proxies).filter(p => p.ip);
@@ -978,7 +1154,7 @@
       ['resolution', 'hardware', 'proxy', 'storage'].forEach(k => { if (p[k] !== undefined && (typeof p[k] !== 'object' || p[k] === null || Array.isArray(p[k]))) delete p[k]; });
       delete p.status; delete p.pid; delete p.throwAway;           // (a file never makes a profile erase itself)
     });
-    return { profiles, proxies, templates: listOf(file && file.templates).filter(t => typeof t.name === 'string') };
+    return { profiles, proxies, templates: listOf(file && file.templates).filter(t => typeof t.name === 'string'), timetable: listOf(file && file.timetable) };
   }
 
   async function gcRestore(file) {
@@ -993,7 +1169,7 @@
       body: `<p><strong>${esc(file.name)}</strong> holds ${many(found.profiles.length, 'profile')}${found.proxies.length ? ` and ${many(found.proxies.length, 'proxy', 'proxies')}` : ''}. ${fresh.length} of the profiles ${fresh.length === 1 ? 'is' : 'are'} not in your list, ${known.length} ${known.length === 1 ? 'is' : 'are'} there already.</p>
         <label class="gc-ask-check"><input type="radio" name="how" value="add" checked> <span><strong>Add what is missing</strong><br>The ${many(fresh.length, 'missing profile')} ${fresh.length === 1 ? 'is' : 'are'} added. Your ${many(have.size, 'profile')} stay exactly as they are.</span></label>
         <label class="gc-ask-check"><input type="radio" name="how" value="merge" ${known.length ? '' : 'disabled'}> <span><strong>Add, and set the known ones back</strong><br>${known.length ? `${many(known.length, 'profile')} you have now ${known.length === 1 ? 'gets' : 'get'} the settings from the backup.` : 'None of them is in your list.'}</span></label>
-        <label class="gc-ask-check"><input type="radio" name="how" value="replace"> <span><strong>Replace everything</strong><br>${lost.length ? `${many(lost.length, 'profile')} that ${lost.length === 1 ? 'is' : 'are'} not in the backup ${lost.length === 1 ? 'is' : 'are'} removed from the list.` : 'Your list becomes the list in the backup.'}</span></label>`,
+        <label class="gc-ask-check"><input type="radio" name="how" value="replace"> <span><strong>Replace everything</strong><br>${lost.length ? `${many(lost.length, 'profile')} that ${lost.length === 1 ? 'is' : 'are'} not in the backup ${lost.length === 1 ? 'goes' : 'go'} into the recycle bin.` : 'Your list becomes the list in the backup.'}</span></label>`,
       buttons: [{ value: 'cancel', label: 'Cancel', id: 'gc-restore-cancel' }, { value: 'ok', label: 'Restore', kind: 'primary', id: 'gc-restore-ok' }],
       check: f => f.how === 'replace' && lost.some(gcIsRunning) ? 'A profile that would be removed is running. Stop it first.' : ''
     });
@@ -1018,18 +1194,127 @@
       let data;
       if (how === 'replace') data = await gcApi('/api/profiles/save', { profiles: use });
       else if (use.length) data = await gcApi('/api/profiles/update', { upsert: use, position: 'end' });
+      if (data && data.binned !== undefined) state.binned = data.binned;
       if (data && !gcTakeProfiles(data.profiles, data.revision)) await fetchProfiles();
-      const pool = found.proxies.length ? await gcAddProxies(found.proxies.filter(px => GCProxy.isPort(String(px.port))).map(px => ({ type: String(px.type || 'SOCKS5').toUpperCase(), ip: String(px.ip), port: String(px.port), username: String(px.username || ''), password: String(px.password || ''), guessed: false }))) : null;
+      const pool = found.proxies.length ? await gcAddProxies(found.proxies.filter(px => GCProxy.isPort(String(px.port))).map(px => ({ type: String(px.type || 'SOCKS5').toUpperCase(), ip: String(px.ip), port: String(px.port), username: String(px.username || ''), password: String(px.password || ''), guessed: false, label: px.label, group: px.group, rotateUrl: px.rotateUrl, tlsOnly: px.tlsOnly }))) : null;
       let templates = 0;
       for (const t of found.templates.filter(t => !state.templates.some(o => o.name.toLowerCase() === t.name.trim().toLowerCase()))) {
         try { state.templates = (await gcApi('/api/templates/save', { template: { ...t, id: undefined } })).templates; templates++; } catch (e) {}
       }
+      let times = 0;                                         // (switched off: a restored file opens nothing by itself, and the other PC may still do it)
+      const known = found.timetable.length ? ((await gcApi('/api/timetable').catch(() => ({}))).entries || []).map(e => e.id) : [];
+      for (const t of found.timetable.filter(t => !known.includes(t.id))) {
+        try { await gcApi('/api/timetable/save', { entry: { ...t, on: false } }); times++; } catch (e) {}
+      }
+      const extensions = new Set(use.flatMap(p => (Array.isArray(p.customExtensions) ? p.customExtensions : [])).filter(r => String(r).startsWith(GC_LIB) && !gcExtensionOf(r))).size;
       renderPage();
-      gcToast(`Restored: ${many(use.length, 'profile')}${pool && pool.fresh ? `, ${many(pool.fresh, 'proxy', 'proxies')} added to the pool` : ''}${templates ? `, ${many(templates, 'template')}` : ''}.${missing ? ` ${many(missing, 'proxy password')} ${missing === 1 ? 'is' : 'are'} not in the file: type ${missing === 1 ? 'it' : 'them'} in again.` : ''}${doors ? ` In ${many(doors, 'profile')} the automation port or private addresses were allowed; that is switched off now, switch it on again where you need it.` : ''}`, missing || doors ? 'info' : 'ok');
+      gcToast(`Restored: ${many(use.length, 'profile')}${pool && pool.fresh ? `, ${many(pool.fresh, 'proxy', 'proxies')} added to the pool` : ''}${templates ? `, ${many(templates, 'template')}` : ''}.${missing ? ` ${many(missing, 'proxy password')} ${missing === 1 ? 'is' : 'are'} not in the file: type ${missing === 1 ? 'it' : 'them'} in again.` : ''}${doors ? ` In ${many(doors, 'profile')} the automation port or private addresses were allowed; that is switched off now, switch it on again where you need it.` : ''}${times ? ` ${many(times, 'entry', 'entries')} of the timetable ${times === 1 ? 'is' : 'are'} there, switched off.` : ''}${extensions ? ` ${many(extensions, 'extension')} ${extensions === 1 ? 'is' : 'are'} not on this PC yet: ⋯, "Extensions…" gets ${extensions === 1 ? 'it' : 'them'}.` : ''}`, missing || doors || times || extensions ? 'info' : 'ok');
     } catch (e) {
       gcToast('Not restored: ' + e.message, 'bad');
       fetchProfiles();
     }
+  }
+
+  // ---- The automatic backup (auto_backup.py): an encrypted file in a folder of the person's choice, whenever something changed --
+  function renderNoBackup() {
+    return !state.noBackup || state.nav === 'settings' ? '' : `
+      <div class="gc-news" id="gc-no-backup" role="status">
+        <div><strong>The automatic backup has not worked for some days</strong><p>${esc(state.noBackup)}</p></div>
+        <div class="gc-news-buttons"><button class="btn-secondary" id="btn-backup-settings">Open the settings</button></div>
+      </div>`;
+  }
+  function renderAutoBackup() {
+    const b = state.autoBackup, last = b && b.last;
+    return `
+      <section class="glass-panel" id="gc-auto-backup">
+        <h3>Automatic backup</h3>
+        ${!b || !b.set ? `<p>GhostCore keeps copies of your lists for two weeks, but on the same disk. With this it also puts an encrypted copy into a folder you choose, whenever something has changed: on a USB drive, on another disk, or in a folder that OneDrive keeps in step. ${esc(GC_BACKUP_HOLDS)}</p>`
+          : `<p>Goes to <strong style="word-break: break-all;">${esc(b.place)}</strong> whenever something has changed, one file for each day. The newest ${esc(b.keeps)} are kept. ${esc(GC_BACKUP_HOLDS)}</p>
+             <p id="gc-backup-state">${last ? `Last backup: ${esc(new Date(last.at * 1000).toLocaleString())}, ${many(last.profiles, 'profile')} and ${many(last.proxies, 'proxy', 'proxies')}, ${esc(last.file)}.` : 'There is no backup yet.'}${b.problem ? ` <strong style="color: var(--danger);">${esc(b.problem.text)}</strong>` : ''}</p>`}
+        <div class="gc-settings-foot">${b && b.set ? '<button class="btn-secondary" id="btn-auto-backup-now">Back up now</button><button class="btn-secondary" id="btn-auto-backup-set">Change…</button><button class="btn-secondary" id="btn-auto-backup-off">Switch it off</button>'
+          : `<button class="btn-secondary" id="btn-auto-backup-set" ${b ? '' : 'disabled'}>Set it up…</button>`}</div>
+      </section>`;
+  }
+  const GC_BACKUP_HOLDS = 'The file holds your profiles, proxies with their passwords, and templates. Cookies and logins are not in it.';
+  async function gcSetAutoBackup() {
+    const b = state.autoBackup || {}, places = b.suggestions || [];
+    for (let form = { folder: b.folder || (places[0] || {}).folder || '' }, wrong = ''; ;) {
+      const answer = await gcAsk({
+        title: b.set ? 'Change the automatic backup' : 'Set up the automatic backup', wide: true,
+        body: `<label class="gc-ask-field">Folder<input type="text" name="folder" class="input-field" list="gc-backup-places" autocomplete="off" spellcheck="false" value="${esc(form.folder)}" placeholder="D:\\Backups"></label>
+          <datalist id="gc-backup-places">${places.map(x => `<option value="${esc(x.folder)}">${esc(x.what)}</option>`).join('')}</datalist>
+          ${places.length ? `<p class="gc-ask-hint">Good places on this PC: ${places.map(x => `<button type="button" class="gc-link" data-place="${esc(x.folder)}">${esc(x.folder)}</button> (${esc(x.what)})`).join(', ')}</p>` : ''}
+          <label class="gc-ask-field">Password for the files${b.set ? ' (empty: the one you chose before)' : ''}<input type="password" name="filePassword" class="input-field" autocomplete="new-password"></label>
+          <label class="gc-ask-field">The same password again<input type="password" name="again" class="input-field" autocomplete="new-password"></label>
+          <p class="gc-ask-hint">Write it down somewhere else than on this PC. Without it nobody can open the files, also not you. GhostCore does not store it.${b.set ? ' Older files keep the password they were made with.' : ''}</p>
+          ${wrong ? `<p class="gc-ask-error">${esc(wrong)}</p>` : ''}`,
+        buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Save, and back up now', kind: 'primary' }],
+        ready: f => f.querySelectorAll('[data-place]').forEach(x => x.addEventListener('click', () => { f.querySelector('[name=folder]').value = x.dataset.place; })),
+        check: f => !f.folder.trim() ? 'Choose a folder.' : !(b.set && !f.filePassword) && f.filePassword.length < 8 ? 'Use at least 8 characters for the password.' : f.filePassword !== f.again ? 'The two passwords are not the same.' : ''
+      });
+      if (!answer) return;
+      form = answer.form;
+      try {
+        const data = await gcApi('/api/auto-backup', { folder: form.folder, filePassword: form.filePassword });
+        state.autoBackup = { ...state.autoBackup, ...data };
+        renderPage();
+        gcToast(`The first backup is in ${data.place}.`);
+        return;
+      } catch (e) { if (e.status !== 400) { gcToast(e.message, 'bad'); return; } wrong = e.message; }
+    }
+  }
+  async function gcAutoBackupDo(what) {
+    try {
+      state.autoBackup = { ...state.autoBackup, ...await gcApi('/api/auto-backup/' + what, {}) };
+      gcToast(what === 'now' ? 'The backup is written.' : 'The automatic backup is off. The files that are there stay.', what === 'now' ? 'ok' : 'info');
+    } catch (e) { gcToast(e.message, 'bad'); try { state.autoBackup = await gcApi('/api/auto-backup'); } catch (x) {} }
+    renderPage();
+  }
+
+  // ---- Access for scripts (script_access.py) ---------------------------------------------------------------------------
+  const GC_RIGHTS = { run: ['See, start and stop profiles', 'It gets names and what is open. No cookies, no proxy logins, no settings.'],
+    drive: ['The same, and control the browser', 'It may open an automation port for a profile it starts (Playwright, Puppeteer). Then it can read the cookies of that profile.'] };
+  function renderScripts() {
+    const list = state.scripts || [];
+    return `
+      <section class="glass-panel" id="gc-scripts">
+        <h3>Access for scripts</h3>
+        <p>The text in <code>ghostcore.token</code> opens everything. For a script that only starts and stops profiles, make a token of its own: it can do no more than that, and you can take it back.</p>
+        ${list.length ? `<div class="gc-ask-list" style="max-height: none;">${list.map(t => `<div class="gc-script"><span><strong>${esc(t.name)}</strong><br>${esc((GC_RIGHTS[t.right] || [''])[0])}, made ${esc(gcDay(t.created))}, ${t.used ? `last used ${esc(gcDay(t.used))}` : 'not used yet'}</span>
+          <button class="btn-secondary btn-script-remove" data-id="${esc(t.id)}">Take back…</button></div>`).join('')}</div>` : ''}
+        <div class="gc-settings-foot"><button class="btn-secondary" id="btn-script-add" ${state.scripts ? '' : 'disabled'}>New token…</button><span>How to use one: README.md, "The API".</span></div>
+      </section>`;
+  }
+  async function gcAddScript() {
+    for (let f = { name: '', right: 'run' }, wrong = ''; ;) {
+      const answer = await gcAsk({
+        title: 'A token for a script',
+        body: `<label class="gc-ask-field">Name (which script gets it)<input type="text" name="name" class="input-field" maxlength="60" autocomplete="off" value="${esc(f.name)}" placeholder="Morning start"></label>
+          ${Object.keys(GC_RIGHTS).map(k => `<label class="gc-ask-check"><input type="radio" name="right" value="${k}" ${f.right === k ? 'checked' : ''}> <span><strong>${GC_RIGHTS[k][0]}</strong><br>${GC_RIGHTS[k][1]}</span></label>`).join('')}
+          ${wrong ? `<p class="gc-ask-error">${esc(wrong)}</p>` : ''}`,
+        buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Make it', kind: 'primary' }], check: x => x.name.trim() ? '' : 'Give it a name.'
+      });
+      if (!answer) return;
+      f = answer.form;
+      try {
+        const data = await gcApi('/api/scripts/add', f);
+        state.scripts = data.tokens;
+        renderPage();
+        const copy = await gcAsk({
+          title: `Token for "${f.name.trim()}"`,
+          body: `<p>Copy it now: GhostCore does not store it and cannot show it again.</p><input type="text" class="input-field" id="gc-new-token" readonly value="${esc(data.token)}" style="font-family: var(--font-mono); font-size: 0.8rem;">
+            <p class="gc-ask-hint">The script sends it in the header <code>X-GhostCore-Token</code>.</p>`,
+          buttons: [{ value: 'cancel', label: 'Close' }, { value: 'ok', label: 'Copy it', kind: 'primary' }], ready: form => form.querySelector('#gc-new-token').addEventListener('focus', e => e.target.select())
+        });
+        if (copy) { try { await navigator.clipboard.writeText(data.token); gcToast('The token was copied.'); } catch (e) { gcToast('The browser did not allow copying. Take the token back and make a new one, then select it by hand.', 'warn'); } }
+        return;
+      } catch (e) { if (e.status !== 400) { gcToast(e.message, 'bad'); return; } wrong = e.message; }
+    }
+  }
+  async function gcRemoveScript(id) {
+    const t = (state.scripts || []).find(x => x.id === id);
+    if (!t || !await gcAsk({ title: `Take back "${t.name}"?`, body: '<p>A script that uses this token gets in no more. The other tokens stay.</p>', buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Take it back', kind: 'danger' }] })) return;
+    try { state.scripts = (await gcApi('/api/scripts/remove', { id })).tokens; renderPage(); gcToast(`"${t.name}" opens nothing any more.`); } catch (e) { gcToast(e.message, 'bad'); gcLoadSettings(); }
   }
 
   // ---- Templates, and profiles for one visit -------------------------------------------------------------------------
@@ -1070,11 +1355,18 @@
     return out;
   }
 
+  // What a profile leaves out to save paid traffic (data_saver.py)
+  const GC_SAVER = { images: 'Pictures', video: 'Video', ads: 'Advertising' };
+  const gcSaverWords = saver => Object.keys(GC_SAVER).filter(k => (saver || {})[k]).map(k => GC_SAVER[k].toLowerCase()).join(', ');
+  const gcSaverBoxes = (saver, attribute) => `<div class="gc-saver"><strong>Leave out, to save paid traffic</strong>
+      <div>${Object.keys(GC_SAVER).map(k => `<label><input type="checkbox" ${attribute(k)} ${(saver || {})[k] ? 'checked' : ''}> ${GC_SAVER[k]}</label>`).join('')}</div>
+      <span>What is left out is never asked for. A website can notice that, and without pictures many captchas cannot be solved.</span></div>`;
+
   function gcTemplateWords(t) {
     return [t.machine || 'any machine that fits this PC', t.proxy === 'free' ? `a free proxy${t.country ? ` from ${gcCountryName(t.country)}` : ''} for each` : 'no proxy',
       t.languages && `languages ${t.languages.split(',').map(x => x.split(';')[0]).join(', ')}`, t.webrtc !== 'Engine' && `WebRTC: ${GC_WEBRTC_TEXT[t.webrtc][0]}`,
       t.startUrl && `opens ${t.startUrl}`, t.extensions.length && many(t.extensions.length, 'extension'), t.group && `group "${t.group}"`,
-      !t.keepCache && 'cache emptied at every start', t.throwAway && 'throw-away: erased when closed'].filter(Boolean).join(' · ');
+      !t.keepCache && 'cache emptied at every start', gcSaverWords(t.saver) && `leaves out ${gcSaverWords(t.saver)}`, t.throwAway && 'throw-away: erased when closed'].filter(Boolean).join(' · ');
   }
   // What a profile and its template would have in common
   function gcTemplateOf(p) {
@@ -1082,7 +1374,7 @@
     const machine = card && gcR().data.presets.find(x => x.gpu === card.key && x.threads === hw.cpuCores);
     return { name: gcGroupOf(p) || p.name, machine: machine ? machine.category : '', proxy: px.enabled ? 'free' : 'none', country: px.enabled && /^[A-Z]{2}$/.test(px.countryCode || '') ? px.countryCode : '',
       languages: px.autoGeo === false ? px.acceptLanguage || '' : '', webrtc: gcR().webrtcMode(px.webrtc), startUrl: p.startUrl && p.startUrl !== 'about:blank' ? p.startUrl : '',
-      extensions: (p.customExtensions || []).slice(), group: gcGroupOf(p), keepCache: p.keepCache !== false, throwAway: p.throwAway === true };
+      extensions: (p.customExtensions || []).slice(), group: gcGroupOf(p), keepCache: p.keepCache !== false, throwAway: p.throwAway === true, saver: p.saver || {} };
   }
   // A new profile as the template `t` says (null: none).  opts: name, tags, group, category, proxy (from gcProxyFrom or gcDirect), url
   function gcProfileFrom(t, opts) {
@@ -1094,6 +1386,7 @@
     if (t.languages) Object.assign(p.proxy, { autoGeo: false, acceptLanguage: t.languages });
     if (t.extensions.length) p.customExtensions = t.extensions.slice();
     if (!t.keepCache) p.keepCache = false;
+    if (gcSaverWords(t.saver)) p.saver = { ...t.saver };
     if (t.throwAway) p.throwAway = true;
     return p;
   }
@@ -1118,8 +1411,10 @@
         </div>
         <label class="gc-ask-field">Languages (optional)<input type="text" name="languages" class="input-field" placeholder="empty: those of the proxy's country, the best choice for most" value="${esc(v.languages)}"></label>
         <p class="gc-ask-hint">Typed languages, for example de-DE,de, switch "Match to the proxy automatically" off: the time zone still follows the proxy, but websites then get no location.</p>
-        <label class="gc-ask-field">Extensions (optional), one folder, .crx or .zip per line<textarea name="extensions" class="input-field" rows="2" style="font-family: var(--font-mono); font-size: 0.8rem; resize: vertical;">${esc(v.extensions.join('\n'))}</textarea></label>
+        ${state.extensions.length ? `<div class="gc-ask-field">Extensions${gcExtensionTicks(v.extensions, r => `name="library" value="${esc(r)}"`)}</div>` : ''}
+        <label class="gc-ask-field">${state.extensions.length ? 'Other extensions' : 'Extensions'} (optional), one folder, .crx or .zip per line<textarea name="extensions" class="input-field" rows="2" style="font-family: var(--font-mono); font-size: 0.8rem; resize: vertical;">${esc(v.extensions.filter(r => !gcExtensionOf(r)).join('\n'))}</textarea></label>
         <label class="gc-ask-check"><input type="checkbox" name="keepCache" ${v.keepCache ? 'checked' : ''}> <span>Keep the browser cache between starts</span></label>
+        ${gcSaverBoxes(v.saver, k => `name="saver" value="${k}"`)}
         <label class="gc-ask-check"><input type="checkbox" name="throwAway" ${v.throwAway ? 'checked' : ''}> <span>Throw-away: each profile is erased with everything in it when its browser is closed</span></label>`,
       buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Save the template', kind: 'primary' }],
       check: f => {
@@ -1133,7 +1428,7 @@
     });
     if (!answer) return;
     const f = answer.form, typed = { name: f.name.trim(), machine: f.machine, proxy: f.proxy === 'none' ? 'none' : 'free', country: f.proxy === 'none' ? '' : f.proxy.slice(5), languages: f.languages.trim(), webrtc: f.webrtc,
-      startUrl: f.startUrl.trim(), extensions: lines(f.extensions), group: gcGroupName(f.group), keepCache: f.keepCache, throwAway: f.throwAway };
+      startUrl: f.startUrl.trim(), extensions: (f.library || []).concat(lines(f.extensions)), group: gcGroupName(f.group), keepCache: f.keepCache, throwAway: f.throwAway, saver: Object.fromEntries((f.saver || []).map(k => [k, true])) };
     try {
       const data = await gcApi('/api/templates/save', { template: { ...typed, ...(t ? { id: t.id } : {}) } });
       state.templates = data.templates;
@@ -1160,8 +1455,8 @@
   }
   function renderTemplates() {
     return `
-      <div style="position: fixed; inset: 0; z-index: 210; background: rgba(15,27,51,0.55); backdrop-filter: blur(3px); display: flex; align-items: center; justify-content: center; padding: 20px;">
-        <div class="glass-panel" style="width: 100%; max-width: 820px; max-height: 92vh; overflow: auto; padding: 24px; background: #fff; display: flex; flex-direction: column; gap: 14px;">
+      <div style="position: fixed; inset: 0; z-index: 210; background: rgba(var(--shade), 0.55); backdrop-filter: blur(3px); display: flex; align-items: center; justify-content: center; padding: 20px;">
+        <div class="glass-panel" style="width: 100%; max-width: 820px; max-height: 92vh; overflow: auto; padding: 24px; background: var(--surface); display: flex; flex-direction: column; gap: 14px;">
           <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px;">
             <h3 style="font-size: 1.15rem; font-weight: 700; color: var(--text-strong);">Templates for new profiles</h3>
             <button id="close-templates" class="btn-secondary">Close</button>
@@ -1191,6 +1486,378 @@
     each('.btn-tpl-delete', gcDeleteTemplate);
   }
   const gcTemplateOptions = (chosen, none) => `<option value="">${esc(none)}</option>${state.templates.map(t => `<option value="${esc(t.id)}" ${t.id === chosen ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}`;
+
+  // ---- Profiles from a list (import_table.py reads the file, src/data/importRow.js the rows) --------------------------------
+  const GC_COLUMNS = { '': 'leave out', name: 'Name', group: 'Group', notes: 'Notes', proxy: 'Proxy, all in one', proxyType: 'Proxy: type', proxyHost: 'Proxy: address', proxyPort: 'Proxy: port', proxyUser: 'Proxy: user name',
+    proxyPassword: 'Proxy: password', rotateUrl: 'Proxy: link for a new address', startUrl: 'Start page', site: 'Website (start page if there is no other)', cookies: 'Cookies' };
+  async function gcImportList(file) {
+    let table;
+    try {
+      const res = await fetch('/api/import/read', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file });
+      table = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(table.error || `GhostCore answered with an error (${res.status}).`);
+    } catch (e) { gcToast(`"${file.name}" was not taken in: ${e.message}`, 'bad'); return; }
+    const rows = table.rows, shown = table.columns.map((name, i) => ({ name, i, example: (rows.find(r => r[i].trim()) || [])[i] || '' })).filter(c => c.example.trim());
+    const secret = c => /pass|pwd|cookie|token|2fa|fakey|secret/i.test(c.name) || ['proxyPassword', 'cookies', 'rotateUrl'].includes(table.fields[c.i]);
+    const example = c => (secret(c) ? '••••' : c.example.replace(/\s+/g, ' ').slice(0, 70) + (c.example.length > 70 ? '…' : ''));
+    const made = (form, one) => {                                                      // the rows with the columns as they are chosen now
+      const fields = {};
+      shown.forEach(c => { if (form['c' + c.i]) fields[form['c' + c.i]] = c.i; });
+      return (one ? rows.slice(0, 1) : rows).map(r => GCImport.rowOf(Object.fromEntries(Object.keys(fields).map(f => [f, r[fields[f]]]))));
+    };
+    let form = null;
+    for (;;) {
+      const now = c => (form ? form['c' + c.i] : table.fields[c.i]);
+      const answer = await gcAsk({
+        title: `${many(rows.length, 'profile')} from "${file.name}"`, wide: true,
+        body: `<p>${table.kind === 'AdsPower' ? 'A list from AdsPower. ' : ''}Look whether each column is what it should be.${table.cut ? ` Only the first ${rows.length} are taken at once; ${table.cut} more are in the file.` : ''}</p>
+          <div class="gc-ask-list gc-columns">${shown.map(c => `<label><span><strong>${esc(c.name)}</strong><br><span class="gc-ask-hint">${esc(example(c))}</span></span>
+            <select name="c${c.i}" class="select-field" aria-label="${esc(c.name)}">${Object.keys(GC_COLUMNS).map(f => `<option value="${f}" ${now(c) === f ? 'selected' : ''}>${GC_COLUMNS[f]}</option>`).join('')}</select></label>`).join('')}</div>
+          <div class="gc-ask-two">
+            ${state.templates.length ? `<label class="gc-ask-field">Start from a template (optional)<select name="template" class="select-field">${gcTemplateOptions(form ? form.template : '', 'No template')}</select></label>` : ''}
+            ${gcGroupField(form ? form.group : gcShownGroup(), 'Group for those without one (optional)')}
+          </div>
+          <label class="gc-ask-check"><input type="checkbox" name="pool" ${!form || form.pool ? 'checked' : ''}> <span>Put their proxies on the Proxies page too</span></label>
+          <p class="gc-ask-hint">Every profile becomes a PC of its own that fits this one; a fingerprint or user agent from another program would not. Passwords of websites and second-factor keys are not taken over: GhostCore has no place for them.</p>`,
+        buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Go on', kind: 'primary' }],
+        check: f => {
+          const chosen = shown.map(c => f['c' + c.i]).filter(Boolean), twice = chosen.find((x, i) => chosen.indexOf(x) < i);
+          return twice ? `Two columns are "${GC_COLUMNS[twice]}". Leave one of them out.` : chosen.length ? '' : 'Say of at least one column what it is.';
+        }
+      });
+      if (!answer) return;
+      form = answer.form;
+      const all = made(form), good = all.filter(r => !r.problem), bad = all.map((r, i) => ({ ...r, line: i + 1 })).filter(r => r.problem), withCookies = good.filter(r => r.cookies).length, withProxy = good.filter(r => r.proxy).length;
+      const sure = await gcAsk({
+        title: good.length ? `Make ${many(good.length, 'profile')}?` : 'None of them can be made',
+        body: `${good.length ? `<p>${withProxy === good.length ? 'All with a proxy' : withProxy ? `${withProxy} with a proxy, ${good.length - withProxy} without: those show websites the address of this PC` : '<strong>All without a proxy</strong>: websites see the address of this PC'}${withCookies ? `; ${withCookies} with cookies. Taking those in needs about two seconds for each` : ''}.</p>` : ''}
+          ${bad.length ? `<p>${bad.length === 1 ? 'One is' : `${bad.length} are`} left out:</p><div class="gc-ask-list">${bad.slice(0, 30).map(r => `<span>${r.line}. ${esc(r.name || 'without a name')}: ${esc(r.problem)}</span>`).join('')}${bad.length > 30 ? `<span>and ${bad.length - 30} more</span>` : ''}</div>` : ''}`,
+        buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'back', label: 'Back to the columns' }, ...(good.length ? [{ value: 'ok', label: `Make ${good.length === 1 ? 'it' : 'them'}`, kind: 'primary' }] : [])]
+      });
+      if (!sure) return;
+      if (sure.value === 'back') continue;
+      return gcMakeFromList(good, form);
+    }
+  }
+  async function gcMakeFromList(list, form) {
+    const t = gcTemplate(form.template), group = gcGroupName(form.group), first = ((t && t.name) || 'Imported'), names = gcFreeNames(first, list.filter(r => !r.name).length);
+    const made = list.map(r => {
+      const p = gcProfileFrom(t, { name: r.name || names.shift(), tags: ['Imported', 'Chrome'], group: r.group ? gcGroupName(r.group) : group || (t && t.group) || '', proxy: r.proxy ? gcProxyFrom(r.proxy) : gcDirect() });
+      if (r.url) p.startUrl = r.url;
+      if (r.notes) p.notes = r.notes;
+      return p;
+    });
+    const failed = await gcSaveProfiles(made);
+    if (failed) return;
+    const proxies = list.map(r => r.proxy).filter(Boolean);
+    if (form.pool && proxies.length) await gcAddProxies(proxies);
+    const cookies = list.map((r, i) => ({ id: made[i].id, name: made[i].name, text: r.cookies })).filter(x => x.text), wrong = [];
+    let taken = 0;
+    if (cookies.length) {
+      const work = gcWork('Taking in the cookies');
+      for (const [i, c] of cookies.entries()) {
+        if (work.stopped.aborted) { wrong.push(`stopped after ${i} of ${cookies.length} profiles`); break; }
+        work.say(`${c.name} (${i + 1} of ${cookies.length})`, 100 * i / cookies.length);
+        try {
+          const data = await gcApi('/api/profiles/cookies/import', { id: c.id, cookies: c.text });
+          if (!data.success || !data.count) throw new Error(data.error || 'no usable cookies');
+          taken++;
+        } catch (e) { wrong.push(`${c.name}: ${e.message}`); if (e.status === 401) break; }
+      }
+      work.done();
+      await fetchProfiles();
+    }
+    gcToast(`${many(made.length, 'profile')} made${cookies.length ? `, ${taken} with cookies` : ''}.${wrong.length ? ` Not taken in: ${wrong.slice(0, 3).join('; ')}${wrong.length > 3 ? ` and ${wrong.length - 3} more` : ''}.` : ''}`, wrong.length ? 'bad' : 'ok');
+  }
+
+  // ---- The timetable (timetable.py) ----------------------------------------------------------------------------------------
+  const GC_DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+  function gcDaysText(days) {
+    const d = days.join();
+    if (d === '0,1,2,3,4,5,6') return 'every day';
+    if (days.length > 2 && days.every((x, i) => !i || x === days[i - 1] + 1)) return `${GC_DAYS[days[0]]} to ${GC_DAYS[days[days.length - 1]]}`;
+    return days.map(x => GC_DAYS[x]).join(', ');
+  }
+  const gcTimedProfiles = e => state.profiles.filter(p => (e.group ? gcGroupOf(p).toLowerCase() === e.group.toLowerCase() : e.profiles.includes(p.id)));
+  async function gcOpenTimetable() {
+    try { state.timetable = (await gcApi('/api/timetable')).entries; } catch (e) { gcToast(e.message, 'bad'); return; }
+    state.timetableOpen = true;
+    renderPopup();
+  }
+  async function gcTimetableDo(path, body) {
+    try { state.timetable = (await gcApi(path, body)).entries; if (state.timetableOpen) renderPopup(); return ''; } catch (e) { return e.message; }
+  }
+  async function gcEditTime(entry) {
+    const v = { name: '', profiles: [], group: '', days: [0, 1, 2, 3, 4], start: '09:00', stop: '17:00', spread: 10, on: true, ...(entry || {}) }, groups = gcGroups().map(([g]) => g);
+    const list = state.profiles.slice().sort((a, b) => gcOrder(a.name, b.name));
+    let wrong = '';
+    for (;;) {
+      const answer = await gcAsk({
+        title: entry ? 'Change the entry' : 'Open profiles by the clock', wide: true,
+        body: `<div class="gc-ask-two">
+            <label class="gc-ask-field">Opens at<input type="time" name="start" class="input-field" value="${esc(v.start)}" required></label>
+            <label class="gc-ask-field">Closes at (empty: stays open)<input type="time" name="stop" class="input-field" value="${esc(v.stop)}"></label></div>
+          <div role="group" aria-label="Days" class="gc-days">${GC_DAYS.map((d, i) => `<label><input type="checkbox" name="days" value="${i}" ${v.days.includes(i) ? 'checked' : ''}> ${d}</label>`).join('')}</div>
+          <div class="gc-ask-two">
+            <label class="gc-ask-field">Which profiles<select name="which" class="select-field"><option value="">The ones ticked below</option>${groups.map(g => `<option value="${esc(g)}" ${g.toLowerCase() === v.group.toLowerCase() ? 'selected' : ''}>All in the group "${esc(g)}"</option>`).join('')}</select></label>
+            <label class="gc-ask-field">Later by some minutes, other ones each day<select name="spread" class="select-field">${[[0, 'no, to the minute'], [5, 'up to 5 minutes'], [10, 'up to 10 minutes'], [30, 'up to 30 minutes'], [60, 'up to an hour']].map(([n, w]) => `<option value="${n}" ${v.spread === n ? 'selected' : ''}>${w}</option>`).join('')}</select></label></div>
+          <div class="gc-ask-list" data-ticked ${v.group ? 'hidden' : ''}>${list.map(p => `<label class="gc-ask-check"><input type="checkbox" name="profiles" value="${esc(p.id)}" ${v.profiles.includes(p.id) ? 'checked' : ''}> <span>${esc(p.name)}${gcGroupOf(p) ? ` <span class="gc-ask-hint">${esc(gcGroupOf(p))}</span>` : ''}</span></label>`).join('') || 'There are no profiles yet.'}</div>
+          <label class="gc-ask-field">Name (optional)<input type="text" name="name" class="input-field" maxlength="60" autocomplete="off" value="${esc(v.name)}" placeholder="for example Morning check"></label>
+          <p class="gc-ask-hint">GhostCore has to run for this, and the PC has to be awake. A start that was missed is made up for until its end. At the end only those windows are closed that the timetable has opened. A profile opens with its start page; what happens there is up to you or a script.</p>
+          ${wrong ? `<p class="gc-ask-error">${esc(wrong)}</p>` : ''}`,
+        buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Save', kind: 'primary' }],
+        ready: form => { const which = form.querySelector('[name=which]'), ticked = form.querySelector('[data-ticked]'); which.addEventListener('change', () => { ticked.hidden = !!which.value; }); }
+      });
+      if (!answer) return;
+      const f = answer.form;
+      Object.assign(v, { start: f.start, stop: f.stop, days: (f.days || []).map(Number), group: f.which, spread: Number(f.spread), profiles: f.profiles || [], name: f.name.trim() });
+      wrong = await gcTimetableDo('/api/timetable/save', { entry: { ...(entry ? { id: entry.id } : {}), name: v.name, profiles: v.profiles, group: v.group, days: v.days, start: v.start, stop: v.stop, spread: v.spread, on: v.on } });
+      if (!wrong) { if (!state.timetableOpen) await gcOpenTimetable(); return; }
+    }
+  }
+  function gcNextText(at) {
+    const d = new Date(at * 1000), day = x => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime(), days = Math.round((day(d) - day(new Date())) / 86400000);
+    return `${days === 0 ? 'today' : days === 1 ? 'tomorrow' : GC_DAYS[(d.getDay() + 6) % 7]} at ${d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}`;
+  }
+  function renderTimetable() {
+    return `
+      <div style="position: fixed; inset: 0; z-index: 210; background: rgba(var(--shade), 0.55); backdrop-filter: blur(3px); display: flex; align-items: center; justify-content: center; padding: 20px;">
+        <div class="glass-panel" style="width: 100%; max-width: 820px; max-height: 92vh; overflow: auto; padding: 24px; background: var(--surface); display: flex; flex-direction: column; gap: 14px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px;">
+            <h3 style="font-size: 1.15rem; font-weight: 700; color: var(--text-strong);">Timetable</h3>
+            <button id="close-timetable" class="btn-secondary">Close</button>
+          </div>
+          <p style="font-size: 0.88rem; line-height: 1.5; color: var(--text-muted); margin: 0;">Opens profiles by the clock, and closes them again. It works while GhostCore runs, also when this page is closed.</p>
+          ${(state.timetable || []).map(e => {
+            const those = gcTimedProfiles(e);
+            return `<div class="gc-tpl" data-time="${esc(e.id)}">
+              <label class="gc-switch" style="align-items: center;"><input type="checkbox" class="gc-time-on" data-id="${esc(e.id)}" ${e.on ? 'checked' : ''} aria-label="On"></label>
+              <div class="gc-tpl-text"><strong>${esc(e.start)}${e.stop ? ' to ' + esc(e.stop) : ''}, ${esc(gcDaysText(e.days))}${e.name ? ': ' + esc(e.name) : ''}</strong>
+                <span>${e.group ? `Group "${esc(e.group)}": ` : ''}${those.length ? esc(those.slice(0, 4).map(p => p.name).join(', ')) + (those.length > 4 ? ` and ${those.length - 4} more` : '') : 'no profile (any more)'}</span>
+                <span>${!e.on ? 'Switched off' : e.next ? `Next: ${esc(gcNextText(e.next))}` : ''}</span></div>
+              <div class="gc-tpl-do"><button class="btn-secondary btn-time-change" data-id="${esc(e.id)}">Change…</button><button class="btn-danger btn-time-delete" data-id="${esc(e.id)}">Delete</button></div>
+            </div>`; }).join('') || '<div class="gc-empty">No entries yet.</div>'}
+          <div><button id="btn-time-add" class="btn-secondary">${gcIcon('plus', 14)} New entry…</button></div>
+        </div>
+      </div>`;
+  }
+  function bindTimetable() {
+    gcClick('close-timetable', gcClosePopup);
+    gcClick('btn-time-add', () => gcEditTime(null));
+    const one = id => (state.timetable || []).find(e => e.id === id);
+    gcEach('.btn-time-change', 'click', btn => { const e = one(btn.dataset.id); if (e) gcEditTime(e); });
+    gcEach('.gc-time-on', 'change', async box => { const e = one(box.dataset.id), wrong = e && await gcTimetableDo('/api/timetable/save', { entry: { ...e, on: box.checked } }); if (wrong) gcToast('Not saved: ' + wrong, 'bad'); });
+    gcEach('.btn-time-delete', 'click', async btn => {
+      const e = one(btn.dataset.id);
+      if (!e) return;
+      const wrong = await gcTimetableDo('/api/timetable/delete', { id: e.id });
+      if (wrong) gcToast('Not deleted: ' + wrong, 'bad');
+      else gcToast('The entry is deleted.', 'ok', { label: 'Undo', do: () => gcTimetableDo('/api/timetable/save', { entry: e }) });
+    });
+  }
+
+  // ---- The windows of the open profiles (window_layout.py) ----------------------------------------------------------------
+  const gcOpenIds = () => state.profiles.map(p => p.id).filter(id => state.activeRunningPids[id]);
+  async function gcWindows(ids, how, screen) {
+    try { return (await gcApi('/api/profiles/windows', { ids, how, screen: screen || 0 })).windows; } catch (e) { gcToast(e.message, 'bad'); return 0; }
+  }
+  const GC_LAYOUTS = { tile: ['Side by side', 'All of them at once, each in a part of the screen.'], cascade: ['One behind the other', 'Large, with every title bar to click on.'],
+    front: ['Only bring them forward', 'Each window keeps its place and size.'], minimize: ['Out of the way', 'Into the taskbar. A click there, or on "Show window", brings one back.'] };
+  async function gcArrange() {
+    const open = gcOpenIds(), some = open.filter(id => (state.selectedProfileIds || []).includes(id)), last = state.lastLayout || 'tile';
+    let screens = [];
+    try { screens = (await gcApi('/api/system/screens')).screens || []; } catch (e) { /* then it is the main one */ }
+    const answer = await gcAsk({
+      title: 'Arrange the open windows',
+      body: `${some.length && some.length < open.length ? `<label class="gc-ask-field">Which<select name="which" class="select-field"><option value="all">All ${open.length} open profiles</option><option value="some" selected>Only the ${some.length} selected</option></select></label>` : ''}
+        ${Object.keys(GC_LAYOUTS).map(k => `<label class="gc-ask-check"><input type="radio" name="how" value="${k}" ${k === last ? 'checked' : ''}> <span>${GC_LAYOUTS[k][0]}<br><span class="gc-ask-hint">${GC_LAYOUTS[k][1]}</span></span></label>`).join('')}
+        ${screens.length > 1 ? `<label class="gc-ask-field">Screen<select name="screen" class="select-field">${screens.map((s, i) => `<option value="${i}">${i + 1}: ${s.width} × ${s.height}${s.main ? ' (main screen)' : ''}</option>`).join('')}</select></label>` : ''}`,
+      buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Arrange', kind: 'primary' }]
+    });
+    if (!answer) return;
+    state.lastLayout = answer.form.how;
+    await gcWindows(answer.form.which === 'some' ? some : gcOpenIds(), answer.form.how, Number(answer.form.screen || 0));
+  }
+
+  // ---- Extensions ------------------------------------------------------------------------------------------------------
+  // One copy in the library (extension_library.py), for as many profiles as one likes.  A profile names it as "lib:<id>"; anything else in its list is a folder, .crx or .zip on
+  // this PC, loaded from where it lies.
+  const GC_LIB = 'lib:';
+  const gcExtensionOf = ref => state.extensions.find(e => GC_LIB + e.id === ref);
+  const gcExtensionName = ref => { const e = gcExtensionOf(ref); return e ? e.name : String(ref).startsWith(GC_LIB) ? `${String(ref).slice(GC_LIB.length)} (not in the library of this PC)` : ref; };
+  const gcHasExtension = ref => state.profiles.filter(p => (p.customExtensions || []).includes(ref));
+  const gcExtensionIcon = e => (/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(e.icon || '') ? `<img class="gc-ext-icon" src="${e.icon}" alt="">` : `<span class="gc-ext-icon" aria-hidden="true">🧩</span>`);
+  const gcTakesProxy = e => (e.rights || []).some(r => r.what === 'proxy');
+  const gcExtensionTicks = (chosen, attribute) => state.extensions.map(e => `<label class="gc-ask-check gc-ext-tick"><input type="checkbox" ${attribute(GC_LIB + e.id)} ${chosen.includes(GC_LIB + e.id) ? 'checked' : ''}> ${gcExtensionIcon(e)}
+      <span><strong>${esc(e.name)}</strong> ${esc(e.version)}${gcTakesProxy(e) ? '<br><span class="gc-ext-warn">Can replace the proxy of a profile</span>' : ''}</span></label>`).join('');
+  const gcRights = rights => (rights || []).length ? `<ul class="gc-rights">${rights.map(r => `<li class="${r.serious ? 'serious' : ''}">${esc(r.text)}</li>`).join('')}</ul>` : '<p>It asks for nothing special: it cannot see the pages you open.</p>';
+
+  // Shows what was looked at and asks.  Returns the name a profile uses for it, '' after a no.
+  async function gcConfirmExtension(found, where) {
+    const users = found.have ? gcHasExtension(GC_LIB + found.id) : [], folder = where && !found.storeId && !/\.(crx|zip)$/i.test(where);
+    const answer = await gcAsk({
+      title: found.have ? `Replace version ${found.have} of "${found.name}"?` : `Add "${found.name}"?`, wide: true,
+      body: `<div class="gc-ext-head">${gcExtensionIcon(found)}<div><strong>${esc(found.name)}</strong> ${esc(found.version)}${found.description ? `<br>${esc(found.description)}` : ''}<br><span class="gc-ask-hint">${found.storeId ? 'From the Chrome Web Store, signature checked' : 'From this PC'}</span></div></div>
+        ${found.have && users.length ? `<p>${many(users.length, 'profile')} ${users.length === 1 ? 'gets' : 'get'} it at the next start.</p>` : ''}
+        ${found.have && (found.newRights || []).length ? `<p><strong>New in this version:</strong></p>${gcRights((found.rights || []).filter(r => found.newRights.includes(r.text)))}<p><strong>All it may do:</strong></p>` : '<p><strong>What it may do in a profile:</strong></p>'}
+        ${gcRights(found.rights)}
+        <p class="gc-ask-hint">Websites can recognise some extensions. Leave out what changes the fingerprint (user agent, canvas, WebRTC ...): GhostCore does that, and two of them contradict each other.</p>
+        ${folder ? '<label class="gc-ask-check"><input type="checkbox" name="inPlace"> <span>Load it from this folder, without a copy<br><span class="gc-ask-hint">For an extension you are writing yourself: changes in the folder count from the next start.</span></span></label>' : ''}`,
+      buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: found.have ? 'Replace it' : 'Add it', kind: 'primary' }]
+    });
+    if (!answer || answer.form.inPlace) {
+      gcApi('/api/extensions/forget', { ticket: found.ticket }).catch(() => {});
+      return answer ? where : '';
+    }
+    try {
+      const data = await gcApi('/api/extensions/add', { ticket: found.ticket });
+      state.extensions = data.extensions;
+      state.revision = Math.max(state.revision, data.revision || 0);
+      return GC_LIB + data.id;
+    } catch (e) { gcToast('Not added: ' + e.message, 'bad'); return ''; }
+  }
+  // `where`: a link to the Web Store, an id, or a folder, .crx or .zip on this PC
+  async function gcAddExtension(where, button) {
+    where = String(where || '').trim().replace(/^"|"$/g, '');
+    if (!where) { gcToast('Paste a link to the Chrome Web Store, or the path of a folder, .crx or .zip.', 'bad'); return ''; }
+    const words = button && button.textContent;
+    if (button) { button.disabled = true; button.textContent = 'Looking…'; }
+    try {
+      const found = await gcApi('/api/extensions/look', { where });
+      const ref = await gcConfirmExtension(found, where);
+      if (ref && ref.includes(',') && !ref.startsWith(GC_LIB)) { gcToast('The browser cannot load an extension from a folder with a comma in its name. Rename the folder first.', 'bad'); return ''; }
+      return ref;
+    } catch (e) {
+      gcToast(e.message, 'bad');
+      return '';
+    } finally { if (button) { button.disabled = false; button.textContent = words; } }
+  }
+
+  // Which profiles have it: `ids` (null: any), one choice for each extension of the library
+  async function gcExtensionsFor(ids) {
+    const list = ids.map(id => state.profiles.find(p => p.id === id)).filter(Boolean);
+    if (!list.length) return;
+    if (!state.extensions.length) { Object.assign(state, { extensionsOpen: true }); renderPopup(); return; }
+    const having = e => list.filter(p => (p.customExtensions || []).includes(GC_LIB + e.id)).length;
+    const answer = await gcAsk({
+      title: `Extensions for ${many(list.length, 'profile')}`, wide: true,
+      body: `<div class="gc-ask-list" style="max-height: 50vh;">${state.extensions.map(e => { const n = having(e); return `<div class="gc-ext-choice">${gcExtensionIcon(e)}<span><strong>${esc(e.name)}</strong> ${esc(e.version)}<br><span class="gc-ask-hint">${n ? n === list.length ? (n === 1 ? 'The profile has it' : 'All of them have it') : `${n} of ${list.length} have it` : list.length === 1 ? 'The profile does not have it' : 'None of them has it'}</span></span>
+          <select name="${esc(e.id)}" class="select-field" aria-label="${esc(e.name)}"><option value="">leave as it is</option><option value="in" ${n === list.length ? 'disabled' : ''}>give it to ${list.length === 1 ? 'it' : 'all'}</option><option value="out" ${n ? '' : 'disabled'}>take it away</option></select></div>`; }).join('')}</div>
+        <p class="gc-ask-hint">Counts from the next start of a profile. More extensions: the ⋯ menu at the top, "Extensions…".</p>`,
+      buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Save', kind: 'primary' }]
+    });
+    if (!answer) return;
+    const into = state.extensions.filter(e => answer.form[e.id] === 'in').map(e => GC_LIB + e.id), out = state.extensions.filter(e => answer.form[e.id] === 'out').map(e => GC_LIB + e.id);
+    const changed = ids.map(id => state.profiles.find(p => p.id === id)).filter(Boolean).map(p => {
+      const before = p.customExtensions || [], after = before.filter(r => !out.includes(r)).concat(into.filter(r => !before.includes(r)));
+      return after.length === before.length && after.every((r, i) => r === before[i]) ? null : { ...copyOf(p), customExtensions: after };
+    }).filter(Boolean);
+    if (!changed.length || await gcSaveProfiles(changed)) return;
+    gcToast(`${many(changed.length, 'profile')} changed.${changed.some(gcIsRunning) ? ' An open browser gets it at its next start.' : ''}`);
+  }
+  async function gcProfilesOf(e) {
+    const ref = GC_LIB + e.id, list = state.profiles.slice().sort((a, b) => gcOrder(a.name, b.name));
+    const answer = await gcAsk({
+      title: `Profiles with "${e.name}"`, wide: true,
+      body: `<div class="gc-ask-list" style="max-height: 50vh;">${list.map(p => `<label class="gc-ask-check"><input type="checkbox" name="ids" value="${esc(p.id)}" ${(p.customExtensions || []).includes(ref) ? 'checked' : ''}> <span>${esc(p.name)}${gcGroupOf(p) ? ` <span class="gc-ask-hint">${esc(gcGroupOf(p))}</span>` : ''}</span></label>`).join('') || 'There are no profiles yet.'}</div>
+        <p class="gc-ask-hint">Counts from the next start of a profile. Many at once: select them in the list, then "Extensions…".</p>`,
+      buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Save', kind: 'primary' }]
+    });
+    if (!answer) return;
+    const wanted = answer.form.ids || [], known = list.map(p => p.id);
+    const changed = state.profiles.filter(p => known.includes(p.id) && wanted.includes(p.id) !== (p.customExtensions || []).includes(ref))
+      .map(p => ({ ...copyOf(p), customExtensions: wanted.includes(p.id) ? (p.customExtensions || []).concat(ref) : p.customExtensions.filter(r => r !== ref) }));
+    if (!changed.length || await gcSaveProfiles(changed)) return;
+    renderPopup();
+    gcToast(`${many(changed.length, 'profile')} changed.${changed.some(gcIsRunning) ? ' An open browser gets it at its next start.' : ''}`);
+  }
+  async function gcRemoveExtension(e) {
+    const users = gcHasExtension(GC_LIB + e.id), templates = state.templates.filter(t => t.extensions.includes(GC_LIB + e.id));
+    const answer = await gcAsk({
+      title: `Remove "${e.name}"?`,
+      body: `<p>It goes out of the library${users.length ? ` and out of ${users.length === 1 ? `the profile "${esc(users[0].name)}"` : `${users.length} profiles`}` : ''}${templates.length ? ` and out of ${many(templates.length, 'template')}` : ''}.${users.length ? ' An open browser keeps it until it is closed.' : ''}</p>`,
+      buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Remove', kind: 'danger' }]
+    });
+    if (!answer) return;
+    try {
+      const data = await gcApi('/api/extensions/remove', { id: e.id });
+      state.extensions = data.extensions;
+      state.templates = data.templates;
+      gcTakeProfiles(data.profiles, data.revision);
+      renderPage();
+      renderPopup();
+    } catch (err) { gcToast('Not removed: ' + err.message, 'bad'); }
+  }
+  // Newer versions from the Web Store.  One that wants more than before is only taken after a yes.
+  async function gcNewerExtensions(list) {
+    if (state.extensionsBusy) return;
+    const done = [], wrong = [];
+    for (const e of list) {
+      state.extensionsBusy = `Looking for a newer version of ${e.name}…`;
+      if (state.extensionsOpen) renderPopup();
+      try {
+        const { found } = await gcApi('/api/extensions/newer', { id: e.id });
+        if (!found) continue;
+        if (found.newRights.length) { if (await gcConfirmExtension(found)) done.push(`${e.name} ${found.version}`); continue; }
+        const data = await gcApi('/api/extensions/add', { ticket: found.ticket });
+        state.extensions = data.extensions;
+        state.revision = Math.max(state.revision, data.revision || 0);
+        done.push(`${e.name} ${found.version}`);
+      } catch (err) { wrong.push(`${e.name}: ${err.message}`); }
+    }
+    state.extensionsBusy = '';
+    try { state.extensions = (await gcApi('/api/extensions')).extensions; } catch (e) { /* shown at the next look */ }
+    if (state.extensionsOpen) renderPopup();
+    if (wrong.length) gcToast(wrong[0] + (wrong.length > 1 ? ` (and ${wrong.length - 1} more)` : ''), 'bad');
+    else gcToast(done.length ? `New: ${done.join(', ')}. The profiles get ${done.length === 1 ? 'it' : 'them'} at their next start.` : list.length === 1 ? 'This is the newest version.' : 'All extensions are up to date.');
+  }
+  function renderExtensions() {
+    const store = state.extensions.filter(e => e.storeId), looked = store.length ? Math.min(...store.map(e => e.looked || e.updated || 0)) : 0;
+    const lost = Array.from(new Set(state.profiles.flatMap(p => p.customExtensions || []).filter(r => String(r).startsWith(GC_LIB) && !gcExtensionOf(r))));
+    const used = ref => { const u = gcHasExtension(ref); return u.length ? `Used by ${u.slice(0, 3).map(p => p.name).join(', ')}${u.length > 3 ? ` and ${u.length - 3} more` : ''}` : 'No profile uses it yet'; };
+    return `
+      <div style="position: fixed; inset: 0; z-index: 210; background: rgba(var(--shade), 0.55); backdrop-filter: blur(3px); display: flex; align-items: center; justify-content: center; padding: 20px;">
+        <div class="glass-panel" style="width: 100%; max-width: 860px; max-height: 92vh; overflow: auto; padding: 24px; background: var(--surface); display: flex; flex-direction: column; gap: 14px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px;">
+            <h3 style="font-size: 1.15rem; font-weight: 700; color: var(--text-strong);">Extensions</h3>
+            <button id="close-extensions" class="btn-secondary">Close</button>
+          </div>
+          <p style="font-size: 0.88rem; line-height: 1.5; color: var(--text-muted); margin: 0;">Added once, for as many profiles as you like. Paste the address of its page in the Chrome Web Store, or the path of a folder, .crx or .zip on this PC. You see what it may do before it is added.</p>
+          <form id="gc-ext-add" style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <input type="text" id="gc-ext-where" class="input-field" style="flex: 1 1 360px;" autocomplete="off" spellcheck="false" placeholder="https://chromewebstore.google.com/detail/…" aria-label="Link to the Chrome Web Store, or a path on this PC">
+            <button type="submit" id="gc-ext-look" class="btn-primary" ${state.extensionsBusy ? 'disabled' : ''}>Look at it</button>
+          </form>
+          ${state.extensionsBusy ? `<p class="gc-ask-hint" role="status">${esc(state.extensionsBusy)}</p>` : ''}
+          ${lost.map(ref => `<div class="gc-tpl" data-lost="${esc(ref)}"><div class="gc-tpl-text"><strong>${esc(ref.slice(GC_LIB.length))}</strong><span>Not in the library of this PC. ${esc(used(ref))}.</span></div>
+              <div class="gc-tpl-do">${/^lib:[a-p]{32}$/.test(ref) ? `<button class="btn-primary btn-ext-get" data-id="${esc(ref.slice(GC_LIB.length))}">Get it from the Web Store</button>` : ''}</div></div>`).join('')}
+          ${state.extensions.map(e => `
+            <div class="gc-tpl" data-extension="${esc(e.id)}">
+              ${gcExtensionIcon(e)}
+              <div class="gc-tpl-text"><strong>${esc(e.name)} ${esc(e.version)}</strong>${e.problem ? `<span class="gc-ext-warn">${esc(e.problem)}</span>` : e.description ? `<span>${esc(e.description)}</span>` : ''}
+                <span>${esc(used(GC_LIB + e.id))}</span>
+                ${e.problem ? '' : `<details><summary>What it may do${(e.rights || []).some(r => r.serious) ? ' <span class="gc-ext-warn">(more than most)</span>' : ''}</summary>${gcRights(e.rights)}</details>`}</div>
+              <div class="gc-tpl-do">
+                <button class="btn-secondary btn-ext-profiles" data-id="${esc(e.id)}">Profiles…</button>
+                ${e.storeId ? `<button class="btn-secondary btn-ext-newer" data-id="${esc(e.id)}" ${state.extensionsBusy ? 'disabled' : ''}>Newer version?</button>` : ''}
+                <button class="btn-danger btn-ext-remove" data-id="${esc(e.id)}">Remove…</button>
+              </div>
+            </div>`).join('') || (lost.length ? '' : '<div class="gc-empty">No extensions yet. GhostCore\'s own protection is in every profile anyway.</div>')}
+          ${store.length > 1 ? `<div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;"><button id="btn-ext-newer-all" class="btn-secondary" ${state.extensionsBusy ? 'disabled' : ''}>Look for newer versions of all</button>
+            <span class="gc-ask-hint">${looked ? `Looked at ${new Date(looked * 1000).toLocaleDateString()}. ` : ''}The browser of a profile does not update extensions by itself.</span></div>` : ''}
+        </div>
+      </div>`;
+  }
+  function bindExtensions() {
+    gcClick('close-extensions', gcClosePopup);
+    const form = el('gc-ext-add'), add = async (where, button) => { if (await gcAddExtension(where, button) && state.extensionsOpen) renderPopup(); };
+    if (form) form.addEventListener('submit', e => { e.preventDefault(); add(el('gc-ext-where').value, el('gc-ext-look')); });
+    const each = (selector, fn) => gcEach(selector, 'click', btn => { const e = state.extensions.find(x => x.id === btn.dataset.id); if (e) fn(e); });
+    gcEach('.btn-ext-get', 'click', btn => add(btn.dataset.id, btn));
+    each('.btn-ext-profiles', gcProfilesOf);
+    each('.btn-ext-newer', e => gcNewerExtensions([e]));
+    each('.btn-ext-remove', gcRemoveExtension);
+    gcClick('btn-ext-newer-all', () => gcNewerExtensions(state.extensions.filter(e => e.storeId)));
+  }
 
   // A profile for one visit: made, opened, and erased by the server when its browser is closed (server.py, "throw-away profiles").
   async function gcThrowAway() {
@@ -1238,7 +1905,14 @@
   // The server sends everything as one stream (profile_move.py).  It is encrypted here while it arrives, and becomes a file; the password never leaves this page.
   //   "GCPROFL1", 4 bytes length of the head, the head (JSON: rounds, salt, prefix, piece), then the pieces, each AES-256-GCM.  The nonce of a piece is the prefix (7 random
   //   bytes), its number (4) and whether it is the last one (1), and the beginning of the file is sealed with every piece: none can be left out, swapped or cut off unnoticed.
-  const GC_SEAL = { magic: 'GCPROFL1', piece: 1 << 20 };
+  //   The key comes from the password through PBKDF2-SHA-256.
+  const GC_SEAL = { magic: 'GCPROFL1', piece: 1 << 20, rounds: 600000 };
+  const gcB64 = buffer => { let s = ''; new Uint8Array(buffer).forEach(b => { s += String.fromCharCode(b); }); return btoa(s); };
+  const gcFromB64 = text => Uint8Array.from(atob(text), c => c.charCodeAt(0));
+  async function gcKeyOf(password, salt, rounds) {
+    const raw = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']);
+    return crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: rounds }, raw, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  }
   const gcText = new TextEncoder(), gcRandom = n => crypto.getRandomValues(new Uint8Array(n));
   const gcJoin = parts => { const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0)); let at = 0; parts.forEach(p => { out.set(p, at); at += p.length; }); return out; };
   const gcNumber = n => new Uint8Array([n >>> 24, n >>> 16, n >>> 8, n]);
@@ -1247,8 +1921,8 @@
   // give(bytes) as often as needed, then end() for the encrypted file
   async function gcSealer(password) {
     const salt = gcRandom(16), prefix = gcRandom(7);
-    const head = gcText.encode(JSON.stringify({ rounds: GC_ROUNDS, salt: gcB64(salt), prefix: gcB64(prefix), piece: GC_SEAL.piece }));
-    const start = gcJoin([gcText.encode(GC_SEAL.magic), gcNumber(head.length), head]), key = await gcBackupKey(password, salt, GC_ROUNDS);
+    const head = gcText.encode(JSON.stringify({ rounds: GC_SEAL.rounds, salt: gcB64(salt), prefix: gcB64(prefix), piece: GC_SEAL.piece }));
+    const start = gcJoin([gcText.encode(GC_SEAL.magic), gcNumber(head.length), head]), key = await gcKeyOf(password, salt, GC_SEAL.rounds);
     const parts = [start], piece = new Uint8Array(GC_SEAL.piece);
     let held = 0, n = 0;
     const put = async last => {
@@ -1278,7 +1952,7 @@
     let head, salt, prefix;
     try { head = JSON.parse(new TextDecoder().decode(start.subarray(12))); salt = gcFromB64(head.salt); prefix = gcFromB64(head.prefix); } catch (e) { throw other; }
     if (!(head.rounds >= 1 && head.rounds <= 5000000) || !(head.piece >= 1024 && head.piece <= 16777216) || salt.length !== 16 || prefix.length !== 7) throw other;
-    const key = await gcBackupKey(password, salt, head.rounds), whole = head.piece + 16;
+    const key = await gcKeyOf(password, salt, head.rounds), whole = head.piece + 16;
     for (let at = start.length, n = 0; ; at += whole, n++) {
       const last = at + whole >= file.size;
       let plain;
@@ -1331,6 +2005,7 @@
     if (!answer) return;
     const work = gcWork(`Packing "${p.name}"`);
     try {
+      await gcApi('/api/lock/sure', {});                   // (a stream cannot ask for the password)
       work.say('Reading the cookies…');
       const res = await fetch('/api/profiles/pack', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, close: true }), signal: work.stopped });
       if (!res.ok) throw new Error(((await res.json().catch(() => null)) || {}).error || `GhostCore answered with an error (${res.status}).`);
@@ -1445,7 +2120,7 @@
     state.testingProxies = state.testingProxies.concat(px.id);
     renderPage();
     try {
-      const r = await gcApi('/api/proxy/test', { id: px.id, type: px.type, ip: px.ip, port: px.port, username: px.username, password: px.password });
+      const r = await gcApi('/api/proxy/test', { id: px.id, type: px.type, ip: px.ip, port: px.port, username: px.username, password: px.password, tlsOnly: px.tlsOnly === true });
       gcToast(`${GCProxy.address(px)}: ${gcTestSentence(r)}`, r.success ? 'ok' : 'bad');
     } catch (e) {
       gcToast(`${GCProxy.address(px)}: ${e.message}`, 'bad');
@@ -1453,6 +2128,129 @@
     state.testingProxies = state.testingProxies.filter(id => id !== px.id);
     await fetchProfiles();
   }
+  // ---- The list of proxies: label, group, order, a new address -------------------------------------------------------
+  const GC_PROXY_SORTS = { added: 'As they were added', speed: 'Fastest first', place: 'By country', label: 'By label', group: 'By group' };
+  function gcProxyGroups() {                             // [[name, how many], ...] in alphabetical order
+    const n = new Map();
+    state.proxies.forEach(px => { if (px.group) n.set(px.group, (n.get(px.group) || 0) + 1); });
+    return Array.from(n).sort((a, b) => gcOrder(a[0], b[0]));
+  }
+  function gcShownProxyGroup() {                         // a group that is gone (its last proxy left it) shows everything again
+    const g = state.proxyGroup;
+    return g === 'none' ? (gcProxyGroups().length ? g : '') : state.proxies.some(px => 'g:' + (px.group || '') === g && px.group) ? g : '';
+  }
+  // Working ones by speed, then the ones nobody has tested, then those that do not work.
+  function gcSpeedOf(px) {
+    const h = state.proxyHealthMap[px.id];
+    return h && !h.online ? 1e9 : (h && h.latency > 0 && h.latency) || (px.latency > 0 && px.latency) || 1e8;
+  }
+  function gcSortProxies(list) {
+    const place = px => px.country || px.location || '', words = pick => (a, b) => !pick(a) - !pick(b) || gcOrder(pick(a), pick(b)) || gcSpeedOf(a) - gcSpeedOf(b);
+    const by = { speed: (a, b) => gcSpeedOf(a) - gcSpeedOf(b), place: words(place), label: words(px => px.label || ''), group: words(px => px.group || '') }[state.proxySort];
+    return by ? list.slice().sort(by) : list;
+  }
+  function gcRememberProxies() { try { localStorage.setItem('ghostcore-proxies', JSON.stringify({ group: state.proxyGroup, sort: state.proxySort })); } catch (e) {} }
+  try {
+    const kept = JSON.parse(localStorage.getItem('ghostcore-proxies')) || {};
+    if (typeof kept.group === 'string') state.proxyGroup = kept.group;
+    if (GC_PROXY_SORTS[kept.sort]) state.proxySort = kept.sort;
+  } catch (e) {}
+  const gcProfilesWith = px => state.profiles.filter(p => p.proxy && p.proxy.enabled && GCProxy.key(p.proxy) === GCProxy.key(px));
+
+  async function gcEditProxy(id) {
+    const px = state.proxies.find(x => x.id === id);
+    if (!px) return;
+    const users = gcProfilesWith(px), groups = gcProxyGroups();
+    for (let f = { label: px.label || '', group: px.group || '', type: String(px.type || 'SOCKS5').toUpperCase(), ip: px.ip, port: String(px.port), username: px.username || '', password: '', tlsOnly: !!px.tlsOnly, rotateUrl: '', forget: false, profiles: true }, wrong = ''; ;) {
+      const text = (name, title, more) => `<label class="gc-ask-field">${title}<input type="text" name="${name}" class="input-field" autocomplete="off" spellcheck="false" value="${esc(f[name])}" ${more || ''}></label>`;
+      const answer = await gcAsk({
+        title: 'Edit the proxy', wide: true,
+        body: `<div class="gc-ask-two">${text('label', 'Label (only for you)', 'maxlength="60" placeholder="for example Berlin, home connection"')}
+            ${text('group', 'Group', 'maxlength="60" list="gc-px-groups" placeholder="none"')}<datalist id="gc-px-groups">${groups.map(([g]) => `<option value="${esc(g)}"></option>`).join('')}</datalist></div>
+          <div class="gc-ask-two">${text('ip', 'Address')}<div class="gc-ask-pair">${text('port', 'Port', 'inputmode="numeric"')}
+            <label class="gc-ask-field">Type<select name="type" class="select-field">${['SOCKS5', 'SOCKS4', 'HTTP', 'HTTPS'].map(t => `<option ${f.type === t ? 'selected' : ''}>${t}</option>`).join('')}</select></label></div></div>
+          <div class="gc-ask-two">${text('username', 'User name')}
+            <label class="gc-ask-field">Password<input type="password" name="password" class="input-field" autocomplete="new-password" value="${esc(f.password)}" placeholder="${px.password ? 'Saved, not shown' : 'none'}"></label></div>
+          <label class="gc-ask-check" data-only-https ${f.type === 'HTTPS' ? '' : 'hidden'}><input type="checkbox" name="tlsOnly" ${f.tlsOnly ? 'checked' : ''}> <span><strong>Encrypted only</strong><br>Many proxies that are sold as HTTPS are plain HTTP ones, and your login then travels unencrypted. With this GhostCore uses the proxy encrypted or not at all.</span></label>
+          ${text('rotateUrl', 'Link for a new address (optional)', `placeholder="${px.rotateUrl ? 'Saved, not shown' : 'https://… from your seller, usually for mobile proxies'}"`)}
+          ${px.rotateUrl ? `<label class="gc-ask-check"><input type="checkbox" name="forget" ${f.forget ? 'checked' : ''}> <span>Forget the saved link</span></label>` : ''}
+          ${users.length ? `<label class="gc-ask-check"><input type="checkbox" name="profiles" ${f.profiles ? 'checked' : ''}> <span>Change address, type and login in the ${users.length === 1 ? 'profile that uses' : `${users.length} profiles that use`} it too: ${esc(users.slice(0, 4).map(p => p.name).join(', '))}${users.length > 4 ? ' …' : ''}</span></label>` : ''}
+          ${wrong ? `<p class="gc-ask-error">${esc(wrong)}</p>` : ''}`,
+        buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Save', kind: 'primary' }],
+        ready: form => form.querySelector('[name=type]').addEventListener('change', e => { form.querySelector('[data-only-https]').hidden = e.target.value !== 'HTTPS'; })
+      });
+      if (!answer) return;
+      f = answer.form;
+      const host = f.ip.trim().replace(/^\[|\]$/g, ''), port = f.port.trim();
+      if (!GCProxy.parse(`${f.type.toLowerCase()}://${host.includes(':') ? '[' + host + ']' : host}:${port}`)) { wrong = 'This is not a usable address and port (1 to 65535).'; continue; }
+      const same = groups.find(([g]) => g.toLowerCase() === f.group.trim().toLowerCase());
+      const now = { ...px, label: f.label.trim(), group: same ? same[0] : f.group.trim(), type: f.type, ip: host, port: String(Number(port)), username: f.username.trim(), tlsOnly: f.type === 'HTTPS' && f.tlsOnly,
+        password: f.password || (f.username.trim() ? px.password || '' : ''), rotateUrl: f.forget ? '' : f.rotateUrl.trim() || px.rotateUrl || '' };
+      const other = ['type', 'ip', 'port', 'username', 'password'].some(k => String(now[k] || '') !== String(px[k] || '')) || now.tlsOnly !== !!px.tlsOnly;
+      if (GCProxy.key(now) !== GCProxy.key(px)) ['location', 'country', 'countryCode', 'city', 'timezone', 'exitIp', 'network', 'networkKind', 'latency'].forEach(k => { delete now[k]; });        // (what was found out was about another proxy)
+      try {
+        const data = await gcApi('/api/proxies/update', { upsert: [now] });
+        state.proxies = data.proxies;
+        state.revision = Math.max(state.revision, data.revision || 0);
+      } catch (e) { if (e.status !== 400) { gcToast('Not saved: ' + e.message, 'bad'); return; } wrong = e.message; continue; }
+      const stored = state.proxies.find(x => x.id === id) || now;
+      if (other && users.length && f.profiles && await gcSaveProfiles(users.map(p => ({ ...copyOf(p), proxy: gcProxyFrom(stored, gcProxyChoicesToKeep(p.proxy)) })))) return;
+      renderPage();
+      gcToast(`Saved.${other && users.length && f.profiles ? ` ${many(users.length, 'profile')} changed as well${users.some(gcIsRunning) ? '; an open browser keeps the old proxy until it is started again' : ''}.` : ''}`);
+      if (other) gcTestProxy(stored);
+      return;
+    }
+  }
+
+  // The seller's link gives the proxy another address.  This takes some seconds, a minute at most.
+  async function gcNewAddress(id) {
+    const px = state.proxies.find(x => x.id === id);
+    if (!px || state.rotating.includes(id)) return;
+    state.rotating = state.rotating.concat(id);
+    renderPage();
+    const open = gcProfilesWith(px).filter(gcIsRunning).length, name = px.label || GCProxy.address(px);
+    try {
+      const r = await gcApi('/api/proxy/new-address', { id }), said = r.said ? ` The seller's page says: "${r.said}".` : '';
+      if (r.changed) gcToast(`${name}: websites see ${r.after} now${r.location ? ` (${r.location})` : ''}, before it was ${r.before}.${open ? ` That goes for the ${many(open, 'open profile')} with this proxy too.` : ''}`);
+      else if (r.changed === null) gcToast(`${name}: the link was opened. Lookups are switched off, so GhostCore cannot say which address it is now.${said}`, 'info');
+      else gcToast(r.after ? (r.before ? `${name}: after a minute it still comes out at ${r.after}.${said} Many sellers allow a change only every few minutes.` : `${name}: websites see ${r.after}.${said}`)
+        : `${name}: the link was opened, but the proxy has not come back yet.${said}`, 'warn');
+    } catch (e) { gcToast(`${name}: ${e.message}`, 'bad'); }
+    state.rotating = state.rotating.filter(x => x !== id);
+    await fetchProfiles();
+  }
+
+  // Another proxy for a profile whose own does not work: the same country first.  Nothing changes before the person has chosen one.
+  const gcPoolOf = p => (p.proxy && p.proxy.enabled ? state.proxies.find(px => GCProxy.key(px) === GCProxy.key(p.proxy)) || state.proxies.find(px => GCProxy.address(px) === GCProxy.address(p.proxy)) : null);
+  function gcProxyIsDown(p) {
+    if (!p.proxy || !p.proxy.enabled) return false;
+    const px = gcPoolOf(p), h = px && state.proxyHealthMap[px.id];
+    return state.proxyTrouble.includes(p.id) || !!(h && !h.online);
+  }
+  async function gcOtherProxy(id) {
+    const p = state.profiles.find(x => x.id === id);
+    if (!p) return;
+    const land = p.proxy.countryCode || '', used = new Set(state.profiles.filter(x => x.id !== id && x.proxy && x.proxy.enabled).map(x => GCProxy.key(x.proxy)));
+    const works = state.proxies.filter(px => { const h = state.proxyHealthMap[px.id]; return GCProxy.key(px) !== GCProxy.key(p.proxy) && (h ? h.online : px.latency > 0); });
+    if (!works.length) { gcToast('No other saved proxy has passed a test. Test them on the Proxies page, or add new ones there.', 'info'); return; }
+    const rank = px => (land && px.countryCode === land ? 0 : 2) + (used.has(GCProxy.key(px)) ? 1 : 0), list = works.slice().sort((a, b) => rank(a) - rank(b) || gcSpeedOf(a) - gcSpeedOf(b)).slice(0, 12);
+    const home = list.some(px => land && px.countryCode === land), where = p.proxy.country || p.proxy.location || land;
+    const answer = await gcAsk({
+      title: `Another proxy for "${p.name}"`, wide: true,
+      body: `<p>${land ? (home ? `This profile comes out in ${esc(where)}. These proxies work; the ones in the same country stand first.` : `None of your working proxies is in ${esc(where)}, where this profile comes out until now. With one from another country, websites see an account that moves.`) : 'These proxies work.'}</p>
+        <div class="gc-ask-list">${list.map((px, i) => `<label class="gc-ask-check"><input type="radio" name="proxy" value="${esc(px.id)}" ${i ? '' : 'checked'}> <span><strong>${esc(px.label || GCProxy.address(px))}</strong>${px.label ? ` ${esc(GCProxy.address(px))}` : ''}<br>${esc([px.location || 'place unknown', gcSpeedOf(px) < 1e8 ? gcSpeedOf(px) + ' ms' : '', gcWhose(px), used.has(GCProxy.key(px)) ? 'used by another profile' : ''].filter(Boolean).join(', '))}</span></label>`).join('')}</div>
+        <p class="gc-ask-hint">Websites see another address from the next start on.${gcIsRunning(p) ? ' Its browser is open: it is closed and started again for this.' : ''}</p>`,
+      buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Use this one', kind: 'primary' }]
+    });
+    const px = answer && state.proxies.find(x => x.id === answer.form.proxy);
+    if (!px) return;
+    const open = gcIsRunning(p);
+    if (await gcSaveProfiles([{ ...copyOf(p), proxy: gcProxyFrom(px, gcProxyChoicesToKeep(p.proxy)) }])) return;
+    delete state.launchErrors[id];
+    if (open) { await stopRealChrome(id); await launchRealChrome(id); }
+    gcToast(`"${p.name}" uses ${px.label || GCProxy.address(px)} now.`);
+  }
+
   async function gcTestAllProxies() {
     if (!state.proxies.length) { gcToast('There are no proxies to test yet.', 'info'); return; }
     state.testingAll = true;
@@ -1524,6 +2322,8 @@
       <div class="gc-shell">
         ${renderSidebar()}
         <main class="gc-main">
+          ${renderNewer()}
+          ${renderNoBackup()}
           ${renderEngineNews()}
           ${renderHeader()}
           ${state.nav === 'profiles' ? renderProfileView() : ''}
@@ -1550,7 +2350,7 @@
   }
 
   function gcPopupOpen() {
-    return !!(state.modalOpen || state.bulkModalOpen || state.templatesOpen || state.cookieModalProfileId || state.showSandboxId || state.checkId || state.cliExportProfile || state.chromiumInstallerOpen);
+    return !!(state.modalOpen || state.bulkModalOpen || state.templatesOpen || state.extensionsOpen || state.timetableOpen || state.cookieModalProfileId || state.showSandboxId || state.checkId || state.cliExportProfile || state.chromiumInstallerOpen);
   }
   function renderPopup() {
     const wasOpen = !!gcRoot('gc-popup').firstElementChild, before = document.activeElement;
@@ -1558,6 +2358,8 @@
       ${state.modalOpen ? gcSafeModal('profile editor', renderProfileModal, () => { state.modalOpen = false; state.editingProfile = null; }) : ''}
       ${state.bulkModalOpen ? gcSafeModal('bulk create', renderBulkCreateModal, () => { state.bulkModalOpen = false; }) : ''}
       ${state.templatesOpen ? gcSafeModal('templates', renderTemplates, () => { state.templatesOpen = false; }) : ''}
+      ${state.extensionsOpen ? gcSafeModal('extensions', renderExtensions, () => { state.extensionsOpen = false; }) : ''}
+      ${state.timetableOpen ? gcSafeModal('timetable', renderTimetable, () => { state.timetableOpen = false; }) : ''}
       ${state.cookieModalProfileId ? gcSafeModal('cookies', renderCookieModal, () => { state.cookieModalProfileId = null; }) : ''}
       ${state.showSandboxId ? gcSafeModal('summary', renderSummary, () => { state.showSandboxId = null; }) : ''}
       ${state.checkId ? gcSafeModal('check', renderCheck, () => { state.checkId = null; }) : ''}
@@ -1605,6 +2407,7 @@
             <button class="nav-btn ${state.nav === 'settings' ? 'active' : ''}" data-nav="settings" ${state.nav === 'settings' ? 'aria-current="page"' : ''}>
               <span class="nav-label">${gcIcon('gear')} Settings</span>
             </button>
+            ${state.hasPassword ? `<button class="nav-btn" id="btn-lock-now" title="Asks for the password then. Open profiles run on."><span class="nav-label">${gcIcon('lock')} Lock now</span></button>` : ''}
           </nav>
         </div>
 
@@ -1615,7 +2418,7 @@
           </div>
           <div style="color: var(--nav-muted); font-size: 0.72rem; word-break: break-all; line-height: 1.4;">${state.chromeAvailable ? `<strong style="color: var(--nav-text);">Chromium ${esc(window.detectedFullVersion || '')}</strong><br>` : ''}${esc(state.chromePath || 'Portable Chromium not found')}</div>
           ${!state.chromeAvailable ? `
-            <button id="btn-install-chromium-sidebar" class="gc-nav-btn-engine" style="border: none; background: var(--primary); color: #fff;">Install browser engine</button>
+            <button id="btn-install-chromium-sidebar" class="gc-nav-btn-engine" style="border: none; background: var(--fill); color: #fff;">Install browser engine</button>
           ` : `
             <button id="btn-install-chromium-sidebar" class="gc-nav-btn-engine" style="border: 1px solid #2a3f6b; background: transparent; color: var(--nav-text);">Switch version${state.engineNews && state.engineNews.newer ? ` <span class="gc-new-dot" title="Chromium ${esc(state.engineNews.newest.version)} is available">new</span>` : ''}</button>
           `}
@@ -1648,18 +2451,24 @@
                 <div class="gc-menu" role="menu">
                   <button class="gc-menu-item" id="btn-throw-away" role="menuitem" title="For one visit: it is erased when its browser is closed">Throw-away profile…</button>
                   <button class="gc-menu-item" id="btn-templates" role="menuitem" title="What new profiles have in common, typed once">Templates…</button>
+                  <button class="gc-menu-item" id="btn-extensions" role="menuitem" title="Added once, for as many profiles as you like">Extensions…</button>
+                  <button class="gc-menu-item" id="btn-timetable" role="menuitem" title="Open and close profiles by the clock">Timetable…</button>
+                  ${gcOpenIds().length > 1 ? '<button class="gc-menu-item" id="btn-arrange" role="menuitem" title="Side by side, one behind the other, or into the taskbar">Arrange the open windows…</button>' : ''}
                   <div class="gc-menu-sep"></div>
                   <button class="gc-menu-item" id="btn-backup-profiles" role="menuitem" title="Save the settings of all profiles in one file">Back up all profiles…</button>
                   <button class="gc-menu-item" id="btn-restore-profiles-label" role="menuitem" title="Restore profiles from a JSON backup file">Restore from a backup file…</button>
                   <div class="gc-menu-sep"></div>
                   <button class="gc-menu-item" id="btn-move-in" role="menuitem" title="A file that was made with &quot;Take to another PC&quot;">Bring in a profile from another PC…</button>
+                  <button class="gc-menu-item" id="btn-import-list" role="menuitem" title="CSV or Excel, also from AdsPower, GoLogin and others">Profiles from a list…</button>
                   <div class="gc-menu-sep"></div>
+                  <button class="gc-menu-item" id="btn-bin" role="menuitem" title="Deleted profiles: bring them back, or erase them for good">Recycle bin${state.binned ? ` (${state.binned})` : ''}…</button>
                   <button class="gc-menu-item" id="btn-leftovers" role="menuitem" title="Cookies, logins and history of profiles that were deleted">Left-over browser data…</button>
                 </div>
               ` : ''}
             </div>
             <input type="file" id="btn-restore-profiles-file" accept=".json" style="display: none;">
             <input type="file" id="btn-move-in-file" accept=".gcprofile" style="display: none;">
+            <input type="file" id="btn-import-list-file" accept=".csv,.tsv,.txt,.xlsx,.json" style="display: none;">
           </div>
         ` : ''}
       </header>
@@ -1732,6 +2541,7 @@
     if (!notes.length) return '';
     return `<tr class="gc-note-row" data-notes-of="${esc(p.id)}"><td colspan="6">
       ${notes.map(n => `<div class="gc-row-note ${failed && !failed.ask ? 'bad' : ''}">${esc(n)}</div>`).join('')}
+      ${gcProxyIsDown(p) ? `<button class="btn-secondary btn-other-proxy" data-id="${esc(p.id)}">Use another proxy…</button>` : ''}
       ${failed && failed.ask ? `<button class="btn-secondary btn-launch-anyway" data-id="${esc(p.id)}" data-accept="${esc((failed.accept || [failed.ask]).join(' '))}">Start anyway</button>` : ''}
     </td></tr>`;
   }
@@ -1778,6 +2588,7 @@
             <button id="bulk-stop-btn" class="btn-secondary">${gcIcon('stop', 14)} Stop</button>
             <button id="bulk-proxy-btn" class="btn-secondary">Assign proxy…</button>
             <button id="bulk-group-btn" class="btn-secondary">Group…</button>
+            <button id="bulk-extensions-btn" class="btn-secondary">Extensions…</button>
             <button id="bulk-clone-btn" class="btn-secondary">Clone</button>
             <button id="bulk-fingerprint-btn" class="btn-secondary" title="Make another machine out of each selected profile">New fingerprint…</button>
             <button id="bulk-delete-btn" class="btn-danger">Delete…</button>
@@ -1819,6 +2630,7 @@
                         <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 4px;">
                           <span class="gc-idchip" title="Profile ID: click to select it, then copy">${esc(p.id)}</span>
                           ${gcGroupOf(p) && !byGroup ? `<button class="gc-chip gc-chip-group btn-show-group" data-group="${esc(gcGroupOf(p))}" title="Show this group alone">${gcIcon('folder', 12)}<span>${esc(gcGroupOf(p))}</span></button>` : ''}
+                          ${gcSaverWords(p.saver) ? `<span class="gc-chip" title="This profile leaves these out to save paid traffic. Change it in Edit.">Without ${esc(gcSaverWords(p.saver))}</span>` : ''}
                           ${p.throwAway === true ? `<span class="gc-chip gc-chip-once" title="Erased with everything in it when its browser is closed. To keep it: ⋯, Keep this profile.">Throw-away</span>` : ''}
                           ${gcRowTags(p).map(t => `<span class="gc-chip">#${esc(t)}</span>`).join('')}
                           ${(() => { const rtc = gcWebrtcInfo(p); return `<span class="gc-chip gc-chip-rtc" data-webrtc="${esc(rtc.mode)}" title="${esc(rtc.title)}">WebRTC · ${esc(rtc.label)}</span>`; })()}
@@ -1846,7 +2658,7 @@
                           ${p.proxy && p.proxy.enabled && p.proxy.ip ? (() => {
                             const geo = extractFlagOrGeo(p.proxy);
                             return `
-                              <div title="Location: ${esc(geo.text)}" style="display: flex; align-items: center; gap: 6px; font-size: 0.76rem; color: var(--text-strong); background: var(--primary-soft); border: 1px solid rgba(29,78,216,0.22); padding: 3px 8px; border-radius: 8px; width: fit-content; max-width: 100%;">
+                              <div title="Location: ${esc(geo.text)}" style="display: flex; align-items: center; gap: 6px; font-size: 0.76rem; color: var(--text-strong); background: var(--primary-soft); border: 1px solid rgba(var(--blue), 0.22); padding: 3px 8px; border-radius: 8px; width: fit-content; max-width: 100%;">
                                 <span style="font-size: 1rem;">${esc(geo.flag)}</span>
                                 <strong style="color: var(--primary); font-family: var(--font-mono);">${esc(p.proxy.ip)}:${esc(p.proxy.port)}</strong>
                                 <span style="color: var(--text-muted); max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${esc(geo.text)}</span>
@@ -1858,7 +2670,7 @@
                       </td>
                       <td>
                         ${gcStatusHtml(p, isRunning, isStarting)}
-                        ${isRunning || isStarting ? '' : gcUsedSpan(p.id)}
+                        ${isRunning ? `<div><button class="gc-link gc-link-small btn-show-window" data-id="${esc(p.id)}" title="Lay its window over the others">Show window</button></div>` : isStarting ? '' : gcUsedSpan(p.id)}
                       </td>
                       <td style="text-align: right;">
                         <div style="display: flex; justify-content: flex-end; align-items: center; gap: 8px;">
@@ -1906,9 +2718,12 @@
 
     // Filtering logic
     const q = (state.proxySearchQuery || '').trim().toLowerCase();
-    const filteredProxies = state.proxies.filter(px => {
+    const groups = gcProxyGroups(), group = gcShownProxyGroup();
+    const filteredProxies = gcSortProxies(state.proxies).filter(px => {
+      if (group && (group === 'none' ? px.group : px.group !== group.slice(2))) return false;
       if (q) {
         const match = (px.ip || '').toLowerCase().includes(q) ||
+                      `${px.label || ''} ${px.group || ''}`.toLowerCase().includes(q) ||
                       String(px.port || '').includes(q) ||
                       (px.location || '').toLowerCase().includes(q) ||
                       (px.username || '').toLowerCase().includes(q) ||
@@ -2017,7 +2832,13 @@
 
         <div class="glass-panel" style="padding: 12px 16px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;">
           <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
-            <input type="text" id="proxy-search-input" value="${esc(state.proxySearchQuery || '')}" placeholder="Search by IP, country, network or user" aria-label="Search proxies" class="input-field" style="width: 300px; max-width: 100%; height: 40px;">
+            <input type="text" id="proxy-search-input" value="${esc(state.proxySearchQuery || '')}" placeholder="Search by label, IP, country, network or user" aria-label="Search proxies" class="input-field" style="width: 300px; max-width: 100%; height: 40px;">
+            <select id="proxy-sort" class="select-field" aria-label="Order of the proxies" style="height: 40px; width: auto;">
+              ${Object.keys(GC_PROXY_SORTS).map(k => `<option value="${k}" ${state.proxySort === k ? 'selected' : ''}>${GC_PROXY_SORTS[k]}</option>`).join('')}
+            </select>
+            ${groups.length ? `<select id="proxy-group" class="select-field" aria-label="Show one group of proxies" style="height: 40px; width: auto; max-width: 220px;">
+              <option value="">All groups</option>${groups.map(([g, n]) => `<option value="g:${esc(g)}" ${group === 'g:' + g ? 'selected' : ''}>${esc(g)} (${n})</option>`).join('')}
+              <option value="none" ${group === 'none' ? 'selected' : ''}>Without a group</option></select>` : ''}
             <div class="gc-seg" role="group" aria-label="Show proxies by status">
               ${segStatus('all', `All (${totalProxies})`)}
               ${segStatus('online', `Working (${onlineCount})`)}
@@ -2068,12 +2889,15 @@
                   return `
                     <tr>
                       <td>
-                        <div style="display: flex; align-items: center; gap: 10px;">
-                          <button class="btn-toggle-px-protocol" data-id="${esc(px.id)}" title="Click to switch type: SOCKS5 or HTTP (a test finds the right one by itself)" style="cursor: pointer; font-family: inherit; font-size: 0.74rem; font-weight: 800; min-height: 28px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--border-strong); background: ${(px.type || '').toUpperCase().includes('HTTP') ? 'rgba(180,83,9,0.08)' : 'var(--primary-soft)'}; color: ${(px.type || '').toUpperCase().includes('HTTP') ? 'var(--warning)' : 'var(--primary)'};">
+                        <div style="display: flex; align-items: center; gap: 6px 10px; flex-wrap: wrap;">
+                          <button class="btn-toggle-px-protocol" data-id="${esc(px.id)}" title="Click to switch type: SOCKS5 or HTTP (a test finds the right one by itself)" style="cursor: pointer; white-space: nowrap; font-family: inherit; font-size: 0.74rem; font-weight: 800; min-height: 28px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--border-strong); background: ${(px.type || '').toUpperCase().includes('HTTP') ? 'rgba(var(--amber), 0.08)' : 'var(--primary-soft)'}; color: ${(px.type || '').toUpperCase().includes('HTTP') ? 'var(--warning)' : 'var(--primary)'};">
                             ${esc(px.type || 'SOCKS5')} ⇄
                           </button>
                           <strong style="font-family: var(--font-mono); color: var(--text-strong); font-size: 0.9rem;">${esc(px.ip)}</strong>
+                          ${px.tlsOnly ? '<span class="gc-chip" style="white-space: nowrap;" title="GhostCore talks to this proxy encrypted or not at all">Encrypted only</span>' : ''}
                         </div>
+                        ${px.label || px.group ? `<div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 5px;">${px.label ? `<strong class="gc-px-label">${esc(px.label)}</strong>` : ''}${px.group
+                          ? `<button class="gc-chip gc-chip-group btn-show-px-group" data-group="${esc(px.group)}" title="Show this group alone">${gcIcon('folder', 12)}<span>${esc(px.group)}</span></button>` : ''}</div>` : ''}
                       </td>
                       <td><span style="font-family: var(--font-mono); color: var(--text-muted); font-size: 0.88rem;">${esc(px.port)}</span></td>
                       <td><span style="font-size: 0.84rem; color: ${px.username ? 'var(--text-strong)' : 'var(--text-dim)'};">${px.username ? esc(px.username) : 'None'}</span></td>
@@ -2091,7 +2915,9 @@
                       </td>
                       <td style="text-align: right;">
                         <div style="display: flex; gap: 8px; justify-content: flex-end;">
+                          ${px.rotateUrl ? `<button class="btn-secondary btn-rotate-px" data-id="${esc(px.id)}" ${state.rotating.includes(px.id) ? 'disabled' : ''} title="Opens the link your seller gave you for this">${state.rotating.includes(px.id) ? 'Waiting…' : 'New address'}</button>` : ''}
                           <button class="btn-secondary btn-test-px-row" data-id="${esc(px.id)}" ${testing ? 'disabled' : ''}>${testing ? 'Testing…' : 'Test'}</button>
+                          <button class="btn-secondary btn-edit-px" data-id="${esc(px.id)}">Edit</button>
                           <button class="btn-danger btn-del-px-row" data-id="${esc(px.id)}">Delete</button>
                         </div>
                       </td>
@@ -2134,7 +2960,7 @@
       : `GhostCore knows too few machines of this family that fit this PC, so ${ring === 'maker' ? `other cards of ${R.data.makerNames[family[0]]} are used too` : 'every card is used'}: ${machines} with ${cards}.`);
   }
   async function gcLoadSettings() {
-    try { [state.settings, state.killSwitch] = [(await gcApi('/api/settings')).settings, await gcApi('/api/system/kill-switch')]; }
+    try { [state.settings, state.killSwitch, state.autoBackup, state.scripts] = [(await gcApi('/api/settings')).settings, await gcApi('/api/system/kill-switch'), await gcApi('/api/auto-backup'), (await gcApi('/api/scripts')).tokens]; }
     catch (e) { gcToast('The settings could not be loaded: ' + e.message, 'bad'); }
     renderPage();
     gcWatchKillSwitch();
@@ -2204,6 +3030,16 @@
     return `
       <div class="gc-settings">
         ${renderKillSwitch()}
+        <section class="glass-panel" id="gc-lock-settings">
+          <h3>Password and lock</h3>
+          <p>${state.hasPassword ? 'The dashboard asks for its password when GhostCore was started, and when nobody has used it for a while. Open profiles run on.'
+            : 'Everybody who sits at this PC can open GhostCore. With a password it asks first: when it was started, and when nobody has used the dashboard for a while. Open profiles run on.'}</p>
+          ${state.hasPassword ? `<label class="gc-ask-field" style="max-width: 420px;">Lock it by itself<select id="set-lock-minutes" class="select-field" ${s ? '' : 'disabled'}>
+            ${[[5, 'after 5 minutes without use'], [10, 'after 10 minutes'], [15, 'after 15 minutes'], [30, 'after 30 minutes'], [60, 'after an hour'], [0, 'never, only when GhostCore was started']].map(([n, words]) => `<option value="${n}" ${s && s.lockMinutes === n ? 'selected' : ''}>${words}</option>`).join('')}</select></label>` : ''}
+          <div class="gc-settings-foot">${state.hasPassword ? '<button class="btn-secondary" id="btn-password-change">Change the password…</button><button class="btn-secondary" id="btn-password-remove">Remove it…</button>'
+            : '<button class="btn-secondary" id="btn-password-set">Set a password…</button><span>Without one, nothing is asked.</span>'}</div>
+        </section>
+        ${renderAutoBackup()}
         ${GC_SETTINGS.map(([heading, rows]) => `
           <section class="glass-panel">
             <h3>${esc(heading)}</h3>
@@ -2216,6 +3052,13 @@
               : heading === 'Random profiles' ? `<div class="gc-settings-foot"><span id="gc-family">${esc(gcFamilyText())}</span></div>`
               : `<div class="gc-settings-foot"><button class="btn-secondary" id="btn-forget-exits" ${exits ? '' : 'disabled'}>Forget the addresses</button><span>${exits ? `The last address of ${many(exits, 'profile')} is stored on this PC (activity.json).` : 'No address is stored yet.'}</span></div>`}
           </section>`).join('')}
+        ${renderScripts()}
+        <section class="glass-panel" id="gc-look">
+          <h3>Look and keys</h3>
+          <label class="gc-ask-field" style="max-width: 420px;">Look<select id="set-look" class="select-field">${[['light', 'Light'], ['dark', 'Dark'], ['system', 'As Windows is set']].map(([v, words]) => `<option value="${v}" ${window.GC_LOOK.chosen() === v ? 'selected' : ''}>${words}</option>`).join('')}</select></label>
+          <label class="gc-switch"><input type="checkbox" id="set-keys" ${gcKeysOn() ? 'checked' : ''}><span><strong>Keys for single letters</strong><br>N for a new profile, L launches the selected ones, and so on. <kbd>Ctrl+K</kbd>, which finds profiles and commands, works anyway.</span></label>
+          <div class="gc-settings-foot"><button class="btn-secondary" id="btn-keys">Show all keys</button><span>Both are remembered in this browser.</span></div>
+        </section>
         <section class="glass-panel">
           <h3>Traffic</h3>
           <p>GhostCore counts what goes to and comes from each proxy, because many proxies are paid by the gigabyte. The numbers stand next to each profile and on the Proxies page. Your seller may count a few per cent more.</p>
@@ -2242,6 +3085,21 @@
       const name = box.dataset.setting, value = box.checked;
       try { state.settings = (await gcApi('/api/settings', { [name]: value })).settings; }
       catch (e) { box.checked = !value; gcToast('Not stored: ' + e.message, 'bad'); }
+    });
+    const look = el('set-look'), keys = el('set-keys');
+    if (look) look.addEventListener('change', () => window.GC_LOOK.set(look.value));
+    if (keys) keys.addEventListener('change', () => { try { localStorage.setItem('ghostcore-keys', keys.checked ? 'on' : 'off'); } catch (e) { gcToast('This browser stores nothing for this page.', 'bad'); } });
+    gcClick('btn-keys', gcShowKeys);
+    gcClick('btn-auto-backup-set', gcSetAutoBackup);
+    gcClick('btn-script-add', gcAddScript);
+    gcEach('.btn-script-remove', 'click', btn => gcRemoveScript(btn.dataset.id));
+    gcClick('btn-auto-backup-now', () => gcAutoBackupDo('now'));
+    gcClick('btn-auto-backup-off', () => gcAutoBackupDo('off'));
+    ['set', 'change', 'remove'].forEach(what => gcClick('btn-password-' + what, () => gcSetDashboardPassword(what)));
+    const minutes = el('set-lock-minutes');
+    if (minutes) minutes.addEventListener('change', async () => {
+      try { state.settings = (await gcApi('/api/settings', { lockMinutes: Number(minutes.value) })).settings; } catch (e) { gcToast('Not stored: ' + e.message, 'bad'); }
+      renderPage();
     });
     gcClick('btn-engine-look', async () => {
       const btn = el('btn-engine-look'), text = el('gc-engine-look');
@@ -2370,16 +3228,16 @@
     const R = gcR(), real = gcRawHost();
     if (!real || !real.threads) return '';
     const diffs = R.hostDifferences(prof, real);
-    if (!diffs.length) return `<span style="color:#15803d;">✓ With the current choices nothing here goes beyond this PC.</span>`;
-    return `<span style="color:#b45309;">⚠ With the current choices a website could catch:</span><ul style="margin: 4px 0 0 18px; padding: 0;">${diffs.map(d => `<li>${esc(d[1])}</li>`).join('')}</ul>`;
+    if (!diffs.length) return `<span style="color: var(--success);">✓ With the current choices nothing here goes beyond this PC.</span>`;
+    return `<span style="color: var(--warning);">⚠ With the current choices a website could catch:</span><ul style="margin: 4px 0 0 18px; padding: 0;">${diffs.map(d => `<li>${esc(d[1])}</li>`).join('')}</ul>`;
   }
 
   // The name of the card against the real one: the same family, another generation, another maker
   function gcKinshipHtml(gpu) {
     const R = gcR(), host = gcRawHost(), kin = gpu ? R.kinship(gpu, host) : '', name = R.familyName(R.hostFamily(host)), maker = R.data.makerNames[R.hostFamily(host)[0]];
     if (!kin) return '';
-    if (kin === 'same') return `<br><span data-kin="same" style="color:#15803d;">✓ Related to the graphics card of this PC (${esc(name)}): what it can do and the pictures it draws are the same, only the speed differs.</span>`;
-    return `<br><span data-kin="${kin}" style="color:#b45309;">⚠ ${kin === 'maker' ? `Another generation than the graphics card of this PC (${esc(name)}).` : `Another maker than the graphics card of this PC, which is from ${esc(maker)} (${esc(name)}).`} Only the name changes. A website that knows the cards well can see that name and pictures do not belong together.</span>`;
+    if (kin === 'same') return `<br><span data-kin="same" style="color: var(--success);">✓ Related to the graphics card of this PC (${esc(name)}): what it can do and the pictures it draws are the same, only the speed differs.</span>`;
+    return `<br><span data-kin="${kin}" style="color: var(--warning);">⚠ ${kin === 'maker' ? `Another generation than the graphics card of this PC (${esc(name)}).` : `Another maker than the graphics card of this PC, which is from ${esc(maker)} (${esc(name)}).`} Only the name changes. A website that knows the cards well can see that name and pictures do not belong together.</span>`;
   }
 
   function gcCoherenceHtml(prof) {
@@ -2388,9 +3246,9 @@
     const list = R.issues(prof, host).filter(i => i[0].indexOf('soft:beyond-') !== 0);
     const hard = list.filter(i => i[0].indexOf('soft:') !== 0), soft = list.filter(i => i[0].indexOf('soft:') === 0);
     const line = `${g ? g.name : 'unknown GPU'} · ${prof.hardware.cpuCores} threads · ${prof.hardware.memoryGb} GB (the browser reports ${R.deviceMemory(prof.hardware.memoryGb)} GB) · ${prof.resolution.width} × ${prof.resolution.height} · ${prof.os}`;
-    if (hard.length) return `<span style="color:#b91c1c;">✗ Not one believable machine: ${esc(hard.map(i => i[1]).join('; '))}</span>`;
-    if (soft.length) return `<span style="color:#b45309;">⚠ ${esc(line)} — ${esc(soft.map(i => i[1]).join('; '))}</span>${gcKinshipHtml(g)}`;
-    return `<span style="color:#15803d;">✓ One consistent machine: ${esc(line)}</span>${gcKinshipHtml(g)}`;
+    if (hard.length) return `<span style="color: var(--danger);">✗ Not one believable machine: ${esc(hard.map(i => i[1]).join('; '))}</span>`;
+    if (soft.length) return `<span style="color: var(--warning);">⚠ ${esc(line)} — ${esc(soft.map(i => i[1]).join('; '))}</span>${gcKinshipHtml(g)}`;
+    return `<span style="color: var(--success);">✓ One consistent machine: ${esc(line)}</span>${gcKinshipHtml(g)}`;
   }
 
   // the hardware part of the open editor, read back from its controls
@@ -2520,11 +3378,11 @@
     const beyondInit = gcBeyondRender === true;
 
     return `
-      <div style="position: fixed; inset: 0; z-index: 100; background: rgba(15,27,51,0.55); backdrop-filter: blur(3px); display: flex; align-items: center; justify-content: center; padding: 20px;">
+      <div style="position: fixed; inset: 0; z-index: 100; background: rgba(var(--shade), 0.55); backdrop-filter: blur(3px); display: flex; align-items: center; justify-content: center; padding: 20px;">
         <div class="glass-panel" style="width: 100%; max-width: 850px; max-height: 92vh; display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--border-highlight);">
           
           <!-- Header -->
-          <div style="padding: 18px 24px; border-bottom: 1px solid var(--border-color); display: flex; justify-content: space-between; align-items: center; background: #ffffff;">
+          <div style="padding: 18px 24px; border-bottom: 1px solid var(--border-color); display: flex; justify-content: space-between; align-items: center; background: var(--surface);">
             <div style="display: flex; align-items: center; gap: 10px;">
               <img src="assets/logo_emblem.png" style="width: 24px; height: 24px; border-radius: 4px;" alt="GhostCore Emblem">
               <h3 style="font-size: 1.15rem; font-weight: 700; color: var(--text-strong);">${p.isNew ? 'New profile' : `Edit profile: ${esc(p.name)}`}</h3>
@@ -2547,11 +3405,11 @@
             <label class="gc-ask-field" for="gc-editor-template">Start from a template<select id="gc-editor-template" class="select-field">${gcTemplateOptions(state.editorTemplate, 'No template: a random PC')}</select>
               ${gcTemplate(state.editorTemplate) ? `<span style="font-size: 0.76rem;">${esc(gcTemplateWords(gcTemplate(state.editorTemplate)))}</span>` : ''}</label>` : ''}
             <!-- Advanced: claims this PC cannot really have -->
-            <div style="background: rgba(180,83,9,0.06); border: 1px solid rgba(180,83,9,0.3); padding: 14px 16px; border-radius: 8px; display: flex; flex-direction: column; gap: 8px;">
+            <div style="background: rgba(var(--amber), 0.06); border: 1px solid rgba(var(--amber), 0.3); padding: 14px 16px; border-radius: 8px; display: flex; flex-direction: column; gap: 8px;">
               <label style="display: flex; align-items: flex-start; gap: 10px; cursor: pointer;">
                 <input type="checkbox" id="modal-beyond" ${beyondInit ? 'checked' : ''} style="margin-top: 3px;">
                 <span>
-                  <span style="font-size: 0.85rem; font-weight: 700; color: #b45309;">⚙ Advanced: allow choices this PC cannot really have</span><br>
+                  <span style="font-size: 0.85rem; font-weight: 700; color: var(--warning);">⚙ Advanced: allow choices this PC cannot really have</span><br>
                   <span style="font-size: 0.76rem; color: var(--text-muted);">Off by default. Unlocks every graphics card, thread count, memory size and screen, also more than this PC has${gcRawHost() && gcRawHost().threads ? ` (${gcRawHost().threads} threads, ${gcRawHost().deviceMemory} GB)` : ''}. Only for this profile. Nothing is harmed on your PC, but a website can catch these:</span>
                 </span>
               </label>
@@ -2565,15 +3423,15 @@
             </div>
 
             <!-- Quick Preset Picker -->
-            <div style="background: rgba(29,78,216,0.06); border: 1px solid rgba(29,78,216,0.2); padding: 14px 18px; border-radius: 8px; display: flex; flex-direction: column; gap: 6px;">
+            <div style="background: rgba(var(--blue), 0.06); border: 1px solid rgba(var(--blue), 0.2); padding: 14px 18px; border-radius: 8px; display: flex; flex-direction: column; gap: 6px;">
               <label id="modal-preset-label" style="font-size: 0.82rem; font-weight: 700; color: var(--primary);">${esc(gcPresetLabel(beyondInit ? 'selectable' : 'possible on this PC'))}</label>
-              <select id="modal-device-preset" class="select-field" style="background: #f4f6fa; border-color: var(--primary);">
+              <select id="modal-device-preset" class="select-field" style="background: var(--surface-sunk); border-color: var(--primary);">
                 <option value="custom">-- Choose a machine (fills GPU, CPU threads, RAM, screen and system together) --</option>
                 ${gcPresetOptionsHtml()}
               </select>
               <span style="font-size: 0.75rem; color: var(--text-muted);">Every choice below is limited to what the chosen graphics card really comes with and to what this PC can honestly claim. Greyed-out entries say why.</span>
               <span id="modal-host-line" style="font-size: 0.72rem; color: var(--text-dim);">${esc(gcHostLine())}</span>
-              ${repairNotes.length ? `<div id="modal-repair-notes" style="font-size: 0.74rem; color: #b45309; background: rgba(180,83,9,0.08); border: 1px solid rgba(180,83,9,0.3); border-radius: 6px; padding: 6px 10px;">Corrected when this profile was opened (saved with the profile): ${esc(repairNotes.join('; '))}.</div>` : ''}
+              ${repairNotes.length ? `<div id="modal-repair-notes" style="font-size: 0.74rem; color: var(--warning); background: rgba(var(--amber), 0.08); border: 1px solid rgba(var(--amber), 0.3); border-radius: 6px; padding: 6px 10px;">Corrected when this profile was opened (saved with the profile): ${esc(repairNotes.join('; '))}.</div>` : ''}
             </div>
 
             <!-- Profile Name & OS -->
@@ -2606,6 +3464,7 @@
               <input type="checkbox" id="modal-keep-cache" ${p.keepCache === false ? '' : 'checked'}>
               <span><strong>Keep the browser cache between starts</strong><br>Pages load faster and use less paid traffic, as in an ordinary Chrome (at most 256 MB). Off: pictures and scripts are deleted at every start. Cookies and logins stay either way.</span>
             </label>
+            ${gcSaverBoxes(p.saver, k => `id="modal-saver-${k}"`)}
             <label class="gc-switch">
               <input type="checkbox" id="modal-automation" ${p.automationPort === true ? 'checked' : ''}>
               <span><strong>Automation port, for scripts (Playwright, Puppeteer)</strong><br>Only for a profile that a program is to drive. While it is open, every program on this PC can read its cookies and use its logins through that port. Off: only GhostCore can talk to the browser, over a private line.</span>
@@ -2637,7 +3496,7 @@
             </div>
 
             <!-- GPU: one choice; vendor and renderer string follow from it -->
-            <div style="background: rgba(15,27,51,0.04); border: 1px solid var(--border-color); padding: 16px; border-radius: 8px; display: flex; flex-direction: column; gap: 12px;">
+            <div style="background: rgba(var(--ink), 0.04); border: 1px solid var(--border-color); padding: 16px; border-radius: 8px; display: flex; flex-direction: column; gap: 12px;">
               <h4 style="font-size: 0.85rem; font-weight: 700; color: var(--primary); margin: 0;">🎮 Graphics card (WebGL / WebGPU)</h4>
               <select id="modal-gpu" class="select-field">${gcGpuOptionsHtml(gpu0 ? gpu0.key : '')}</select>
               <div style="display: grid; grid-template-columns: 1fr 2fr; gap: 14px;">
@@ -2654,7 +3513,7 @@
             </div>
 
             <!-- User-Agent (derived) -->
-            <div style="background: rgba(15,27,51,0.04); border: 1px solid var(--border-color); padding: 16px; border-radius: 8px; display: flex; flex-direction: column; gap: 10px;">
+            <div style="background: rgba(var(--ink), 0.04); border: 1px solid var(--border-color); padding: 16px; border-radius: 8px; display: flex; flex-direction: column; gap: 10px;">
               <label style="font-size: 0.8rem; font-weight: 700; color: var(--primary);">🌐 User-Agent (Chrome ${esc(window.detectedMajorVersion || '153')}, the installed browser; read-only)</label>
               <input type="text" id="modal-ua" class="input-field" readonly value="${esc(gcUserAgent())}">
             </div>
@@ -2662,17 +3521,17 @@
             </div>
             <div class="gc-step" data-step="network" role="tabpanel" style="display: flex; flex-direction: column; gap: 20px;" ${state.editStep === 'network' ? '' : 'hidden'}>
             <!-- Proxy Settings Section -->
-            <div style="background: rgba(15,27,51,0.04); border: 1px solid var(--border-color); padding: 16px; border-radius: 8px; display: flex; flex-direction: column; gap: 14px;">
+            <div style="background: rgba(var(--ink), 0.04); border: 1px solid var(--border-color); padding: 16px; border-radius: 8px; display: flex; flex-direction: column; gap: 14px;">
               <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
                 <h4 style="font-size: 0.88rem; font-weight: 700; color: var(--primary); margin: 0;">🌐 Network Proxy & Authentication</h4>
                 <div style="display: flex; gap: 8px;">
-                  <button type="button" id="btn-auto-match-proxy" title="Picks the first saved proxy that answered its last test" class="btn-secondary" style="padding: 5px 12px; font-size: 0.78rem; background: rgba(109,40,217,0.15); border-color: #6d28d9; color: #1d4ed8; font-weight: 700;">⚡ Use first working proxy</button>
-                  <button type="button" id="btn-test-modal-proxy" class="btn-secondary" style="padding: 5px 12px; font-size: 0.78rem; background: rgba(29,78,216,0.1); border-color: var(--primary); color: var(--primary);">⚡ Test Proxy Connection</button>
+                  <button type="button" id="btn-auto-match-proxy" title="Picks the first saved proxy that answered its last test" class="btn-secondary" style="padding: 5px 12px; font-size: 0.78rem; background: rgba(var(--violet), 0.15); border-color: var(--accent-purple); color: var(--text-strong); font-weight: 700;">⚡ Use first working proxy</button>
+                  <button type="button" id="btn-test-modal-proxy" class="btn-secondary" style="padding: 5px 12px; font-size: 0.78rem; background: rgba(var(--blue), 0.1); border-color: var(--primary); color: var(--primary);">⚡ Test Proxy Connection</button>
                 </div>
               </div>
 
               <!-- Quick Choose Proxy from Pool Dropdown -->
-              <div style="background: rgba(29,78,216,0.05); border: 1px solid rgba(29,78,216,0.2); padding: 10px 14px; border-radius: 6px; display: flex; flex-direction: column; gap: 4px;">
+              <div style="background: rgba(var(--blue), 0.05); border: 1px solid rgba(var(--blue), 0.2); padding: 10px 14px; border-radius: 6px; display: flex; flex-direction: column; gap: 4px;">
                 <label style="font-size: 0.78rem; font-weight: 700; color: var(--primary);">⚡ Select Proxy From Saved Proxy Pool</label>
                 <select id="modal-quick-proxy-select" class="select-field" style="font-size: 0.85rem; height: 40px; padding: 6px 12px;">
                   <option value="direct">-- Choose Saved Proxy from Pool (Auto-fills inputs below) --</option>
@@ -2705,14 +3564,14 @@
                 </div>
               </div>
 
-              <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; background: rgba(15,27,51,0.03); padding: 12px; border-radius: 6px; border: 1px dashed rgba(15,27,51,0.16);">
+              <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; background: rgba(var(--ink), 0.03); padding: 12px; border-radius: 6px; border: 1px dashed rgba(var(--ink), 0.16);">
                 <div>
                   <label style="font-size: 0.78rem; color: var(--text-muted); display: block; margin-bottom: 4px;">Username (Auth)</label>
                   <input type="text" id="modal-proxy-user" class="input-field" placeholder="User" value="${esc(p.proxy && p.proxy.username ? p.proxy.username : '')}">
                 </div>
                 <div>
-                  <label style="font-size: 0.78rem; color: var(--text-muted); display: block; margin-bottom: 4px;">Password (Auth)</label>
-                  <input type="password" id="modal-proxy-pass" class="input-field" placeholder="Password" value="${esc(p.proxy && p.proxy.password ? p.proxy.password : '')}">
+                  <span style="display: flex; justify-content: space-between; margin-bottom: 4px;"><label for="modal-proxy-pass" style="font-size: 0.78rem; color: var(--text-muted);">Password (Auth)</label><button type="button" class="gc-link gc-link-small" data-shows="modal-proxy-pass" ${p.proxy && p.proxy.password ? '' : 'hidden'}>Show</button></span>
+                  ${(word => `<input type="password" id="modal-proxy-pass" class="input-field" autocomplete="off" placeholder="${gcPasswordHint(word)}" ${gcIsKept(word) ? `data-kept="${esc(word)}"` : `value="${esc(word)}"`}>`)((p.proxy && p.proxy.password) || '')}
                 </div>
                 <div>
                   <label style="font-size: 0.78rem; color: var(--text-muted); display: block; margin-bottom: 4px;">WebRTC</label>
@@ -2724,6 +3583,10 @@
                   </select>
                 </div>
                 <div style="grid-column: 1 / -1; font-size: 0.72rem; color: var(--text-dim); line-height: 1.4;"><strong style="color: var(--text-muted);">WebRTC:</strong> <em>Engine default</em> is what the browser does on its own (the portable engine gathers no ICE candidates, so web calls such as Meet or Discord may not connect). <em>Public IP only</em> lets a direct profile use WebRTC through its public address (web calls can connect) and does not show this PC's local address; a normal Chrome would show a hidden .local name there, which this engine cannot do. With a proxy, UDP that would skip the proxy is always blocked, whatever is chosen.</div>
+                <label class="gc-switch" id="modal-tls-row" style="grid-column: 1 / -1;" ${String((p.proxy || {}).type || '').toUpperCase() === 'HTTPS' ? '' : 'hidden'}>
+                  <input type="checkbox" id="modal-tls-only" ${(p.proxy || {}).tlsOnly === true ? 'checked' : ''}>
+                  <span><strong>Encrypted only</strong><br>Many proxies that are sold as HTTPS are plain HTTP ones, and your login then travels unencrypted. With this GhostCore uses the proxy encrypted or not at all.</span>
+                </label>
                 <label class="gc-switch" id="modal-private-row" style="grid-column: 1 / -1;" ${gcIsLocalAddress((p.proxy || {}).ip) ? '' : 'hidden'}>
                   <input type="checkbox" id="modal-private-network" ${(p.proxy || {}).privateNetwork === true ? 'checked' : ''}>
                   <span><strong>Pages may open private addresses</strong><br>This proxy runs on this PC or in your own network. Through it a website could reach your router and other devices, so GhostCore refuses addresses like 192.168.x.x and localhost. Tick this only if the proxy leads into a network you want to use, for example a tunnel to your office.</span>
@@ -2733,10 +3596,10 @@
             </div>
 
             <!-- Advanced Geolocation & Language Alignment (Feature 5) -->
-            <div style="background: rgba(15,27,51,0.04); border: 1px solid var(--border-color); padding: 16px; border-radius: 8px; display: flex; flex-direction: column; gap: 12px;">
+            <div style="background: rgba(var(--ink), 0.04); border: 1px solid var(--border-color); padding: 16px; border-radius: 8px; display: flex; flex-direction: column; gap: 12px;">
               <div style="display: flex; justify-content: space-between; align-items: center;">
                 <h4 style="font-size: 0.88rem; font-weight: 700; color: var(--primary); margin: 0;">📍 Location and language</h4>
-                <label style="display: flex; align-items: center; gap: 6px; font-size: 0.8rem; color: #2563eb; cursor: pointer;">
+                <label style="display: flex; align-items: center; gap: 6px; font-size: 0.8rem; color: var(--primary); cursor: pointer;">
                   <input type="checkbox" id="modal-auto-match-geo" ${(!p.proxy || p.proxy.autoGeo !== false) ? 'checked' : ''} style="accent-color: var(--primary);">
                   Match to the proxy automatically
                 </label>
@@ -2756,22 +3619,22 @@
                 </div>
               </div>
               <div id="modal-geo-hint" aria-live="polite" style="font-size: 0.74rem; line-height: 1.45; color: var(--text-muted);"></div>
-              <div id="modal-geo-error" role="alert" style="display: none; font-size: 0.78rem; font-weight: 600; color: #b91c1c;"></div>
+              <div id="modal-geo-error" role="alert" style="display: none; font-size: 0.78rem; font-weight: 600; color: var(--danger);"></div>
             </div>
 
             </div>
             <div class="gc-step" data-step="extras" role="tabpanel" style="display: flex; flex-direction: column; gap: 20px;" ${state.editStep === 'extras' ? '' : 'hidden'}>
             <!-- Custom Extensions Loader (Feature 4) -->
-            <div style="background: rgba(15,27,51,0.04); border: 1px solid var(--border-color); padding: 16px; border-radius: 8px; display: flex; flex-direction: column; gap: 12px;">
+            <div style="background: rgba(var(--ink), 0.04); border: 1px solid var(--border-color); padding: 16px; border-radius: 8px; display: flex; flex-direction: column; gap: 12px;">
               <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
                 <h4 style="font-size: 0.88rem; font-weight: 700; color: var(--primary); margin: 0;">🧩 Extensions</h4>
               </div>
               <p style="font-size: 0.75rem; color: var(--text-muted); margin: 0; line-height: 1.4;">
-                These extensions are loaded every time the profile starts: an unpacked folder, a <code>.crx</code> or a <code>.zip</code>. You can also open <code>chrome://extensions</code> in the running browser and choose <strong>Load unpacked</strong>.
+                What is ticked here is loaded every time the profile starts. To add one, paste the address of its page in the Chrome Web Store, or the path of a folder, a <code>.crx</code> or a <code>.zip</code>. You see what it may do before it is added.
               </p>
               <div style="display: flex; gap: 8px;">
-                <input type="text" id="modal-new-ext-path" class="input-field" placeholder="Folder, .crx or .zip, e.g. C:\Users\Username\Downloads\MyExtension" style="flex: 1;">
-                <button type="button" id="btn-add-custom-ext" class="btn-secondary" style="padding: 6px 14px; font-size: 0.8rem; background: rgba(29,78,216,0.1); border-color: var(--primary); color: var(--primary); white-space: nowrap;">➕ Add Extension</button>
+                <input type="text" id="modal-new-ext-path" class="input-field" placeholder="https://chromewebstore.google.com/detail/… or a path" aria-label="Link to the Chrome Web Store, or a path on this PC" style="flex: 1;">
+                <button type="button" id="btn-add-custom-ext" class="btn-secondary" style="padding: 6px 14px; font-size: 0.8rem; background: rgba(var(--blue), 0.1); border-color: var(--primary); color: var(--primary); white-space: nowrap;">➕ Add Extension</button>
               </div>
               <div id="modal-custom-exts-list" style="display: flex; flex-direction: column; gap: 6px;">
                 ${gcExtensionRows(p.customExtensions || [])}
@@ -2779,10 +3642,10 @@
             </div>
 
             <!-- Hardware Spoofing Active Summary (Feature 6) -->
-            <div style="display: flex; gap: 12px; flex-wrap: wrap; background: rgba(29,78,216,0.03); border: 1px solid rgba(29,78,216,0.15); padding: 12px 16px; border-radius: 8px;">
+            <div style="display: flex; gap: 12px; flex-wrap: wrap; background: rgba(var(--blue), 0.03); border: 1px solid rgba(var(--blue), 0.15); padding: 12px 16px; border-radius: 8px;">
               <span style="font-size: 0.78rem; color: var(--primary); font-weight: 600;">🎙️ Microphone, speakers, webcam: <strong>this PC's own (not changed)</strong></span>
-              <span style="font-size: 0.78rem; color: #2563eb; font-weight: 600; display: flex; align-items: center; gap: 6px;"><img src="assets/logo_emblem.png" style="width: 14px; height: 14px; border-radius: 2px;" alt="GhostCore Emblem"> Graphics card name: <strong>the one you chose; its limits stay this PC's</strong></span>
-              <span style="font-size: 0.78rem; color: #6d28d9; font-weight: 600;">🎨 Canvas 2D & WebAudio Noise: <strong>Per-Profile Unique</strong></span>
+              <span style="font-size: 0.78rem; color: var(--primary); font-weight: 600; display: flex; align-items: center; gap: 6px;"><img src="assets/logo_emblem.png" style="width: 14px; height: 14px; border-radius: 2px;" alt="GhostCore Emblem"> Graphics card name: <strong>the one you chose; its limits stay this PC's</strong></span>
+              <span style="font-size: 0.78rem; color: var(--accent-purple); font-weight: 600;">🎨 Canvas 2D & WebAudio Noise: <strong>Per-Profile Unique</strong></span>
             </div>
 
             </div>
@@ -2790,10 +3653,10 @@
 
           <div id="modal-error" class="gc-modal-error" role="alert" hidden></div>
           <!-- Footer -->
-          <div style="padding: 16px 24px; border-top: 1px solid var(--border-color); display: flex; justify-content: space-between; align-items: center; background: rgba(15,27,51,0.04);">
+          <div style="padding: 16px 24px; border-top: 1px solid var(--border-color); display: flex; justify-content: space-between; align-items: center; background: rgba(var(--ink), 0.04);">
             <div style="display: flex; gap: 10px; align-items: center;">
-              ${!p.isNew ? `<button class="btn-secondary" id="clone-modal-btn" style="padding: 8px 16px; font-size: 0.85rem; background: rgba(109,40,217,0.15); border-color: var(--secondary); color: #6d28d9; font-weight: 600;">👯 Clone Profile (Specs Only)</button>` : ''}
-              <button type="button" class="btn-secondary" id="btn-modal-randomize-footer" style="padding: 8px 16px; font-size: 0.85rem; background: rgba(109,40,217,0.25); border-color: #6d28d9; color: #1d4ed8; font-weight: 700; display: flex; align-items: center; gap: 6px;">
+              ${!p.isNew ? `<button class="btn-secondary" id="clone-modal-btn" style="padding: 8px 16px; font-size: 0.85rem; background: rgba(var(--violet), 0.15); border-color: var(--secondary); color: var(--accent-purple); font-weight: 600;">👯 Clone Profile (Specs Only)</button>` : ''}
+              <button type="button" class="btn-secondary" id="btn-modal-randomize-footer" style="padding: 8px 16px; font-size: 0.85rem; background: rgba(var(--violet), 0.25); border-color: var(--accent-purple); color: var(--text-strong); font-weight: 700; display: flex; align-items: center; gap: 6px;">
                 🎲 Randomize Fingerprint
               </button>
             </div>
@@ -2831,14 +3694,15 @@
       ['Location', place, ''],
       ['WebRTC', gcWebrtcInfo(p).label, ''],
       ['Canvas and audio', 'a small noise that is this profile\'s own and stays the same', ''],
-      ['Extensions', (p.customExtensions || []).length ? p.customExtensions.join(', ') : 'none added', ''],
+      ['Extensions', (p.customExtensions || []).length ? p.customExtensions.map(gcExtensionName).join(', ') : 'none added', ''],
       ['Browser cache', p.keepCache === false ? 'emptied at every start' : 'kept between starts (at most 256 MB)', ''],
+      ...(gcSaverWords(p.saver) ? [['Leaves out', gcSaverWords(p.saver), 'to save paid traffic; a website can notice']] : []),
       ...(p.throwAway === true ? [['When it is closed', 'everything about it is erased', 'a throw-away profile']] : []),
       ['Automation port', p.automationPort === true ? 'open while the profile runs' : 'closed', p.automationPort === true ? 'every program on this PC can use it, cookies included' : 'only GhostCore can talk to this browser']
     ];
     return `
-      <div style="position: fixed; inset: 0; z-index: 200; background: rgba(15,27,51,0.55); backdrop-filter: blur(3px); display: flex; align-items: center; justify-content: center; padding: 20px;">
-        <div class="glass-panel" style="width: 100%; max-width: 860px; max-height: 92vh; overflow: auto; padding: 24px; background: #fff;">
+      <div style="position: fixed; inset: 0; z-index: 200; background: rgba(var(--shade), 0.55); backdrop-filter: blur(3px); display: flex; align-items: center; justify-content: center; padding: 20px;">
+        <div class="glass-panel" style="width: 100%; max-width: 860px; max-height: 92vh; overflow: auto; padding: 24px; background: var(--surface);">
           <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 14px;">
             <h3 style="font-size: 1.15rem; font-weight: 700; color: var(--text-strong);">Summary: ${esc(p.name)}</h3>
             <button id="close-sandbox" aria-label="Close the summary" class="btn-secondary">Close</button>
@@ -2981,7 +3845,7 @@
     const prof = state.cliExportProfile, cli = state.cli;
     if (!prof) return '';
     return `
-      <div style="position: fixed; inset: 0; z-index: 250; background: rgba(15,27,51,0.55); backdrop-filter: blur(3px); display: flex; align-items: center; justify-content: center; padding: 20px;">
+      <div style="position: fixed; inset: 0; z-index: 250; background: rgba(var(--shade), 0.55); backdrop-filter: blur(3px); display: flex; align-items: center; justify-content: center; padding: 20px;">
         <div class="glass-panel" style="width: 100%; max-width: 860px; max-height: 92vh; overflow: auto; padding: 24px; display: flex; flex-direction: column; gap: 16px;">
           <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border-color); padding-bottom: 12px;">
             <div>
@@ -2996,7 +3860,7 @@
             <button id="tab-cli-ps" class="btn-secondary" style="padding: 5px 14px; font-size: 0.78rem;">PowerShell</button>
           </div>
           <textarea id="cli-cmd-textarea" readonly rows="6" aria-label="Start command"
-            style="background: #f4f6fa; border: 1px solid var(--border-color); padding: 14px; border-radius: 8px; font-family: var(--font-mono); font-size: 0.8rem; color: #2563eb; resize: vertical; width: 100%; line-height: 1.45;">${esc(cli.cmd)}</textarea>
+            style="background: var(--surface-sunk); border: 1px solid var(--border-color); padding: 14px; border-radius: 8px; font-family: var(--font-mono); font-size: 0.8rem; color: var(--primary); resize: vertical; width: 100%; line-height: 1.45;">${esc(cli.cmd)}</textarea>
           ${(cli.notes || []).length ? `<ul class="gc-notes">${cli.notes.map(n => `<li>${esc(n)}</li>`).join('')}</ul>` : ''}
           <div style="display: flex; justify-content: flex-end; gap: 10px; flex-wrap: wrap;">
             <button class="btn-secondary" id="download-cli-bat-btn">Download as .bat file</button>
@@ -3007,76 +3871,55 @@
     `;
   }
 
+  const GC_COOKIE_MODES = {
+    merge: ['Add them', 'One with the same name is replaced, everything else stays.'],
+    sites: ['Replace the cookies of these websites', 'For a login from another browser: the older cookies of the websites in the file go, other websites stay as they are.'],
+    all: ['Replace all cookies of the profile', 'Every other website is logged out.']
+  };
   function renderCookieModal() {
     const p = state.profiles.find(item => item.id === state.cookieModalProfileId);
     if (!p) return '';
-
-    const count = (p.storage && p.storage.cookiesCount) || 0;
     return `
-      <div style="position: fixed; inset: 0; z-index: 250; background: rgba(15,27,51,0.55); backdrop-filter: blur(3px); display: flex; align-items: center; justify-content: center; padding: 20px;">
-        <div class="glass-panel" style="width: 100%; max-width: 740px; padding: 24px; display: flex; flex-direction: column; gap: 16px; border: 1px solid var(--border-highlight); box-shadow: 0 10px 40px rgba(15,27,51,0.22);">
-          
-          <!-- Header with Profile Name & Unique ID -->
-          <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border-color); padding-bottom: 14px;">
-            <div style="display: flex; align-items: center; gap: 10px;">
-              <span style="font-size: 1.4rem;">🍪</span>
-              <div>
-                <h3 style="font-size: 1.15rem; font-weight: 700; color: var(--text-strong); margin: 0;">Cookie & Session Manager</h3>
-                <div style="display: flex; align-items: center; gap: 8px; margin-top: 3px; flex-wrap: wrap;">
-                  <strong style="color: var(--text-strong); font-size: 0.82rem;">${esc(p.name)}</strong>
-                  <span style="font-family: var(--font-mono); font-size: 0.72rem; color: var(--primary); background: rgba(29,78,216,0.08); border: 1px solid rgba(29,78,216,0.25); padding: 1px 6px; border-radius: 4px; user-select: all;" title="Unique Profile ID">🆔 ${esc(p.id)}</span>
-                  <span style="font-size: 0.76rem; color: var(--text-muted);">— <strong id="cookie-count" style="color: var(--success);">${esc(count)} Cookies Stored</strong></span>
-                </div>
+      <div style="position: fixed; inset: 0; z-index: 250; background: rgba(var(--shade), 0.55); backdrop-filter: blur(3px); display: flex; align-items: center; justify-content: center; padding: 20px;">
+        <div class="glass-panel gc-cookies">
+          <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 12px;">
+            <div style="min-width: 0;">
+              <h3>Cookies of "${esc(p.name)}"</h3>
+              <p id="cookie-count" class="gc-ask-hint" style="margin: 4px 0 0;">Looking…</p>
+            </div>
+            <button id="close-cookie-modal" class="btn-secondary">Close</button>
+          </div>
+          <div class="gc-cookie-parts">
+            <section aria-label="Websites with cookies">
+              <h4>Websites</h4>
+              <input type="search" id="cookie-site-search" class="input-field" placeholder="Search a website" aria-label="Search a website" autocomplete="off" spellcheck="false">
+              <div id="cookie-sites" class="gc-ask-list"></div>
+              <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+                <button id="btn-export-cookies" class="btn-secondary">Export all</button>
+                <button id="btn-clear-cookies" class="btn-danger">Delete all…</button>
               </div>
-            </div>
-            <button id="close-cookie-modal" style="background: none; border: none; color: var(--text-muted); cursor: pointer; font-size: 1.3rem;">✕</button>
-          </div>
-
-          <!-- Drag & Drop Zone / Local File Picker -->
-          <div id="cookie-dropzone" role="button" tabindex="0" aria-label="Choose a cookie file" style="border: 2px dashed rgba(29,78,216,0.35); border-radius: 10px; padding: 18px; text-align: center; background: rgba(29,78,216,0.03); cursor: pointer; transition: all 0.2s ease;">
-            <div style="font-size: 1.6rem; margin-bottom: 4px;">📁</div>
-            <div style="font-size: 0.88rem; font-weight: 700; color: var(--text-strong);">
-              Drag & Drop cookie file here, or <span style="color: var(--primary); text-decoration: underline;">Choose Local File</span>
-            </div>
-            <div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 3px;">
-              Supports <strong>.json</strong> (JSON array) and <strong>.txt</strong> (Netscape / EditThisCookie format)
-            </div>
-            <div id="cookie-file-badge" style="display: none; margin-top: 8px; font-family: var(--font-mono); font-size: 0.78rem; color: var(--success); background: rgba(21,128,61,0.15); border: 1px solid rgba(21,128,61,0.3); padding: 3px 10px; border-radius: 6px;"></div>
-            <input type="file" id="cookie-file-input" accept=".json,.txt" style="display: none;">
-          </div>
-
-          <!-- Textarea Section with Paste Button -->
-          <div>
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-              <label style="font-size: 0.8rem; color: var(--text-muted);">Or paste cookie contents directly below:</label>
+              <p class="gc-ask-hint">Tick websites to export or delete only theirs.</p>
+            </section>
+            <section aria-label="Import cookies">
+              <h4>Import</h4>
+              <div id="cookie-dropzone" role="button" tabindex="0" aria-label="Choose a cookie file">
+                <strong>Drop a file here, or <u>choose one</u></strong>
+                <span>JSON (Cookie-Editor, EditThisCookie, Playwright) or cookies.txt</span>
+                <div id="cookie-file-badge" style="display: none;"></div>
+                <input type="file" id="cookie-file-input" accept=".json,.txt" style="display: none;">
+              </div>
+              <textarea id="cookie-import-area" rows="4" class="input-field" aria-label="Or paste the cookies" style="font-family: var(--font-mono); font-size: 0.8rem; resize: vertical;" placeholder='... or paste them: [{"domain": ".example.com", "name": "session_id", "value": "xyz123"}]'></textarea>
               <div style="display: flex; gap: 6px;">
-                <button type="button" id="btn-paste-clipboard-cookies" class="btn-secondary" style="padding: 3px 10px; font-size: 0.75rem; display: flex; align-items: center; gap: 4px;">
-                  📋 Paste from Clipboard
-                </button>
-                <button type="button" id="btn-clear-cookie-textarea" class="btn-secondary" style="padding: 3px 10px; font-size: 0.75rem; color: #b91c1c;">
-                  ✕ Clear
-                </button>
+                <button type="button" id="btn-paste-clipboard-cookies" class="btn-secondary" style="padding: 5px 12px; font-size: 0.78rem;">Paste</button>
+                <button type="button" id="btn-clear-cookie-textarea" class="btn-secondary" style="padding: 5px 12px; font-size: 0.78rem;">Empty the box</button>
               </div>
-            </div>
-            <textarea id="cookie-import-area" rows="5" class="input-field" style="font-family: var(--font-mono); font-size: 0.8rem; width: 100%; resize: vertical;" placeholder='[&#10;  {"domain": ".example.com", "name": "session_id", "value": "xyz123", "path": "/", "secure": true}&#10;]'></textarea>
+              <div role="radiogroup" aria-label="What happens to the cookies that are there" style="display: flex; flex-direction: column; gap: 8px;">
+                ${Object.keys(GC_COOKIE_MODES).map((m, i) => `<label class="gc-ask-check"><input type="radio" name="cookie-mode" value="${m}" ${i ? '' : 'checked'}> <span>${GC_COOKIE_MODES[m][0]}<br><span class="gc-ask-hint">${GC_COOKIE_MODES[m][1]}</span></span></label>`).join('')}
+              </div>
+              <button id="btn-import-cookies" class="btn-primary" style="align-self: flex-start;">Import</button>
+            </section>
           </div>
-
-          <div id="cookie-modal-msg" style="display: none; padding: 10px 14px; border-radius: 6px; font-size: 0.82rem; font-weight: 600;"></div>
-
-          <!-- Footer Actions -->
-          <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;">
-            <div style="display: flex; gap: 8px;">
-              <button id="btn-export-cookies" class="btn-secondary" style="padding: 8px 16px; font-size: 0.85rem; display: flex; align-items: center; gap: 6px;" title="Export cookies with profile name and ID">
-                📤 Export Cookies (JSON)
-              </button>
-              <button id="btn-clear-cookies" class="btn-danger" style="padding: 8px 16px; font-size: 0.85rem; display: flex; align-items: center; gap: 6px;">
-                🗑️ Clear All Cookies
-              </button>
-            </div>
-            <button id="btn-import-cookies" class="btn-primary" style="padding: 8px 24px; font-size: 0.85rem; font-weight: 700;">
-              📥 Inject & Save Cookies
-            </button>
-          </div>
+          <div id="cookie-modal-msg" role="status" style="display: none; padding: 10px 14px; border-radius: 6px; font-size: 0.85rem; font-weight: 600;"></div>
         </div>
       </div>
     `;
@@ -3085,7 +3928,7 @@
   function renderBulkCreateModal() {
     const fits = gcStrict() ? gcR().relatedPresets(gcHost())[0] : gcR().fittingPresets(gcHost());
     return `
-      <div style="position: fixed; inset: 0; z-index: 250; background: rgba(15,27,51,0.55); backdrop-filter: blur(3px); display: flex; align-items: center; justify-content: center; padding: 20px;">
+      <div style="position: fixed; inset: 0; z-index: 250; background: rgba(var(--shade), 0.55); backdrop-filter: blur(3px); display: flex; align-items: center; justify-content: center; padding: 20px;">
         <div class="glass-panel" style="width: 100%; max-width: 680px; padding: 24px; display: flex; flex-direction: column; gap: 18px; border: 1px solid var(--border-highlight);">
           <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border-color); padding-bottom: 14px;">
             <div style="display: flex; align-items: center; gap: 10px;">
@@ -3136,7 +3979,7 @@
             <textarea id="bulk-custom-proxies-area" rows="4" class="input-field" style="font-family: var(--font-mono); font-size: 0.8rem; width: 100%;" placeholder="192.168.1.1:8080:user:pass&#10;192.168.1.2:8080:user:pass"></textarea>
           </div>
 
-          <div style="background: rgba(29,78,216,0.05); border: 1px solid rgba(29,78,216,0.2); padding: 12px 16px; border-radius: 8px; font-size: 0.8rem; color: var(--text-muted);">
+          <div style="background: rgba(var(--blue), 0.05); border: 1px solid rgba(var(--blue), 0.2); padding: 12px 16px; border-radius: 8px; font-size: 0.8rem; color: var(--text-muted);">
             ℹ️ Every profile is a machine this PC can honestly claim to be (graphics card, threads, memory and screen fit together), with canvas and audio noise of its own.
             ${gcStrict() ? `${esc(gcFamilyText())} You can allow every card on the Settings page.` : 'Every graphics card that fits this PC is used, as you chose on the Settings page.'}
           </div>
@@ -3164,8 +4007,8 @@
     const isError = progress && progress.status === 'error';
 
     return `
-      <div style="position: fixed; inset: 0; z-index: 300; background: rgba(15,27,51,0.55); backdrop-filter: blur(3px); display: flex; align-items: center; justify-content: center; padding: 20px;">
-        <div class="glass-panel" style="width: 100%; max-width: 640px; padding: 26px; display: flex; flex-direction: column; gap: 18px; border: 1px solid var(--border-highlight); box-shadow: 0 10px 40px rgba(15,27,51,0.22);">
+      <div style="position: fixed; inset: 0; z-index: 300; background: rgba(var(--shade), 0.55); backdrop-filter: blur(3px); display: flex; align-items: center; justify-content: center; padding: 20px;">
+        <div class="glass-panel" style="width: 100%; max-width: 640px; padding: 26px; display: flex; flex-direction: column; gap: 18px; border: 1px solid var(--border-highlight); box-shadow: 0 10px 40px rgba(var(--shade), 0.22);">
           <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border-color); padding-bottom: 14px;">
             <div style="display: flex; align-items: center; gap: 10px;">
               <img src="assets/logo_emblem.png" style="width: 28px; height: 28px; border-radius: 4px;" alt="GhostCore Emblem">
@@ -3183,12 +4026,12 @@
             </label>
             <div style="display: flex; flex-direction: column; gap: 10px;">
               ${state.chromeAvailable ? `
-                <label style="display: flex; align-items: center; gap: 12px; padding: 12px 14px; background: rgba(21,128,61,0.06); border: 1px solid rgba(21,128,61,0.4); border-radius: 8px; cursor: ${isInstalling ? 'not-allowed' : 'pointer'};">
+                <label style="display: flex; align-items: center; gap: 12px; padding: 12px 14px; background: rgba(var(--green), 0.06); border: 1px solid rgba(var(--green), 0.4); border-radius: 8px; cursor: ${isInstalling ? 'not-allowed' : 'pointer'};">
                   <input type="radio" name="cr-version-choice" value="installed" ${isInstalling ? 'disabled' : ''} style="accent-color: var(--primary);">
                   <div style="flex: 1;">
                     <div style="font-weight: 700; font-size: 0.88rem; color: var(--text-strong); display: flex; align-items: center; gap: 8px;">
                       <span>Current Installed Engine: ${esc(window.detectedFullVersion || 'unknown version')}</span>
-                      <span class="badge" style="font-size: 0.65rem; background: rgba(21,128,61,0.2); color: #15803d; border: 1px solid rgba(21,128,61,0.5);">INSTALLED</span>
+                      <span class="badge" style="font-size: 0.65rem; background: rgba(var(--green), 0.2); color: var(--success); border: 1px solid rgba(var(--green), 0.5);">INSTALLED</span>
                     </div>
                     <div style="font-size: 0.72rem; color: var(--text-dim); margin-top: 2px;">
                       ${esc(state.chromePath || 'browser_core')}
@@ -3198,8 +4041,8 @@
               ` : ''}
 
               ${state.chromiumListFrom === 'built-in' && versions.length ? '<div class="gc-notes">GitHub could not be reached. This is the list that came with GhostCore; there may be newer versions.</div>' : ''}
-              ${loading ? '<div style="padding: 12px; color: var(--text-muted); font-size: 0.85rem; text-align: center;">Loading the list of versions…</div>' : listError ? `<div role="alert" style="padding: 12px; color: var(--danger); border: 1px solid rgba(185,28,28,0.3); border-radius: 8px; font-size: 0.85rem;">The list of versions could not be loaded: ${esc(listError)}</div>` : versions.length === 0 ? `<div style="padding: 12px; color: var(--warning); border: 1px solid rgba(180,83,9,0.3); background: rgba(180,83,9,0.05); border-radius: 8px; font-size: 0.85rem; text-align: center;">⚠️ No versions found${state.crAdvancedMode ? ' matching your query' : ''}.</div>` : versions.map((v, i) => `
-                <label style="display: flex; align-items: center; gap: 12px; padding: 12px 14px; background: rgba(15,27,51,0.03); border: 1px solid ${i === 0 && !state.crAdvancedMode ? 'rgba(29,78,216,0.4)' : 'var(--border-color)'}; border-radius: 8px; cursor: ${isInstalling ? 'not-allowed' : 'pointer'};">
+              ${loading ? '<div style="padding: 12px; color: var(--text-muted); font-size: 0.85rem; text-align: center;">Loading the list of versions…</div>' : listError ? `<div role="alert" style="padding: 12px; color: var(--danger); border: 1px solid rgba(var(--red), 0.3); border-radius: 8px; font-size: 0.85rem;">The list of versions could not be loaded: ${esc(listError)}</div>` : versions.length === 0 ? `<div style="padding: 12px; color: var(--warning); border: 1px solid rgba(var(--amber), 0.3); background: rgba(var(--amber), 0.05); border-radius: 8px; font-size: 0.85rem; text-align: center;">⚠️ No versions found${state.crAdvancedMode ? ' matching your query' : ''}.</div>` : versions.map((v, i) => `
+                <label style="display: flex; align-items: center; gap: 12px; padding: 12px 14px; background: rgba(var(--ink), 0.03); border: 1px solid ${i === 0 && !state.crAdvancedMode ? 'rgba(var(--blue), 0.4)' : 'var(--border-color)'}; border-radius: 8px; cursor: ${isInstalling ? 'not-allowed' : 'pointer'};">
                   <input type="radio" name="cr-version-choice" value="${esc(v.tag || v.version)}" ${i === 0 && !state.chromeAvailable && !state.crAdvancedMode ? 'checked' : ''} ${isInstalling ? 'disabled' : ''} style="accent-color: var(--primary);">
                   <div style="flex: 1;">
                     <div style="font-weight: 700; font-size: 0.88rem; color: var(--text-strong); display: flex; align-items: center; gap: 8px;">
@@ -3216,7 +4059,7 @@
               <div style="margin-top: 4px; font-size: 0.82rem; color: var(--text-muted); font-weight: 600;">Advanced Options</div>
 
               <!-- Option 4: Series -->
-              <label style="display: flex; align-items: center; gap: 12px; padding: 12px 14px; background: rgba(15,27,51,0.03); border: 1px solid var(--border-color); border-radius: 8px; cursor: pointer;">
+              <label style="display: flex; align-items: center; gap: 12px; padding: 12px 14px; background: rgba(var(--ink), 0.03); border: 1px solid var(--border-color); border-radius: 8px; cursor: pointer;">
                 <input type="radio" name="cr-version-choice" value="series-trigger" ${isInstalling ? 'disabled' : ''} ${state.crAdvancedMode === 'series' ? 'checked' : ''} style="accent-color: var(--primary);" id="radio-series-trigger">
                 <div style="flex: 1;">
                   <div style="font-weight: 700; font-size: 0.88rem; color: var(--text-strong);">Show all versions for a series</div>
@@ -3231,7 +4074,7 @@
               </div>
 
               <!-- Option 5: Specific -->
-              <label style="display: flex; align-items: center; gap: 12px; padding: 12px 14px; background: rgba(15,27,51,0.03); border: 1px solid var(--border-color); border-radius: 8px; cursor: pointer;">
+              <label style="display: flex; align-items: center; gap: 12px; padding: 12px 14px; background: rgba(var(--ink), 0.03); border: 1px solid var(--border-color); border-radius: 8px; cursor: pointer;">
                 <input type="radio" name="cr-version-choice" value="specific-trigger" ${isInstalling ? 'disabled' : ''} ${state.crAdvancedMode === 'specific' ? 'checked' : ''} style="accent-color: var(--primary);" id="radio-specific-trigger">
                 <div style="flex: 1;">
                   <div style="font-weight: 700; font-size: 0.88rem; color: var(--text-strong);">Enter a specific version string</div>
@@ -3246,15 +4089,15 @@
           </div>
 
           ${isInstalling ? `
-            <div style="background: rgba(29,78,216,0.06); border: 1px solid rgba(29,78,216,0.25); border-radius: 8px; padding: 16px;">
+            <div style="background: rgba(var(--blue), 0.06); border: 1px solid rgba(var(--blue), 0.25); border-radius: 8px; padding: 16px;">
               <div style="display: flex; justify-content: space-between; font-size: 0.8rem; margin-bottom: 8px;">
                 <span style="color: var(--primary); font-weight: 700;">
                   ${progress.status === 'downloading' ? '📥 Downloading Chromium Portable...' : (progress.status === 'extracting' ? '📦 Extracting Packages...' : '⚡ Initializing...')}
                 </span>
                 <span style="font-family: var(--font-mono); color: var(--text-strong);">${Number(progress.percent) || 0}%</span>
               </div>
-              <div style="width: 100%; height: 8px; background: #f4f6fa; border-radius: 4px; overflow: hidden;">
-                <div style="height: 100%; width: ${Number(progress.percent) || 0}%; background: linear-gradient(90deg, #1d4ed8 0%, #3b82f6 100%); transition: width 0.3s ease;"></div>
+              <div style="width: 100%; height: 8px; background: var(--surface-sunk); border-radius: 4px; overflow: hidden;">
+                <div style="height: 100%; width: ${Number(progress.percent) || 0}%; background: var(--fill); transition: width 0.3s ease;"></div>
               </div>
               ${progress.mb_total ? `
                 <div style="font-size: 0.72rem; color: var(--text-dim); margin-top: 6px; text-align: right; font-family: var(--font-mono);">
@@ -3265,14 +4108,14 @@
           ` : ''}
 
           ${isReady ? `
-            <div style="background: rgba(21,128,61,0.1); border: 1px solid rgba(21,128,61,0.4); border-radius: 8px; padding: 14px; display: flex; align-items: center; gap: 10px; color: #15803d; font-weight: 700; font-size: 0.85rem;">
+            <div style="background: rgba(var(--green), 0.1); border: 1px solid rgba(var(--green), 0.4); border-radius: 8px; padding: 14px; display: flex; align-items: center; gap: 10px; color: var(--success); font-weight: 700; font-size: 0.85rem;">
               <span>✓</span>
               <span>Portable Chromium installed and ready! You can now launch profiles.</span>
             </div>
           ` : ''}
 
           ${isError ? `
-            <div style="background: rgba(185,28,28,0.1); border: 1px solid rgba(185,28,28,0.4); border-radius: 8px; padding: 14px; color: #b91c1c; font-size: 0.82rem;">
+            <div style="background: rgba(var(--red), 0.1); border: 1px solid rgba(var(--red), 0.4); border-radius: 8px; padding: 14px; color: var(--danger); font-size: 0.82rem;">
               ✕ Installation failed: ${esc(progress.error || 'Unknown error')}
             </div>
           ` : ''}
@@ -3324,9 +4167,9 @@
     renderPopup();
   }
 
-  const gcExtensionRows = list => list.map((ext, idx) => `
+  const gcExtensionRows = list => gcExtensionTicks(list, ref => `class="gc-ext-use" data-ref="${esc(ref)}"`) + list.map((ext, idx) => gcExtensionOf(ext) ? '' : `
     <div class="gc-ext-row">
-      <span title="${esc(ext)}">📦 ${esc(ext)}</span>
+      <span title="${esc(ext)}">📦 ${esc(gcExtensionName(ext))}</span>
       <button type="button" class="btn-remove-ext" data-idx="${idx}" aria-label="Remove ${esc(ext)}">✕</button>
     </div>`).join('') || '<span style="font-size: 0.75rem; color: var(--text-dim);">No extensions added. GhostCore\'s own protection is always loaded.</span>';
 
@@ -3363,7 +4206,7 @@
 
     let proxy = gcDirect();
     if (ip) {
-      proxy = { enabled: true, type: val('modal-proxy-type') || 'SOCKS5', ip, port: String(Number(port)), username: val('modal-proxy-user'), password: el('modal-proxy-pass') ? el('modal-proxy-pass').value : '' };
+      proxy = { enabled: true, type: val('modal-proxy-type') || 'SOCKS5', ip, port: String(Number(port)), username: val('modal-proxy-user'), password: gcPassword('modal-proxy-pass') };
       // the place of this very proxy (address and port), as far as it is known: just tested here, in the pool, or stored before.  The server looks it up again.
       const key = GCProxy.address(proxy), old = state.editingProfile.proxy || {};
       const source = state.modalTest && state.modalTest.key === key ? state.modalTest
@@ -3375,6 +4218,7 @@
       }
     }
     Object.assign(proxy, { webrtc: gcR().webrtcMode(val('modal-proxy-webrtc')) }, geo.values);
+    if (ip && proxy.type === 'HTTPS' && el('modal-tls-only') && el('modal-tls-only').checked) proxy.tlsOnly = true;
     if (ip && gcIsLocalAddress(ip) && el('modal-private-network') && el('modal-private-network').checked) proxy.privateNetwork = true;
     if (!geo.values.autoGeo) ['lat', 'lng'].forEach(k => { if (geo.values[k] === undefined) delete proxy[k]; });
 
@@ -3384,6 +4228,8 @@
       resolution: { width: hw.resolution.width, height: hw.resolution.height, dpr: 1 }, hardware: { ...hardware }, proxy, customExtensions: (state.editingProfile.customExtensions || []).slice() };
     if (startUrl) out.startUrl = startUrl; else delete out.startUrl;
     if (el('modal-keep-cache') && !el('modal-keep-cache').checked) out.keepCache = false; else delete out.keepCache;
+    out.saver = Object.fromEntries(Object.keys(GC_SAVER).filter(k => el('modal-saver-' + k) && el('modal-saver-' + k).checked).map(k => [k, true]));
+    if (!Object.keys(out.saver).length) delete out.saver;
     if (el('modal-automation') && el('modal-automation').checked) out.automationPort = true; else delete out.automationPort;
     if (el('modal-throw-away') && el('modal-throw-away').checked) out.throwAway = true; else delete out.throwAway;
     delete out.isNew;
@@ -3419,7 +4265,7 @@
       const answer = await gcAsk({ title: 'Close this window?', body: '<p>The cookies in the box were not imported yet.</p>', buttons: [{ value: 'cancel', label: 'Stay here' }, { value: 'ok', label: 'Close', kind: 'danger' }] });
       if (!answer) return;
     }
-    Object.assign(state, { bulkModalOpen: false, bulkTemplate: '', templatesOpen: false, cookieModalProfileId: null, showSandboxId: null, checkId: null, cliExportProfile: null, cli: null, chromiumInstallerOpen: false });
+    Object.assign(state, { bulkModalOpen: false, bulkTemplate: '', templatesOpen: false, extensionsOpen: false, timetableOpen: false, cookieModalProfileId: null, showSandboxId: null, checkId: null, cliExportProfile: null, cli: null, chromiumInstallerOpen: false });
     renderPopup();
   }
 
@@ -3427,15 +4273,23 @@
   const gcClick = (id, fn) => { const x = el(id); if (x) x.addEventListener('click', fn); };
   const gcEach = (selector, type, fn) => document.querySelectorAll(selector).forEach(x => x.addEventListener(type, e => fn(x, e)));
 
+  function gcGo(nav) {
+    state.nav = nav;
+    renderPage();
+    if (nav === 'proxies') pollProxyHealth();
+    if (nav === 'settings') gcLoadSettings();
+  }
+  function gcQuickRandom() {
+    const hw = gcRandomHardware();
+    return gcSaveProfiles([gcNewProfile(hw, { name: `${hw.presetName} #${Math.floor(Math.random() * 900 + 100)}`, tags: ['Randomized', 'Chrome'], group: gcShownGroup() })]);
+  }
+
   function bindPage() {
-    gcEach('.nav-btn', 'click', btn => {
-      if (!btn.dataset.nav) return;
-      state.nav = btn.dataset.nav;
-      renderPage();
-      if (state.nav === 'proxies') pollProxyHealth();
-      if (state.nav === 'settings') gcLoadSettings();
-    });
+    gcEach('.nav-btn', 'click', btn => { if (btn.dataset.nav) gcGo(btn.dataset.nav); });
+    gcClick('btn-lock-now', gcLockNow);
     gcEach('.btn-engine-update', 'click', btn => gcUpdateEngine(btn.dataset.tag, btn.dataset.version));
+    gcClick('btn-start-again', gcStartAgain);
+    gcClick('btn-backup-settings', () => gcGo('settings'));
     gcClick('btn-engine-later', async () => {
       try { state.engineNews = await gcApi('/api/system/engine-later', { version: state.engineNews.newest.version }); } catch (e) { gcToast(e.message, 'bad'); }
       renderPage();
@@ -3487,13 +4341,17 @@
     gcClick('bulk-stop-btn', () => chosen().filter(id => state.activeRunningPids[id]).forEach(stopRealChrome));
     gcClick('bulk-proxy-btn', () => gcAssignProxies(chosen()));
     gcClick('bulk-group-btn', () => gcAssignGroup(chosen()));
+    gcClick('bulk-extensions-btn', () => gcExtensionsFor(chosen()));
     gcClick('bulk-clone-btn', () => gcCloneProfiles(chosen()));
     gcClick('bulk-fingerprint-btn', () => gcNewFingerprints(chosen()));
     gcClick('bulk-delete-btn', () => gcDeleteProfiles(chosen()));
     gcClick('bulk-clear-btn', () => { state.selectedProfileIds = []; renderPage(); });
 
     gcEach('.btn-launch-prof', 'click', btn => launchRealChrome(btn.dataset.id));
+    gcEach('.btn-show-window', 'click', btn => gcWindows([btn.dataset.id], 'front'));
     gcEach('.btn-launch-anyway', 'click', btn => launchRealChrome(btn.dataset.id, btn.dataset.accept.split(' ')));
+    gcEach('.btn-other-proxy', 'click', btn => gcOtherProxy(btn.dataset.id));
+    gcEach('.btn-rotate-of', 'click', btn => gcNewAddress(btn.dataset.id));
     gcEach('.btn-stop-prof', 'click', btn => { btn.disabled = true; stopRealChrome(btn.dataset.id); });
     gcEach('.btn-edit-prof', 'click', btn => { const p = state.profiles.find(x => x.id === btn.dataset.id); if (p) gcOpenEditor(p); });
     gcEach('.btn-memo-prof', 'click', btn => gcEditMemo(btn.dataset.id));
@@ -3522,16 +4380,20 @@
     // header
     gcClick('btn-create-modal', () => gcOpenEditor(null));
     gcClick('btn-bulk-create-modal', () => { Object.assign(state, { bulkModalOpen: true, bulkTemplate: '' }); renderPopup(); });
-    gcClick('btn-quick-random-profile', () => {
-      const hw = gcRandomHardware();
-      gcSaveProfiles([gcNewProfile(hw, { name: `${hw.presetName} #${Math.floor(Math.random() * 900 + 100)}`, tags: ['Randomized', 'Chrome'], group: gcShownGroup() })]);
-    });
+    gcClick('btn-quick-random-profile', gcQuickRandom);
     gcClick('btn-throw-away', gcThrowAway);
     gcClick('btn-templates', () => { state.templatesOpen = true; renderPopup(); });
+    gcClick('btn-extensions', () => { state.extensionsOpen = true; renderPopup(); });
+    gcClick('btn-arrange', gcArrange);
+    gcClick('btn-timetable', gcOpenTimetable);
+    const listFile = el('btn-import-list-file');
+    gcClick('btn-import-list', () => listFile.click());
+    if (listFile) listFile.addEventListener('change', () => { const f = listFile.files && listFile.files[0]; listFile.value = ''; if (f) gcImportList(f); });
     gcEach('.btn-keep-prof', 'click', btn => gcKeepProfile(btn.dataset.id));
     gcEach('.btn-template-of', 'click', btn => { const p = state.profiles.find(x => x.id === btn.dataset.id); if (p) gcEditTemplate(null, gcTemplateOf(p)); });
     gcClick('btn-backup-profiles', gcBackup);
     gcClick('btn-restore-profiles-label', () => { const f = el('btn-restore-profiles-file'); if (f) f.click(); });
+    gcClick('btn-bin', gcShowBin);
     gcClick('btn-leftovers', gcShowLeftovers);
     gcEach('.btn-move-prof', 'click', btn => gcMoveOut(btn.dataset.id));
     gcClick('btn-move-in', () => { const f = el('btn-move-in-file'); if (f) f.click(); });
@@ -3599,6 +4461,12 @@
       gcToast(`${GCProxy.address(px)} removed from the list.${used ? ` ${many(used, 'profile')} still ${used === 1 ? 'uses' : 'use'} it.` : ''}`, 'info');
     });
     gcEach('.btn-test-px-row', 'click', btn => { const px = proxyOf(btn); if (px) gcTestProxy(px); });
+    gcEach('.btn-edit-px', 'click', btn => gcEditProxy(btn.dataset.id));
+    gcEach('.btn-rotate-px', 'click', btn => gcNewAddress(btn.dataset.id));
+    gcEach('.btn-show-px-group', 'click', btn => { state.proxyGroup = 'g:' + btn.dataset.group; gcRememberProxies(); renderPage(); });
+    const order = el('proxy-sort'), one = el('proxy-group');
+    if (order) order.addEventListener('change', () => { state.proxySort = order.value; gcRememberProxies(); renderPage(); });
+    if (one) one.addEventListener('change', () => { state.proxyGroup = one.value; gcRememberProxies(); renderPage(); });
     gcEach('.btn-reset-traffic', 'click', btn => { const px = proxyOf(btn); if (px) gcResetTraffic({ proxies: [px.id] }, 'Count this proxy from zero again?', `<p><strong>${esc(GCProxy.address(px))}</strong> has used ${esc(gcSize(gcSum(gcTraffic('proxies', px.id).total)))}. This cannot be undone.</p>`); });
     gcClick('btn-test-all-proxies-concurrent', gcTestAllProxies);
     const works = px => { const h = state.proxyHealthMap[px.id]; return h ? h.online : px.latency > 0; };
@@ -3606,7 +4474,7 @@
       const secret = list.some(px => px.password);
       if (secret && !await gcAsk({ title: 'Export proxies', body: `<p>${many(list.length, 'proxy', 'proxies')}, one per line: <code>socks5://user:password@host:port</code>.</p><p class="gc-ask-hint">The file holds the proxy logins in plain text. Keep it to yourself.</p>`,
         buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Save the file', kind: 'primary' }] })) return;
-      gcDownload(`${name}_${gcStamp()}.txt`, list.map(GCProxy.format).join('\r\n') + '\r\n');
+      try { gcDownload(`${name}_${gcStamp()}.txt`, (await gcApi('/api/proxies/export', { ids: list.map(px => px.id) })).text); } catch (e) { gcToast(e.message, 'bad'); }
     };
     gcClick('btn-export-txt-file', () => { if (state.proxies.length) exportList(state.proxies, 'proxies'); else gcToast('There are no proxies to export.', 'info'); });
     gcClick('btn-export-working-proxies', () => { const list = state.proxies.filter(works); if (list.length) exportList(list, 'working_proxies'); else gcToast('No proxy has passed a test yet. Choose "Test all proxies" first.', 'info'); });
@@ -3640,6 +4508,8 @@
     if (state.cookieModalProfileId) bindCookies();
     if (state.bulkModalOpen) bindBulkCreate();
     if (state.templatesOpen) bindTemplates();
+    if (state.extensionsOpen) bindExtensions();
+    if (state.timetableOpen) bindTimetable();
     if (state.chromiumInstallerOpen) bindInstaller();
   }
 
@@ -3668,7 +4538,9 @@
     if (quick) quick.addEventListener('change', () => {
       const px = quick.value === 'direct' ? { type: el('modal-proxy-type').value } : state.proxies.find(x => x.id === quick.value);
       if (!px) return;
-      [['modal-proxy-type', px.type || 'SOCKS5'], ['modal-proxy-ip', px.ip || ''], ['modal-proxy-port', px.port || ''], ['modal-proxy-user', px.username || ''], ['modal-proxy-pass', px.password || '']].forEach(([id, v]) => { const x = el(id); if (x) x.value = v; });
+      [['modal-proxy-type', px.type || 'SOCKS5'], ['modal-proxy-ip', px.ip || ''], ['modal-proxy-port', px.port || ''], ['modal-proxy-user', px.username || '']].forEach(([id, v]) => { const x = el(id); if (x) x.value = v; });
+      gcSetPassword('modal-proxy-pass', px.password);
+      if (el('modal-tls-only')) el('modal-tls-only').checked = px.tlsOnly === true;
       privateRow();
       gcPaintGeoControls();
     });
@@ -3678,13 +4550,19 @@
       quick.value = good.id;
       quick.dispatchEvent(new Event('change'));
     });
-    const proxyIp = el('modal-proxy-ip'), privateRow = () => { if (el('modal-private-row')) el('modal-private-row').hidden = !gcIsLocalAddress(proxyIp.value); };
+    if (el('modal-proxy-pass')) gcBindPassword('modal-proxy-pass', 'modal-proxy-user');
+    const proxyIp = el('modal-proxy-ip'), privateRow = () => {
+      if (el('modal-private-row')) el('modal-private-row').hidden = !gcIsLocalAddress(proxyIp.value);
+      if (el('modal-tls-row')) el('modal-tls-row').hidden = el('modal-proxy-type').value !== 'HTTPS';
+    };
+    if (el('modal-proxy-type')) el('modal-proxy-type').addEventListener('change', privateRow);
     if (proxyIp) proxyIp.addEventListener('input', privateRow);
     if (proxyIp) proxyIp.addEventListener('paste', e => {      // a whole line pasted into the address field fills all fields
       const px = GCProxy.parse((e.clipboardData || window.clipboardData).getData('text'));
       if (!px) return;
       e.preventDefault();
-      [['modal-proxy-type', px.type], ['modal-proxy-ip', px.ip], ['modal-proxy-port', px.port], ['modal-proxy-user', px.username], ['modal-proxy-pass', px.password]].forEach(([id, v]) => { el(id).value = v; });
+      [['modal-proxy-type', px.type], ['modal-proxy-ip', px.ip], ['modal-proxy-port', px.port], ['modal-proxy-user', px.username]].forEach(([id, v]) => { el(id).value = v; });
+      gcSetPassword('modal-proxy-pass', px.password);
       privateRow();
       gcPaintGeoControls();
     });
@@ -3692,7 +4570,7 @@
     if (testBtn) testBtn.addEventListener('click', async () => {
       const box = el('proxy-test-result'), val = id => el(id).value.trim();
       const paint = (kind, text) => { const c = { ok: 'var(--success)', bad: 'var(--danger)', wait: 'var(--primary)' }[kind]; box.style.display = 'block'; box.style.border = `1px solid ${c}`; box.style.color = c; box.textContent = text; };
-      const px = { type: val('modal-proxy-type'), ip: val('modal-proxy-ip'), port: val('modal-proxy-port'), username: val('modal-proxy-user'), password: el('modal-proxy-pass').value };
+      const px = { type: val('modal-proxy-type'), ip: val('modal-proxy-ip'), port: val('modal-proxy-port'), username: val('modal-proxy-user'), password: gcPassword('modal-proxy-pass'), tlsOnly: val('modal-proxy-type') === 'HTTPS' && el('modal-tls-only').checked };
       if (!px.ip || !px.port) { paint('bad', 'Enter the address and the port first.'); return; }
       testBtn.disabled = true;
       paint('wait', 'Testing: reaching the proxy, logging in, opening a website through it...');
@@ -3799,13 +4677,13 @@
     const paintExtensions = () => {
       el('modal-custom-exts-list').innerHTML = gcExtensionRows(extensions);
       gcEach('.btn-remove-ext', 'click', btn => { extensions.splice(Number(btn.dataset.idx), 1); paintExtensions(); });
+      gcEach('.gc-ext-use', 'change', box => { const at = extensions.indexOf(box.dataset.ref); if (box.checked && at < 0) extensions.push(box.dataset.ref); else if (!box.checked && at >= 0) extensions.splice(at, 1); });
     };
     paintExtensions();
-    const addExtension = () => {
-      const input = el('modal-new-ext-path'), path = input.value.trim().replace(/^"|"$/g, '');
-      if (!path) return;
-      if (path.includes(',')) { gcToast('The browser cannot load an extension from a folder with a comma in its name. Rename the folder first.', 'bad'); return; }
-      if (!extensions.includes(path)) extensions.push(path);
+    const addExtension = async () => {
+      const input = el('modal-new-ext-path'), ref = await gcAddExtension(input.value, el('btn-add-custom-ext'));
+      if (!ref || !el('modal-custom-exts-list')) return;
+      if (!extensions.includes(ref)) extensions.push(ref);
       input.value = '';
       paintExtensions();
     };
@@ -3860,7 +4738,7 @@
     zone.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); input.click(); } });
     input.addEventListener('click', e => e.stopPropagation());
     input.addEventListener('change', () => take(input.files && input.files[0]));
-    const mark = on => { zone.style.borderColor = on ? 'var(--primary)' : 'rgba(29,78,216,0.35)'; zone.style.background = on ? 'rgba(29,78,216,0.12)' : 'rgba(29,78,216,0.03)'; };
+    const mark = on => { zone.style.borderColor = on ? 'var(--primary)' : 'rgba(var(--blue), 0.35)'; zone.style.background = on ? 'rgba(var(--blue), 0.12)' : 'rgba(var(--blue), 0.03)'; };
     zone.addEventListener('dragover', e => { e.preventDefault(); mark(true); });
     ['dragleave', 'dragend'].forEach(t => zone.addEventListener(t, () => mark(false)));
     zone.addEventListener('drop', e => { e.preventDefault(); mark(false); take(e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]); });
@@ -3870,48 +4748,79 @@
     });
     gcClick('btn-clear-cookie-textarea', () => { area.value = ''; badge.style.display = 'none'; });
 
-    const message = (text, bad) => { const box = el('cookie-modal-msg'); if (!box) return; box.style.display = 'block'; box.style.background = bad ? 'rgba(185,28,28,0.12)' : 'rgba(21,128,61,0.12)'; box.style.color = bad ? 'var(--danger)' : 'var(--success)'; box.textContent = text; };
-    const count = n => {
-      const prof = state.profiles.find(p => p.id === id);
-      if (prof) prof.storage = { ...(prof.storage || {}), cookiesCount: n };
-      const shown = el('cookie-count');
-      if (shown) shown.textContent = `${n} Cookies Stored`;
+    const message = (text, bad) => { const box = el('cookie-modal-msg'); if (!box) return; box.style.display = 'block'; box.style.background = bad ? 'rgba(var(--red), 0.12)' : 'rgba(var(--green), 0.12)'; box.style.color = bad ? 'var(--danger)' : 'var(--success)'; box.textContent = text; };
+    const list = el('cookie-sites'), search = el('cookie-site-search'), importBtn = el('btn-import-cookies'), exportBtn = el('btn-export-cookies'), clearBtn = el('btn-clear-cookies');
+    let sites = null, chosen = new Set();                      // null: not known yet, or not to be had
+    const paint = problem => {
+      if (!list.isConnected) return;
+      const all = sites || [], word = search.value.trim().toLowerCase(), shown = all.filter(s => s.site.includes(word)), n = all.reduce((sum, s) => sum + s.count, 0);
+      el('cookie-count').textContent = sites ? (n ? `${many(n, 'cookie')} of ${many(all.length, 'website')}` : 'No cookies yet') : problem ? '' : 'Looking…';
+      list.innerHTML = problem ? `<span>${esc(problem)}</span>` : !sites ? '<span class="gc-ask-hint">Reading the cookies…</span>' : !n ? '<span class="gc-ask-hint">Websites put cookies here when you open them, or you import some.</span>'
+        : shown.map(s => `<label class="gc-ask-check"><input type="checkbox" value="${esc(s.site)}" ${chosen.has(s.site) ? 'checked' : ''}> <span class="gc-cookie-site">${esc(s.site)}</span><span class="gc-ask-hint" title="${s.session ? `${s.session} of them end when the browser is closed` : ''}">${s.count}</span></label>`).join('') || '<span class="gc-ask-hint">No website with this name.</span>';
+      list.querySelectorAll('input').forEach(box => box.addEventListener('change', () => { if (box.checked) chosen.add(box.value); else chosen.delete(box.value); buttons(); }));
+      buttons();
     };
+    const buttons = () => {
+      const what = chosen.size === 1 ? Array.from(chosen)[0] : chosen.size ? `${chosen.size} websites` : 'all';
+      exportBtn.textContent = `Export ${what}`;
+      clearBtn.textContent = `Delete ${what}…`;
+      exportBtn.disabled = clearBtn.disabled = !!sites && !sites.length;
+    };
+    const now = found => {
+      if (!Array.isArray(found)) return;
+      sites = found;
+      chosen = new Set(Array.from(chosen).filter(s => sites.some(x => x.site === s)));
+      const prof = state.profiles.find(p => p.id === id);
+      if (prof) prof.storage = { ...(prof.storage || {}), cookiesCount: sites.reduce((sum, s) => sum + s.count, 0) };
+      paint();
+    };
+    search.addEventListener('input', () => paint());
+    paint();
+    gcApi(`/api/profiles/cookies/sites?id=${encodeURIComponent(id)}`).then(data => now(data.sites), e => paint(e.message));
+
     const busy = (btn, text, work) => async () => {
-      const was = btn.innerHTML;
       btn.disabled = true; btn.textContent = text;
       try { await work(); } catch (e) { message(e.message, true); }
-      btn.disabled = false; btn.innerHTML = was;
+      if (!btn.isConnected) return;
+      btn.disabled = false; importBtn.textContent = 'Import';
+      buttons();
     };
-    const importBtn = el('btn-import-cookies'), exportBtn = el('btn-export-cookies'), clearBtn = el('btn-clear-cookies');
-    importBtn.addEventListener('click', busy(importBtn, 'Importing...', async () => {
+    importBtn.addEventListener('click', busy(importBtn, 'Importing…', async () => {
+      const mode = document.querySelector('input[name="cookie-mode"]:checked').value, there = (sites || []).reduce((sum, s) => sum + s.count, 0);
       if (!area.value.trim()) { message('Choose a file or paste cookies first.', true); return; }
-      const data = await gcApi('/api/profiles/cookies/import', { id, cookies: area.value.trim() });
+      if (mode === 'all' && there && !await gcAsk({ title: 'Replace all cookies?', body: `<p>The profile has ${many(there, 'cookie')} of ${many(sites.length, 'website')}. After the import only the ones from the file are left.</p>`, buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Replace all', kind: 'danger' }] })) return;
+      const data = await gcApi('/api/profiles/cookies/import', { id, cookies: area.value.trim(), mode });
       if (!data.success) { message(data.error || 'The cookies could not be imported.', true); return; }
       if (!data.count && !data.failed) { message('No cookies were found in this text. JSON and Netscape cookies.txt are understood.', true); return; }
       const notes = [];
+      if (data.removed) notes.push(`${many(data.removed, 'older cookie')} removed`);
       if (data.failed) notes.push(`${data.failed} could not be imported${data.errors && data.errors.length ? ' (' + data.errors.slice(0, 2).join('; ') + ')' : ''}`);
       if (data.persistedSession) notes.push(`${many(data.persistedSession, 'session cookie')} had no end date and ${data.persistedSession === 1 ? 'was' : 'were'} saved for one year`);
       message(`Imported ${many(data.count, 'cookie')} into the profile.` + (notes.length ? ' Note: ' + notes.join('; ') + '.' : ''), !!data.failed);
-      if (typeof data.total === 'number') count(data.total);
+      now(data.sites);
       area.value = '';
       badge.style.display = 'none';
     }));
-    exportBtn.addEventListener('click', busy(exportBtn, 'Exporting...', async () => {
-      const data = await gcApi(`/api/profiles/cookies/export?id=${encodeURIComponent(id)}`);
+    exportBtn.addEventListener('click', busy(exportBtn, 'Exporting…', async () => {
+      const some = Array.from(chosen);
+      const data = await gcApi(`/api/profiles/cookies/export?id=${encodeURIComponent(id)}${some.length ? `&sites=${encodeURIComponent(some.join(','))}` : ''}`);
       if (data.success === false) { message('The cookies could not be exported: ' + (data.error || 'unknown reason'), true); return; }
       const cookies = data.cookies || [];
       if (!cookies.length) { message('This profile has no cookies yet.', true); return; }
       const clean = String(data.profileName || 'profile').trim().replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || 'profile';
-      gcDownload(`cookies_${clean}_${id}.json`, JSON.stringify(cookies, null, 2), 'application/json');
-      count(cookies.length);
-      message(`${many(cookies.length, 'cookie')} exported. Whoever has this file is logged in to these websites: keep it to yourself.`);
+      gcDownload(`cookies_${clean}_${some.length === 1 ? some[0].replace(/[^a-z0-9.-]+/g, '_') + '_' : ''}${id}.json`, JSON.stringify(cookies, null, 2), 'application/json');
+      message(`${many(cookies.length, 'cookie')} exported. Whoever has this file is logged in to ${some.length === 1 ? some[0] : 'these websites'}: keep it to yourself.`);
     }));
     clearBtn.addEventListener('click', async () => {
-      const answer = await gcAsk({ title: 'Delete all cookies of this profile?', body: '<p>It is logged out everywhere. This cannot be undone.</p>', buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Delete them', kind: 'danger' }] });
-      if (answer) await busy(clearBtn, 'Deleting...', async () => {
-        const data = await gcApi('/api/profiles/cookies/clear', { id });
-        if (data.success) { count(0); message('All cookies were deleted.'); } else message('The cookies could not be deleted: ' + (data.error || 'unknown reason'), true);
+      const some = Array.from(chosen).sort();
+      const answer = await gcAsk({ title: some.length ? `Delete the cookies of ${some.length === 1 ? some[0] : `${some.length} websites`}?` : 'Delete all cookies of this profile?',
+        body: `<p>The profile is logged out ${some.length ? `of ${some.slice(0, 8).map(s => `<strong>${esc(s)}</strong>`).join(', ')}${some.length > 8 ? ` and ${some.length - 8} more` : ''}` : 'everywhere'}. This cannot be undone.</p>`,
+        buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Delete them', kind: 'danger' }] });
+      if (answer) await busy(clearBtn, 'Deleting…', async () => {
+        const data = some.length ? await gcApi('/api/profiles/cookies/delete', { id, sites: some }) : await gcApi('/api/profiles/cookies/clear', { id });
+        if (data.success === false) { message('The cookies could not be deleted: ' + (data.error || 'unknown reason'), true); return; }
+        now(some.length ? data.sites : []);
+        message(some.length ? `${many(data.deleted, 'cookie')} deleted.` : 'All cookies were deleted.');
       })();
     });
   }
@@ -4004,10 +4913,76 @@
     if (specificInput) specificInput.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); askSpecific(); } });
   }
 
+  // ---- Keys, and finding things (Ctrl+K) --------------------------------------------------------------------------------
+  // Single letters only count when nobody is typing and no window is open; the Settings page switches them off.  None of them deletes or stops anything.
+  const GC_KEYS = [['Ctrl+K', 'Find a profile or a command, Enter does it'], ['/', 'Search in the list'], ['1  2  3', 'Profiles, Proxies, Settings'], ['N', 'New profile'], ['T', 'Throw-away profile'], ['A', 'Select all shown profiles'],
+    ['L', 'Launch the selected ones'], ['W', 'Arrange the open windows'], ['Esc', 'Close a window, or clear the selection'], ['?', 'This list']];
+  const gcKeysOn = () => { try { return localStorage.getItem('ghostcore-keys') !== 'off'; } catch (e) { return true; } };
+  const gcShowKeys = () => gcAsk({ title: 'Keys', body: `<dl class="gc-keys">${GC_KEYS.map(([k, what]) => `<dt>${k.split('  ').map(x => `<kbd>${x}</kbd>`).join(' ')}</dt><dd>${what}</dd>`).join('')}</dl>`, buttons: [{ value: 'cancel', label: 'Close' }] });
+  const gcCommands = () => {
+    const open = gcOpenIds(), dark = document.documentElement.dataset.theme === 'dark';
+    return [['New profile', () => gcOpenEditor(null)], ['Quick random profile', gcQuickRandom], ['Throw-away profile…', gcThrowAway],
+      ['Create many…', () => { Object.assign(state, { bulkModalOpen: true, bulkTemplate: '' }); renderPopup(); }], ['Templates…', () => { state.templatesOpen = true; renderPopup(); }], ['Extensions…', () => { state.extensionsOpen = true; renderPopup(); }],
+      ['Timetable…', gcOpenTimetable],
+      open.length > 1 && ['Arrange the open windows…', gcArrange], open.length > 1 && [`Bring the ${open.length} open windows forward`, () => gcWindows(open, 'front')], ['Go to Profiles', () => gcGo('profiles')], ['Go to Proxies', () => gcGo('proxies')],
+      ['Go to Settings', () => gcGo('settings')], ['Back up all profiles…', gcBackup], ['Recycle bin…', gcShowBin], [dark ? 'Light look' : 'Dark look', () => { window.GC_LOOK.set(dark ? 'light' : 'dark'); if (state.nav === 'settings') renderPage(); }],
+      state.hasPassword && ['Lock the dashboard', gcLockNow], ['Keys…', gcShowKeys]].filter(Boolean).map(([name, run]) => ({ name, run, about: '' }));
+  };
+  function gcFind() {
+    if (el('gc-find')) return;
+    const before = document.activeElement, shade = document.createElement('div');
+    shade.className = 'gc-ask-shade gc-find-shade';
+    shade.innerHTML = `<div class="gc-find glass-panel" role="dialog" aria-modal="true" aria-label="Find a profile or a command">
+        <input type="text" id="gc-find" class="input-field" role="combobox" aria-expanded="true" aria-controls="gc-find-list" aria-autocomplete="list" autocomplete="off" spellcheck="false" placeholder="Name of a profile, or a command">
+        <ul id="gc-find-list" role="listbox" aria-label="Found"></ul>
+        <p class="gc-ask-hint"><kbd>Enter</kbd> launches a profile, or shows its window when it is open. <kbd>Shift+Enter</kbd> edits it.</p></div>`;
+    document.body.appendChild(shade);
+    const input = shade.querySelector('input'), list = shade.querySelector('ul');
+    let found = [], at = 0;
+    const done = () => { shade.remove(); if (before && before.isConnected && before.focus) before.focus(); };
+    const paint = () => {
+      const words = input.value.toLowerCase().split(/\s+/).filter(Boolean), fits = text => words.every(w => text.toLowerCase().includes(w));
+      const profiles = state.profiles.filter(p => words.length && fits(`${p.name} ${gcGroupOf(p)} ${p.notes || ''}`)).sort((a, b) => fits(b.name) - fits(a.name) || gcUsed(b.id) - gcUsed(a.id)).slice(0, 8)
+        .map(p => ({ name: p.name, about: [gcIsRunning(p) ? 'open: show its window' : 'launch', gcGroupOf(p)].filter(Boolean).join(' · '), run: () => (gcIsRunning(p) ? gcWindows([p.id], 'front') : launchRealChrome(p.id)), edit: () => gcOpenEditor(p) }));
+      const recent = words.length ? [] : state.profiles.filter(p => gcUsed(p.id)).sort((a, b) => gcUsed(b.id) - gcUsed(a.id)).slice(0, 5)
+        .map(p => ({ name: p.name, about: gcIsRunning(p) ? 'open: show its window' : `launch · ${gcUsedText(p.id)}`, run: () => (gcIsRunning(p) ? gcWindows([p.id], 'front') : launchRealChrome(p.id)), edit: () => gcOpenEditor(p) }));
+      found = profiles.concat(recent, gcCommands().filter(c => fits(c.name)));
+      at = Math.min(at, Math.max(0, found.length - 1));
+      list.innerHTML = found.map((f, i) => `<li role="option" id="gc-find-${i}" aria-selected="${i === at}" data-i="${i}"><span>${esc(f.name)}</span><span class="gc-ask-hint">${esc(f.about)}</span></li>`).join('') || '<li class="gc-ask-hint">Nothing found.</li>';
+      if (found.length) input.setAttribute('aria-activedescendant', 'gc-find-' + at); else input.removeAttribute('aria-activedescendant');
+      const now = list.children[at];
+      if (now && now.scrollIntoView) now.scrollIntoView({ block: 'nearest' });
+      list.querySelectorAll('[data-i]').forEach(li => li.addEventListener('mousedown', e => { e.preventDefault(); go(Number(li.dataset.i), e.shiftKey); }));
+    };
+    const go = (i, edit) => { const f = found[i]; if (!f) return; done(); (edit && f.edit ? f.edit : f.run)(); };
+    input.addEventListener('input', () => { at = 0; paint(); });
+    shade.addEventListener('mousedown', e => { if (e.target === shade) done(); });
+    shade.addEventListener('keydown', e => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(); }
+      else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); if (found.length) { at = (at + (e.key === 'ArrowDown' ? 1 : found.length - 1)) % found.length; paint(); } }
+      else if (e.key === 'Enter') { e.preventDefault(); go(at, e.shiftKey); }
+      else if (e.key === 'Tab') e.preventDefault();
+    });
+    paint();
+    input.focus();
+  }
+  function gcOnKey(e) {
+    const busy = document.querySelector('body > .gc-ask-shade:not([hidden])');         // (a question or a progress window on top; the windows of the page itself are in #gc-popup)
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k' && !busy && !gcPopupOpen()) { e.preventDefault(); gcFind(); return; }
+    if (e.defaultPrevented || busy || gcAnyMenuOpen()) return;
+    if (e.key === 'Escape' && gcPopupOpen()) { e.preventDefault(); gcClosePopup(); return; }
+    const t = e.target, typing = t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) && t.type !== 'checkbox' && t.type !== 'radio');
+    if (typing || e.ctrlKey || e.metaKey || e.altKey || gcPopupOpen() || !gcKeysOn()) return;
+    const chosen = state.nav === 'profiles' ? (state.selectedProfileIds || []).slice() : [];
+    const search = el(state.nav === 'proxies' ? 'proxy-search-input' : 'search-input');
+    const does = { '/': search && (() => { search.focus(); search.select(); }), 1: () => gcGo('profiles'), 2: () => gcGo('proxies'), 3: () => gcGo('settings'), n: () => gcOpenEditor(null), t: gcThrowAway, '?': gcShowKeys,
+      a: state.nav === 'profiles' && (() => { state.selectedProfileIds = Array.from(new Set(chosen.concat(gcShownProfiles().map(p => p.id)))); renderPage(); }), l: chosen.length && (() => gcLaunchMany(chosen)),
+      w: gcOpenIds().length > 1 && gcArrange, escape: chosen.length && (() => { state.selectedProfileIds = []; renderPage(); }) }[e.key.toLowerCase()];
+    if (does) { e.preventDefault(); does(); }
+  }
+
   // ---- Start ---------------------------------------------------------------------------------------------------------
-  document.addEventListener('keydown', e => {
-    if (e.key === 'Escape' && !e.defaultPrevented && !gcAnyMenuOpen() && !document.querySelector('.gc-ask') && gcPopupOpen()) { e.preventDefault(); gcClosePopup(); }
-  });
+  document.addEventListener('keydown', gcOnKey);
   const gcStart = () => {
     renderPage(); fetchProfiles(); gcLoadEngineNews(); gcCheckAtStart();
     gcApi('/api/settings').then(data => { state.settings = state.settings || data.settings; }).catch(() => {});       // (until then the defaults count)

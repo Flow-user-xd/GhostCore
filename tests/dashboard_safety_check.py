@@ -27,6 +27,15 @@ def proxied(ip='203.0.113.5', port='1080', user='u', password='pw-1', **more):
     return dict({'enabled': True, 'type': 'SOCKS5', 'ip': ip, 'port': port, 'username': user, 'password': password}, **more)
 
 
+def extension(server, name):
+    """A small extension in a folder of this PC."""
+    folder = os.path.join(server.tmp, 'ext_' + name)
+    os.makedirs(folder)
+    with open(os.path.join(folder, 'manifest.json'), 'w', encoding='utf-8') as f:
+        json.dump({'manifest_version': 3, 'name': 'Helper ' + name, 'version': '1.0'}, f)
+    return folder
+
+
 class Dashboard:
     def __init__(self, pw, chromium, server):
         self.s = server
@@ -119,17 +128,24 @@ def cancel_and_escape(d):
     page.click('.gc-step-tab[data-step=network]')
     page.select_option('#modal-proxy-webrtc', 'Disabled')
     page.click('.gc-step-tab[data-step=extras]')
-    page.fill('#modal-new-ext-path', 'C:\\x\\ext')
+    page.fill('#modal-new-ext-path', extension(d.s, 'one'))
     page.click('#btn-add-custom-ext')
-    page.fill('#modal-new-ext-path', 'C:\\y\\two')
+    page.wait_for_selector('.gc-ask .gc-ext-head')
+    page.click('#gc-ask-ok')
+    page.wait_for_selector('.gc-ext-use')
+    page.fill('#modal-new-ext-path', extension(d.s, 'two'))
     page.keyboard.press('Enter')
-    expect(page.locator('.gc-ext-row').count() == 2 and page.input_value('#modal-proxy-webrtc') == 'Disabled' and page.input_value('#modal-name') == 'SHOULD NOT BE KEPT', 'adding an extension leaves everything else in the editor alone')
+    page.check('.gc-ask input[name=inPlace]')
+    page.click('#gc-ask-ok')
+    page.wait_for_selector('.gc-ext-row')
+    expect(page.locator('.gc-ext-use:checked').count() == 1 and page.locator('.gc-ext-row').count() == 1 and page.input_value('#modal-proxy-webrtc') == 'Disabled' and page.input_value('#modal-name') == 'SHOULD NOT BE KEPT',
+           'adding an extension leaves everything else in the editor alone')
     page.locator('.btn-remove-ext').first.click()
-    expect(page.locator('.gc-ext-row').all_inner_texts()[0].startswith('📦 C:\\y\\two'), 'an extension can be taken out again')
+    expect(page.locator('.gc-ext-row').count() == 0 and page.locator('.gc-ext-use:checked').count() == 1, 'an extension can be taken out again')
     page.click('#close-modal-btn')
     d.edit('Alpha')
     page.click('.gc-step-tab[data-step=extras]')
-    expect(page.input_value('#modal-name') == 'Alpha' and page.locator('.gc-ext-row').count() == 0, 'after Cancel the profile is as it was')
+    expect(page.input_value('#modal-name') == 'Alpha' and page.locator('.gc-ext-use').count() == 1 and page.locator('.gc-ext-use:checked, .gc-ext-row').count() == 0, 'after Cancel the profile is as it was')
     page.keyboard.press('Escape')
     page.wait_for_timeout(200)
     expect(page.locator('#modal-name').count() == 0, 'Escape closes an editor without changes at once')
@@ -374,7 +390,7 @@ def backup_and_restore(d):
     page.click('.btn-delete-prof')
     page.wait_for_selector('.gc-ask')
     page.click('#gc-ask-ok')
-    expect(d.toast('1 profile deleted') and page.evaluate('() => window.__hacked') is None, 'names with HTML in them stay text everywhere')
+    expect(d.toast('is in the recycle bin') and page.evaluate('() => window.__hacked') is None, 'names with HTML in them stay text everywhere')
 
     here = proxied('127.0.0.1', privateNetwork=True)
     d.s.call('POST', '/api/profiles/save', {'profiles': [h.profile('mine', 'Mine', here, automationPort=True)]})

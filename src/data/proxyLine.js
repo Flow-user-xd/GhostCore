@@ -1,4 +1,4 @@
-// Reads one line with a proxy in it, however its seller writes it, and writes proxies in one format that keeps everything.
+// Reads one line with a proxy in it, however its seller writes it.  (The server writes them, _proxy_line in server.py: this page does not know the passwords.)
 //
 //   ip:port                      ip:port:user:password        user:password:ip:port
 //   user:password@ip:port        ip:port@user:password        socks5://user:password@ip:port      [2001:db8::1]:1080:user:password
@@ -72,18 +72,11 @@
     return { type: type || (HTTP_PORTS.includes(Number(found[1])) ? 'HTTP' : 'SOCKS5'), ip: found[0], port: String(Number(found[1])), username: found[2], password: found[3], guessed };
   }
 
-  // One line that says everything: type, login (also with : and @ in it), address.  parse() reads it back unchanged.
-  function format(px) {
-    const who = px.username || px.password ? encodeURIComponent(px.username || '') + (px.password ? ':' + encodeURIComponent(px.password) : '') + '@' : '';
-    const host = String(px.ip || '');
-    return `${String(px.type || 'SOCKS5').toLowerCase()}://${who}${host.includes(':') ? '[' + host + ']' : host}:${px.port}`;
-  }
-
   // The same proxy for the same customer: a second import of a list changes it instead of adding it again.
   const key = px => `${String(px.ip || '').trim().toLowerCase()}|${String(px.port || '').trim()}|${px.username || ''}`;
   const address = px => `${String(px.ip || '').trim()}:${String(px.port || '').trim()}`;
 
-  const api = { parse, format, key, address, isPort };
+  const api = { parse, key, address, isPort };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.GCProxy = api;
 })(typeof window !== 'undefined' ? window : this);

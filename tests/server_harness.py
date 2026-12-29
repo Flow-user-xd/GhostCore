@@ -19,7 +19,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 TOKEN = 'unit-test-token-0123456789abcdef0123456789'
 CHROMIUM = os.environ.get('GHOSTCORE_TEST_CHROMIUM', '/opt/pw-browsers/chromium-1243/chrome-linux64/chrome')
 UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36'
-SKIP = shutil.ignore_patterns('.git', '__pycache__', 'browser_core*', 'tests', '*.log', 'ghostcore.token', 'profiles.json*', 'proxies.json*', 'activity.json*', 'settings.json*', 'templates.json*', 'host_snapshot.json', 'backups', '_pre_fix_backup', '_retired')
+SKIP = shutil.ignore_patterns('.git', '__pycache__', 'browser_core*', 'tests', '*.log', 'ghostcore.token', 'profiles.json*', 'proxies.json*', 'activity.json*', 'settings.json*', 'templates.json*', 'extension_library', 'timetable.json*', 'recycle_bin.json*', 'auto_backup.json*', 'password.json*', 'script_tokens.json*', 'host_snapshot.json', 'backups', '_pre_fix_backup', '_retired')
 
 
 def need_browser():

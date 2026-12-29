@@ -1,17 +1,21 @@
-"""src/data/proxyLine.js: one line with a proxy in it is read however its seller writes it, and written so that nothing is lost.
+"""src/data/proxyLine.js: one line with a proxy in it is read however its seller writes it.  The export (server.py) writes lines from which nothing is lost.
 Needs `node`; skipped without it.
 Run: python -m unittest tests.test_proxy_line -v"""
 import json
 import os
 import shutil
 import subprocess
+import sys
 import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import server  # noqa: E402
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 NODE = shutil.which('node')
 JS = """const G = require(process.argv[1]);
 const lines = JSON.parse(process.argv[2]);
-process.stdout.write(JSON.stringify(lines.map(l => { const p = G.parse(l); return p && [p.type, p.ip, p.port, p.username, p.password, p.guessed, G.format(p), JSON.stringify({ ...G.parse(G.format(p)), guessed: p.guessed }) === JSON.stringify(p), G.key(p)]; })));"""
+process.stdout.write(JSON.stringify(lines.map(l => { const p = G.parse(l); return p && [p.type, p.ip, p.port, p.username, p.password, p.guessed, G.key(p)]; })));"""
 
 READ = {
     # what is written: (type, address, port, user, password)
@@ -65,8 +69,11 @@ class ProxyLines(unittest.TestCase):
             self.assertEqual(tuple(got[:5]), READ[line], line)
 
     def test_what_is_exported_is_read_back_unchanged(self):
-        for line, got in zip(READ, self.ask(list(READ))):
-            self.assertTrue(got[7], f'{line} -> {got[6]}')
+        proxies = [dict(zip(('type', 'ip', 'port', 'username', 'password'), found)) for found in READ.values()]
+        proxies += [{'type': kind, 'ip': '198.51.100.9', 'port': '1080', 'username': 'b:o@b/ü', 'password': word} for kind, word in (('SOCKS4', "!*'()-_.~"), ('HTTP', 'a b\tc%41#?&=+'), ('SOCKS5', '✓😀:@'))]
+        lines = [server._proxy_line(px) for px in proxies]
+        for px, line, got in zip(proxies, lines, self.ask(lines)):
+            self.assertEqual(got and got[:6], [*px.values(), False], line)
 
     def test_other_lines_are_refused(self):
         for line, got in zip(NOT_A_PROXY, self.ask(NOT_A_PROXY)):
@@ -78,8 +85,8 @@ class ProxyLines(unittest.TestCase):
 
     def test_the_same_proxy_has_the_same_key_and_another_login_another_one(self):
         a, b, c = self.ask(['Gate.Example.com:1080:bob:one', 'http://bob:two@gate.example.com:1080', 'gate.example.com:1080:eve:one'])
-        self.assertEqual(a[8], b[8])
-        self.assertNotEqual(a[8], c[8])
+        self.assertEqual(a[6], b[6])
+        self.assertNotEqual(a[6], c[6])
 
 
 if __name__ == '__main__':

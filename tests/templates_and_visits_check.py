@@ -35,11 +35,11 @@ POOL = [proxy(1, 'DE', 'Frankfurt, Germany', network='Example Hosting GmbH', net
 class Page:
     def __init__(self, browser, server):
         self.s = server
-        self.ctx = browser.new_context(viewport={'width': 1500, 'height': 1000}, accept_downloads=True, extra_http_headers={'X-GhostCore-Token': h.TOKEN})
+        self.ctx = browser.new_context(viewport={'width': 1500, 'height': 1000}, accept_downloads=True)
         self.page = p = self.ctx.new_page()
         p.on('pageerror', lambda e: problems.append('page error: ' + str(e)))
         p.on('dialog', lambda d: (problems.append('a browser message window came up: ' + d.message[:80]), d.accept()))
-        p.goto(f'http://127.0.0.1:{server.port}/')
+        p.goto(f'http://127.0.0.1:{server.port}/?gc_token={h.TOKEN}')
         p.wait_for_selector('.btn-row-menu')
         p.wait_for_function('() => window.GC_HOST !== undefined && window.__GHOSTCORE_STATE__.activity')
         p.wait_for_timeout(100)

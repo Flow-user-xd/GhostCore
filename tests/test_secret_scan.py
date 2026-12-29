@@ -25,10 +25,11 @@ class SecretScanTests(unittest.TestCase):
     def test_private_file_names_blocked(self):
         with tempfile.TemporaryDirectory() as d:
             for name in ('profiles.json', 'proxies.json', 'proxies.json.bak', 'a/profiles.json', 'x.bak', 'ghostcore.log', 'ghostcore.token', 'profiles.json.bak.1', 'proxies.json.corrupt-20260101-000000', 'cookies_Rig_prof-1.json',
-                         'profiles-2026-12-26.json', 'proxies-2026-12-26.json', 'host_snapshot.json', 'activity.json', 'settings.json', 'settings.json.bak', 'templates.json',
+                         'profiles-2026-12-26.json', 'proxies-2026-12-26.json', 'host_snapshot.json', 'activity.json', 'settings.json', 'settings.json.bak', 'templates.json', 'timetable.json', 'recycle_bin.json', 'auto_backup.json', 'password.json', 'script_tokens.json', 'ghostcore_backup_2026-12-29T12-00-00.json', 'x/ghostcore_backup_PC_2026-12-29.json',
                          'ghostcore_start.log', 'Shop Berlin 2026-12-28.gcprofile', 'moved/x.GCPROFILE'):
                 self.assertTrue(secret_scan.scan_file(self.write(d, name, '{}')), name)
             self.assertTrue(secret_scan.scan('backups/anything.txt', b'x'))
+            self.assertTrue(secret_scan.scan('extension_library/abc/manifest.json', b'x'))
             self.assertTrue(secret_scan.scan('activity.json.corrupt-20260101-000000', b'{}'))
             self.assertFalse(secret_scan.scan('.vscode/settings.json', b'{}'), 'the settings of an editor')
             self.assertFalse(secret_scan.scan('src/templates.json', b'{}'), 'some other program\'s templates')

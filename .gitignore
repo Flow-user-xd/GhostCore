@@ -30,6 +30,8 @@ proxies.json
 proxies.json.*
 # one copy a day of the two files above
 backups/
+# the extensions of the profiles: other people's programs, each with a licence of its own
+extension_library/
 *.tmp
 *.corrupt-*
 *.bak.*
@@ -60,10 +62,17 @@ desktop.ini
 # Files moved aside by tools/retire_dead_files.py
 _retired/
 
-# How much traffic each profile and proxy used, the last address of every profile; the settings of the dashboard; the templates for new profiles
+# How much traffic each profile and proxy used, the last address of every profile; the settings of the dashboard; the templates for new profiles; deleted profiles; where the
+# automatic backup goes, with its key; the password of the dashboard; fingerprints of tokens for scripts; backup files
 /activity.json*
 /settings.json*
 /templates.json*
+/timetable.json*
+/recycle_bin.json*
+/auto_backup.json*
+/password.json*
+/script_tokens.json*
+ghostcore_backup*.json
 
 # What this PC's real browser reports (screen, graphics card, ...)
 host_snapshot.json

@@ -123,16 +123,18 @@ class Addresses(OwnFiles):
         self.assertEqual((info['exit'], info['warnings']), ('', []))
         self.assertEqual(self.activity.last_exit('p-1')['ip'], BERLIN['exitIp'], 'the last known address stays')
 
+    VISITOR = mock.Mock(headers={}, is_script=lambda: False)
+
     def test_what_the_dashboard_gets(self):
         self.open(0, BERLIN)
         self.open(0, PARIS)
         with mock.patch.object(server, 'sweep_closed_browsers'):
-            answer = server.api_profiles_active(None, {})
+            answer = server.api_profiles_active(self.VISITOR, {})
         self.assertIn('Paris', answer['warnings']['p-1']['text'])
         self.assertIn('Paris', ' '.join(answer['notes']['p-1']))
         server.running_processes['p-1']['started_at'] -= 3600
         with mock.patch.object(server, 'sweep_closed_browsers'):
-            self.assertEqual(server.api_profiles_active(None, {})['warnings'], {}, 'an old warning is not announced again to a page that is opened later')
+            self.assertEqual(server.api_profiles_active(self.VISITOR, {})['warnings'], {}, 'an old warning is not announced again to a page that is opened later')
 
 
 class Counting(OwnFiles):
@@ -232,7 +234,7 @@ class Api(unittest.TestCase):
     def test_settings_and_counters_over_http(self):
         with Server([profile('p-1')], [dict(PROXY, id='px-1')], env={'GHOSTCORE_ENGINE_CHECK': '0'}) as s:
             status, answer = s.call('GET', '/api/settings')
-            self.assertEqual((status, set(answer['settings'])), (200, set(app_settings.SWITCHES)))
+            self.assertEqual((status, set(answer['settings'])), (200, set(app_settings.CHANGEABLE)))
             status, answer = s.call('POST', '/api/settings', {'askCountryChange': True})
             self.assertEqual((status, answer['settings']['askCountryChange']), (200, True))
             for bad in ({'askCountryChange': 'yes'}, {'nope': True}, {'engineLater': '1'}, {}):

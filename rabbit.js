@@ -297,13 +297,13 @@
     if (!badge) {
       badge = document.createElement('div');
       badge.id = 'omni-rabbit-speed-badge';
-      badge.style.cssText = 'position: fixed; bottom: 14px; right: 18px; z-index: 2147483646; background: rgba(255, 255, 255, 0.96); border: 1px solid #cbd3df; border-radius: 20px; padding: 5px 14px; font-family: Inter, system-ui, sans-serif; font-size: 11px; color: #5b6778; display: flex; align-items: center; gap: 8px; backdrop-filter: blur(10px); cursor: pointer; user-select: none; box-shadow: 0 4px 16px rgba(15,27,51,0.18); transition: transform 0.15s ease, border-color 0.2s ease;';
+      badge.style.cssText = 'position: fixed; bottom: 14px; right: 18px; z-index: 2147483646; background: var(--bg-card); border: 1px solid var(--border-strong); border-radius: 20px; padding: 5px 14px; font-family: Inter, system-ui, sans-serif; font-size: 11px; color: var(--text-muted); display: flex; align-items: center; gap: 8px; backdrop-filter: blur(10px); cursor: pointer; user-select: none; box-shadow: 0 4px 16px rgba(var(--shade), 0.18); transition: transform 0.15s ease, border-color 0.2s ease;';
       badge.title = 'Click to change rabbit companion speed';
       (document.body || document.documentElement).appendChild(badge);
     }
     function updateBadgeText() {
       if (badge && SPEED_PRESETS[currentMode]) {
-        badge.innerHTML = `<span style="font-size: 13px;">🐰</span><span>Speed: <strong style="color: #1d4ed8;">${SPEED_PRESETS[currentMode].label}</strong></span><span style="font-size: 9px; opacity: 0.7; background: rgba(29,78,216,0.1); padding: 1px 5px; border-radius: 4px; margin-left: 2px;">Click to switch</span>`;
+        badge.innerHTML = `<span style="font-size: 13px;">🐰</span><span>Speed: <strong style="color: var(--primary);">${SPEED_PRESETS[currentMode].label}</strong></span><span style="font-size: 9px; background: rgba(var(--blue), 0.1); padding: 1px 5px; border-radius: 4px; margin-left: 2px;">Click to switch</span>`;
       }
     }
     updateBadgeText();

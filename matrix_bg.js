@@ -15,6 +15,7 @@
   document.body.insertBefore(canvas, document.body.firstChild);
 
   const ctx = canvas.getContext('2d', { alpha: true });
+  const tones = () => (document.documentElement.dataset.theme === 'dark' ? { near: '125, 167, 255', far: '136, 152, 184' } : { near: '29, 78, 216', far: '71, 85, 105' });
   let width = 0;
   let height = 0;
   let dpr = window.devicePixelRatio || 1;
@@ -93,12 +94,12 @@
 
       if (this.glow > 0.1) {
         // Muted stealth cyan/slate - soft and dark, never blinding
-        context.fillStyle = `rgba(29, 78, 216, ${this.alpha})`;
-        context.shadowColor = 'rgba(29, 78, 216, 0.25)';
+        context.fillStyle = `rgba(${tones().near}, ${this.alpha})`;
+        context.shadowColor = `rgba(${tones().near}, 0.25)`;
         context.shadowBlur = this.glow * 3;
       } else {
         // Deep subtle slate/zinc resting dot
-        context.fillStyle = `rgba(71, 85, 105, ${this.alpha})`;
+        context.fillStyle = `rgba(${tones().far}, ${this.alpha})`;
         context.shadowBlur = 0;
       }
       context.fill();

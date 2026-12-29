@@ -124,7 +124,7 @@ class ProxyBridge:
     _SPOKEN = {}                 # (configured type, address, port) -> (what it really speaks, TLS, when it last worked)
 
     def __init__(self, remote_type, remote_ip, remote_port, username="", password="", auth_token="", ready_wait=None, devtools_grace=None,
-                 connect_timeout=15, local_port=0, private_network=False):
+                 connect_timeout=15, local_port=0, private_network=False, tls_only=False):
         self.auth_token = str(auth_token or "")      # when set, clients must present it (Proxy-Authorization: Basic ghostcore:<token>)
         # The browser's first requests can arrive before the extension that answers our login challenge has started.
         # The extension reports in with a ping (READY_PATH); until then a request that has no credentials waits (up to
@@ -165,6 +165,7 @@ class ProxyBridge:
         self.refuse_local = not private_network and is_local_address(self.remote_ip)
         self.has_login = bool(self.username or self.password)     # some providers use a token as the name and no password
         self.tls = False                                            # the proxy itself speaks TLS (found out in _auto_detect_protocol)
+        self.tls_only = bool(tls_only) and self.remote_type == "HTTPS"       # the person wants an error rather than a login that travels unencrypted
         self._spoken_key = (self.remote_type, self.remote_ip, self.remote_port)
         self._unsure = False                       # what it speaks is only remembered, or guessed because it could not be asked
         self.server_socket = None
@@ -192,6 +193,9 @@ class ProxyBridge:
     def _auto_detect_protocol(self):
         """Find out what the remote proxy really speaks: sellers call a plain HTTP proxy "HTTPS" and mix up SOCKS and HTTP.
         An answer that worked is remembered for an hour, so the next start of a profile does not ask again."""
+        if self.tls_only:
+            self.tls, self._unsure = True, False
+            return
         known = self._SPOKEN.get(self._spoken_key)
         if known and time.time() - known[2] < 3600:
             self.remote_type, self.tls, self._unsure = known[0], known[1], True
@@ -282,7 +286,8 @@ class ProxyBridge:
             except ssl.SSLCertVerificationError:
                 raise UpstreamError("protocol", "the HTTPS proxy's certificate is not valid, so the login was not sent")
             except (ssl.SSLError, OSError) as e:
-                raise UpstreamError("protocol", f"no secure connection to the HTTPS proxy ({e})")
+                raise UpstreamError("protocol", 'the proxy does not answer encrypted, and it is set to "Encrypted only", so its login was not sent' if self.tls_only
+                                    else f"no secure connection to the HTTPS proxy ({e})")
         return s
 
     # ── Traffic ──────────────────────────────────────────────────
@@ -320,7 +325,8 @@ class ProxyBridge:
         """Remember how the last connection through the remote proxy went (shown in the dashboard; never a password)."""
         if error is None:
             self.stats["connected"] += 1
-            self._SPOKEN[self._spoken_key] = (self.remote_type, self.tls, time.time())
+            if not self.tls_only:
+                self._SPOKEN[self._spoken_key] = (self.remote_type, self.tls, time.time())
             if self.stats["last_error"] and self.stats["last_error"]["kind"] != "target":
                 self.stats["last_error"] = None                     # it works again
             return
@@ -968,8 +974,8 @@ class ProxyBridge:
         return host, port, path
 
 
-def start_local_proxy_tunnel(ptype, ip, port, username="", password="", auth_token="", private_network=False):
+def start_local_proxy_tunnel(ptype, ip, port, username="", password="", auth_token="", private_network=False, tls_only=False):
     """Start a local HTTP proxy bridge and return (bridge, local_port)."""
-    bridge = ProxyBridge(ptype, ip, int(port), username, password, auth_token, private_network=private_network)
+    bridge = ProxyBridge(ptype, ip, int(port), username, password, auth_token, private_network=private_network, tls_only=tls_only)
     local_port = bridge.start()
     return bridge, local_port

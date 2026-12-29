@@ -24,6 +24,7 @@ import activity
 import cdp_client
 import check_proxy
 import check_rules
+import data_saver
 import gpu_strings
 import host_info
 import profile_rules
@@ -205,7 +206,7 @@ def open_profile(arguments, place, engine, stopped=None, **asked):
     stopped = stopped or threading.Event()
     folder, site, details = tempfile.mkdtemp(prefix=FOLDER), Site(), {}
     stand_in = ear = watch = bridge = pid = None
-    given, log, switches = dict(arguments, custom_extensions=[], **place), os.path.join(folder, 'network.json'), [IN_VIEW]
+    given, log, switches = dict(arguments, custom_extensions=[], saver=None, **place), os.path.join(folder, 'network.json'), [IN_VIEW]
     if place.get('timezone_id'):
         asked['tz'] = place['timezone_id']
     if place.get('geolocation'):
@@ -215,7 +216,7 @@ def open_profile(arguments, place, engine, stopped=None, **asked):
         if arguments.get('proxy_str'):
             ear = check_proxy.Ear(own=True)
             stand_in = check_proxy.StandIn('socks5' if stealth_engine.bridge_type_of(arguments['proxy_str']).upper().startswith('SOCKS') else 'http', ear.port)
-            given.update(proxy_str=stand_in.address, proxy_user=check_proxy.USER, proxy_pass=check_proxy.PASSWORD, private_network=False)
+            given.update(proxy_str=stand_in.address, proxy_user=check_proxy.USER, proxy_pass=check_proxy.PASSWORD, private_network=False, tls_only=False)
             switches, first = [IN_VIEW, '--log-net-log=' + log], 'http://leak.test/page'
             watch = check_proxy.Connections(lambda: details.get('pid')).start()             # from the browser's first moment on
         _allow(stealth_engine.resolve_user_data_dir(folder, given['profile_id'], given['name']), *(['geolocation'] if place.get('geolocation') else []))
@@ -404,6 +405,8 @@ def choices(profile, host, report, place, seen=None):
         real = profile_rules.family_name(family)
         out.append(f'The profile says it has a graphics card called {card.name}. The real card is {"of another generation" if kin == "maker" else "from " + profile_rules.MAKER_NAMES[family[0]]} ({real}). '
                    'Only the name is changed: what the card can do and the pictures it draws are those of the real one, and a website that knows the cards well can notice.')
+    if data_saver.clean(profile.get('saver')):
+        out.append(f"It leaves out {data_saver.words(profile['saver'])} to save traffic. A website can notice that these are never loaded.")
     if profile.get('automationPort') is True:
         out.append('The automation port is open while this profile runs: any program on this PC can use it to control the browser and read its cookies.')
     if proxied and proxy.get('privateNetwork') is True:

@@ -1,3 +1,22 @@
+// Light, dark, or what Windows says (Settings, "Look and language").  Kept in this browser, and set before anything is drawn.
+window.GC_LOOK = (function () {
+  var media = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+  function chosen() {
+    try {
+      var l = localStorage.getItem('ghostcore-look');
+      return l === 'dark' || l === 'system' ? l : 'light';
+    } catch (e) { return 'light'; }
+  }
+  function apply() {
+    var l = chosen();
+    document.documentElement.dataset.theme = l === 'dark' || (l === 'system' && media && media.matches) ? 'dark' : 'light';
+    window.dispatchEvent(new Event('resize'));       // the background is a drawing: it draws itself once more
+  }
+  apply();
+  if (media && media.addEventListener) media.addEventListener('change', apply);
+  return { chosen: chosen, set: function (l) { try { localStorage.setItem('ghostcore-look', l); } catch (e) { /* only until the page is closed, then */ } apply(); } };
+})();
+
 // Reads the installed Chromium version before the dashboard scripts run.
 // Kept as an external file (not inline) so the Content-Security-Policy can forbid inline scripts.
 try {
@@ -9,6 +28,7 @@ try {
     window.detectedMajorVersion = data.major;
     window.GC_ICON = data.icon === true;             // GhostCore runs without a window and has an icon beside the clock
     window.detectedFullVersion = data.full;
+    window.GC_BUILD = data.build || 'old';           // which version of the program answers (one from before 29 December 2026 does not say)
   }
 } catch (e) { /* the defaults below */ }
 if (!window.detectedMajorVersion) {
@@ -48,6 +68,11 @@ window.GC_HOST = null;
   if (!realFetch) return;
   window.fetch = function () {
     return realFetch.apply(this, arguments).then(function (res) {
+      if (res && res.headers.get('X-GhostCore-Locked') && !shown) {      // the dashboard has locked itself: the page that asks for the password comes instead of this one
+        shown = true;
+        location.reload();
+        return res;
+      }
       if (res && res.status === 401 && !shown && document.body) {
         shown = true;
         var bar = document.createElement('div');

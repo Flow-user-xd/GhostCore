@@ -12,8 +12,11 @@ import subprocess
 import cdp_client
 import cdp_pipe
 import client_hints
+import data_saver
+import extension_library
 import gpu_strings
 import host_info
+import profile_move
 import profile_rules
 import voices
 from proxy_bridge import split_host_port
@@ -326,14 +329,33 @@ def on_the_network(path):
     return str(path or '').strip().strip('"').replace('/', '\\').startswith('\\\\')
 
 
-def usable_extensions(paths, user_data_dir):
-    """(folders for --load-extension, notes for the person about the ones that cannot be used)."""
+library = None                                      # the extension library (extension_library.Library), set by the server
+
+
+def _from_library(ref, user_data_dir, renew):
+    """(folder, note) for "lib:<name>"."""
+    ext_id = ref[len(extension_library.MARK):]
+    try:
+        found = library.put_into(ext_id, user_data_dir, renew) if library else None
+        return found, None if found else f'The extension "{ext_id[:60]}" was not loaded: it is not in the library of this PC. Get it under "Extensions..." (the three dots at the top), or take it out of the profile.'
+    except (OSError, shutil.Error) as e:
+        return None, f'The extension "{ext_id[:60]}" was not loaded: it could not be copied into the profile ({getattr(e, "strerror", None) or e}).'
+
+
+def usable_extensions(paths, user_data_dir, renew=True):
+    """(folders for --load-extension, notes for the person about the ones that cannot be used).  `renew=False`: the browser of the profile is open, nothing under it is replaced."""
     good, notes = [], []
     for p in paths or []:
         if on_the_network(p):
             notes.append(f'The extension "{str(p)[:120]}" was not loaded: it is on another computer. Copy it to this PC and add it again.')
             continue
-        found = resolve_and_unpack_extension(p, user_data_dir)
+        if isinstance(p, str) and p.startswith(extension_library.MARK):
+            found, note = _from_library(p, user_data_dir, renew)
+            if note:
+                notes.append(note)
+                continue
+        else:
+            found = resolve_and_unpack_extension(p, user_data_dir)
         if not found:
             notes.append(f'The extension "{os.path.basename(str(p).rstrip(chr(92) + "/")) or p}" was not loaded: no usable extension at that place.')
         elif ',' in found:                          # Chrome separates the folders with commas and knows no way to write one
@@ -346,8 +368,11 @@ def usable_extensions(paths, user_data_dir):
 WRITTEN_AT_LAUNCH = ('config.js', 'proxy_auth.js', 'inject.js')      # files of the extension that GhostCore writes itself
 
 
-def _copy_extension(ext_dir, offered=()):
-    """The page protection's files, fresh from the program's folder.  `offered`: the voices for reading aloud it has to offer (voices.for_profile).  A file that cannot be copied stops the launch: with an old or missing page script the
+SAVER_FILE = 'saver_rules.json'
+
+
+def _copy_extension(ext_dir, offered=(), leave_out=()):
+    """The page protection's files, fresh from the program's folder.  `offered`: the voices for reading aloud it has to offer (voices.for_profile); `leave_out`: the rules for what is not loaded (data_saver.rules).  A file that cannot be copied stops the launch: with an old or missing page script the
     profile would show this PC.  Files that no longer belong to the extension are removed."""
     os.makedirs(ext_dir, exist_ok=True)
     wanted = os.listdir(EXTENSION_TEMPLATE_DIR)
@@ -366,10 +391,15 @@ def _copy_extension(ext_dir, offered=()):
                 os.unlink(os.path.join(ext_dir, item))
             except OSError:
                 pass
-    _renew_version(ext_dir, offered)
+    if leave_out:
+        # Header rules an older version of this extension has stored in the profile must not come back to life with the permission these rules need.
+        for own in profile_move.extension_ids(ext_dir):
+            shutil.rmtree(os.path.join(os.path.dirname(ext_dir), 'Default', 'DNR Extension Rules', own), ignore_errors=True)
+        _write_extension_file(ext_dir, SAVER_FILE, json.dumps(leave_out))
+    _renew_version(ext_dir, offered, bool(leave_out))
 
 
-def _renew_version(ext_dir, offered=()):
+def _renew_version(ext_dir, offered=(), saves=False):
     """Make the browser take the extension's files of THIS start.  It stores the service worker of an extension, with every file that one reads, at the first start and goes on
     using that copy as long as the extension's version and the worker's file name are the same.  So from the second start on, the worker had the bridge password of the first
     one: it never reported in, the first page waited three seconds for it, and tabs opened by a script did not load.  Its code was the one from the first start as well,
@@ -383,6 +413,9 @@ def _renew_version(ext_dir, offered=()):
         manifest['version_name'] = own                                                       # what chrome://extensions shows
         manifest['background']['service_worker'] = f'{stamp}_{worker}'
         manifest['tts_engine'] = voices.manifest_entry(offered)
+        if saves:                                                                            # (only a profile that leaves something out has the permission for it)
+            manifest['permissions'].append('declarativeNetRequest')
+            manifest['declarative_net_request'] = {'rule_resources': [{'id': 'saver', 'enabled': True, 'path': SAVER_FILE}]}
         with open(os.path.join(ext_dir, worker), encoding='utf-8') as f:
             code = f.read()
     except (OSError, ValueError, KeyError, TypeError) as e:
@@ -397,7 +430,7 @@ def _worker_of(ext_dir):
         return json.load(f)['background']['service_worker']
 
 
-def prepare_profile_extension(profile_id, user_data_dir, webgl_vendor, webgl_renderer, cpu_cores, memory_gb, timezone_id="", width=1920, height=1080, useragent="", fingerprint_seed=None, locale="", accept_language="", webrtc="Engine", cdp_workers=None, os_name=None, beyond_pc=False, proxied=False):
+def prepare_profile_extension(profile_id, user_data_dir, webgl_vendor, webgl_renderer, cpu_cores, memory_gb, timezone_id="", width=1920, height=1080, useragent="", fingerprint_seed=None, locale="", accept_language="", webrtc="Engine", cdp_workers=None, os_name=None, beyond_pc=False, proxied=False, saver=None):
     """Create this profile's own copy of the extension with its settings (config.js); returns the folder."""
     ext_dir = os.path.join(user_data_dir, 'ghostcore_ext')
     webgpu_vendor, webgpu_arch = gpu_strings.webgpu_adapter(webgl_renderer)
@@ -414,7 +447,7 @@ def prepare_profile_extension(profile_id, user_data_dir, webgl_vendor, webgl_ren
     ua_override = build_ua_override_params(useragent or '', webgl_vendor, webgl_renderer, accept_language, locale, fingerprint_seed, profile_id, os_name)
     languages = [l for l in ua_override.get('acceptLanguage', '').split(',') if l]
     offered, shown = voices.for_profile(languages[0] if languages else locale, host_info.installed_voices())
-    _copy_extension(ext_dir, offered)
+    _copy_extension(ext_dir, offered, data_saver.rules(saver))
     ua_meta = ua_override.get('userAgentMetadata', {})
     mode = profile_rules.webrtc_mode(webrtc)
     worker_script = '' if use_cdp_workers else build_worker_shim(
@@ -969,13 +1002,14 @@ def ignores_load_extension(chrome_path):
 WINDOW_SECONDS = 30          # how long a browser that answers may take for its first window
 
 
-def launch_stealth_profile(profile_id, name, width, height, useragent, proxy_str, port=None, url="about:blank", webgl_vendor="Google Inc. (NVIDIA)", webgl_renderer="ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 (0x00002206) Direct3D11 vs_5_0 ps_5_0, D3D11)", cpu_cores=8, memory_gb=16, proxy_user="", proxy_pass="", timezone_id="America/New_York", custom_extensions=None, fingerprint_seed=None, locale="", accept_language="", webrtc="Engine", os_name=None, beyond_pc=False, geolocation=None, port_reserved=False, wait=False, details=None, keep_cache=True, private_network=False, engine=None, profiles_dir=None, more_switches=(), keep_open=True):
+def launch_stealth_profile(profile_id, name, width, height, useragent, proxy_str, port=None, url="about:blank", webgl_vendor="Google Inc. (NVIDIA)", webgl_renderer="ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 (0x00002206) Direct3D11 vs_5_0 ps_5_0, D3D11)", cpu_cores=8, memory_gb=16, proxy_user="", proxy_pass="", timezone_id="America/New_York", custom_extensions=None, fingerprint_seed=None, locale="", accept_language="", webrtc="Engine", os_name=None, beyond_pc=False, geolocation=None, port_reserved=False, wait=False, details=None, keep_cache=True, private_network=False, tls_only=False, saver=None, engine=None, profiles_dir=None, more_switches=(), keep_open=True):
     """Start the browser of one profile; returns (process id, DevTools port or None, proxy bridge or None).
     `port`: open this DevTools port (or the next free one), so that other programs on this PC can drive the browser.  None, the rule: no port; GhostCore has a private
     line to the browser (cdp_pipe), which is in details['where'].
     `keep_cache`: False empties the browser's cache first (pictures, scripts ...); cookies and logins are not part of it.
     `port_reserved`: the caller holds `port` (cdp_client.reserve_port) and gives it back itself.
-    `private_network`: the proxy leads into a private network and pages may use it (see ProxyBridge).
+    `private_network`: the proxy leads into a private network and pages may use it; `tls_only`: an HTTPS proxy that is used encrypted or not at all (see ProxyBridge).
+    `saver`: what the profile leaves out to save traffic (data_saver.py).
     `engine`: another browser program than CHROME_EXEC (firewall.direct_engine).
     `profiles_dir`, `more_switches`, `keep_open`: for a check of the profile (profile_check.py), which must not touch its folder: another place for that folder, more launch
     switches, and whether the window may stay open when GhostCore ends.
@@ -1023,7 +1057,8 @@ def launch_stealth_profile(profile_id, name, width, height, useragent, proxy_str
         webrtc=webrtc,
         os_name=os_name,
         beyond_pc=beyond_pc,
-        proxied=bool(proxy_str)
+        proxied=bool(proxy_str),
+        saver=saver
     )
     if ',' in ext_dir:
         notes.append(f'The page protection could not be loaded: the folder "{user_data_dir}" contains a comma, which the browser cannot take in a list of extensions.')
@@ -1092,7 +1127,7 @@ def launch_stealth_profile(profile_id, name, width, height, useragent, proxy_str
             bridge_secret = secrets.token_urlsafe(24) if _bridge_auth_enabled() else ''
             try:
                 from proxy_bridge import start_local_proxy_tunnel
-                active_bridge, local_px_port = start_local_proxy_tunnel(ptype, px_ip, px_port, proxy_user, proxy_pass, auth_token=bridge_secret, private_network=private_network)
+                active_bridge, local_px_port = start_local_proxy_tunnel(ptype, px_ip, px_port, proxy_user, proxy_pass, auth_token=bridge_secret, private_network=private_network, tls_only=tls_only)
             except Exception as e:
                 # There is no way around the bridge any more: the browser cannot log in to a proxy by itself, and it speaks no SOCKS login at all.
                 raise LaunchError(f'The connection to the proxy could not be prepared ({e}). Nothing was started.') from e
@@ -1211,7 +1246,7 @@ def _saved_bridge_login(user_data_dir):
         return None, ''
 
 
-def reattach_profile(where, pid, user_data_dir, record, proxy_str='', proxy_user='', proxy_pass='', private_network=False):
+def reattach_profile(where, pid, user_data_dir, record, proxy_str='', proxy_user='', proxy_pass='', private_network=False, tls_only=False):
     """GhostCore was restarted while this browser stayed open: give it back what ended with the old GhostCore, the proxy connection (same local
     port and password) and the DevTools overrides (time zone, location, user agent ...).  `where`: the browser's private line or its port.  `record` is what the launch
     wrote down (cdp_client.read_runtime_marker).  Returns (bridge or None, notes for the person)."""
@@ -1227,7 +1262,7 @@ def reattach_profile(where, pid, user_data_dir, record, proxy_str='', proxy_user
         else:
             try:
                 from proxy_bridge import ProxyBridge
-                bridge = ProxyBridge(bridge_type_of(proxy_str), host, px_port, proxy_user, proxy_pass, secret, local_port=bridge_port, private_network=private_network)
+                bridge = ProxyBridge(bridge_type_of(proxy_str), host, px_port, proxy_user, proxy_pass, secret, local_port=bridge_port, private_network=private_network, tls_only=tls_only)
                 bridge.start()
                 bridge.mark_ready('extension')               # it has been logged in before; nothing has to wait for it
             except OSError as e:

@@ -13,6 +13,7 @@ platform and version. Asking the browser through DevTools avoids all three probl
 import contextlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -207,9 +208,63 @@ def all_cookies(conn):
     return conn.call('Storage.getCookies').get('cookies', [])
 
 
-def import_cookies(conn, parsed):
-    """Set cookies through the browser. Returns {'count', 'failed', 'errors', 'persistedSession', 'total'}."""
+# Endings below which names are given out one level further down: "shop.co.uk" is a website, "co.uk" is none.  (The browser has the whole list, but tells nobody.)
+_SECOND = set('ac asn asso biz co com edu ed firm gen go gob gov gouv govt gv id ind info inf int ltd me mil mobi mod muni ne net nhs nic nom nsw or org plc police pp pro qld res sch school store tm tur vic web'.split())
+
+
+def site_of(domain):
+    """The website a cookie belongs to: "shop.example.co.uk" -> "example.co.uk"."""
+    host = str(domain or '').strip().strip('.').lower()
+    parts = host.split('.')
+    if len(parts) < 3 or ':' in host or re.fullmatch(r'[\d.]+', host):
+        return host
+    return '.'.join(parts[-3:] if len(parts[-1]) == 2 and parts[-2] in _SECOND else parts[-2:])
+
+
+def websites(cookies):
+    """[{'site', 'count', 'session'}] by name; `session`: how many of them end with the browser."""
+    out = {}
+    for c in cookies:
+        one = out.setdefault(site_of(c.get('domain')), {'count': 0, 'session': 0})
+        one['count'] += 1
+        one['session'] += 1 if c.get('session') else 0
+    return [{'site': site, **out[site]} for site in sorted(out)]
+
+
+def _key(name, domain, path, partition):
+    return name, domain, path, json.dumps(partition, sort_keys=True) if partition else ''
+
+
+def delete_cookies(conn, cookies):
+    """Delete these ones (as the browser listed them) and leave all others alone: each is set once more, with an end that lies in the past."""
+    gone = []
+    for c in cookies:
+        param, _note = to_cdp_cookie(dict(c, hostOnly=not str(c.get('domain', '')).startswith('.')))
+        if param:
+            gone.append(dict(param, expires=1))
+    for i in range(0, len(gone), CHUNK):
+        kind, value = conn.send_many([('Storage.setCookies', {'cookies': gone[i:i + CHUNK]})])[0]
+        if kind != 'ok':                           # (one the browser takes exception to must not save the others)
+            conn.send_many([('Storage.setCookies', {'cookies': [one]}) for one in gone[i:i + CHUNK]])
+
+
+def delete_websites(conn, sites):
+    """Delete every cookie of these websites.  Returns (how many went, what is left)."""
+    before, wanted = all_cookies(conn), set(sites)
+    delete_cookies(conn, [c for c in before if site_of(c.get('domain')) in wanted])
+    left = all_cookies(conn)
+    return len(before) - len(left), left
+
+
+MODES = ('merge', 'sites', 'all')
+
+
+def import_cookies(conn, parsed, mode='merge'):
+    """Set cookies through the browser. Returns {'count', 'failed', 'errors', 'persistedSession', 'removed', 'total', 'sites'}.
+    `mode`: 'merge' leaves every other cookie alone; 'sites' removes the older ones of the websites that are in `parsed`, 'all' every older one.  They go after the new ones are in: when the
+    browser takes none of the new ones, nothing is lost."""
     now = time.time()
+    before = all_cookies(conn) if mode != 'merge' else []
     params, errors, persisted = [], [], 0
     for c in parsed:
         p, note = to_cdp_cookie(c, now)
@@ -220,28 +275,41 @@ def import_cookies(conn, parsed):
             persisted += 1
         params.append(p)
 
-    accepted = 0
+    accepted = []
     for i in range(0, len(params), CHUNK):
         chunk = params[i:i + CHUNK]
         kind, value = conn.send_many([('Storage.setCookies', {'cookies': chunk})])[0]
         if kind == 'ok':
-            accepted += len(chunk)
+            accepted += chunk
             continue
         # The browser rejects a whole batch when one cookie is invalid; retry one by one to find which.
         for single in chunk:
             kind, value = conn.send_many([('Storage.setCookies', {'cookies': [single]})])[0]
             if kind == 'ok':
-                accepted += 1
+                accepted.append(single)
             else:
                 errors.append(f"{single['name']}: {value}")
 
-    total = len(all_cookies(conn))
-    return {'count': accepted, 'failed': len(errors), 'errors': errors[:5], 'persistedSession': persisted, 'total': total}
+    removed = 0
+    if accepted and before:
+        new = {_key(p['name'], p.get('domain') or p['url'].split('://')[1].rstrip('/').lower(), p['path'], p.get('partitionKey')) for p in accepted}
+        sites = {site_of(k[1]) for k in new}
+        old = [c for c in before if (mode == 'all' or site_of(c.get('domain')) in sites) and _key(c.get('name'), c.get('domain'), c.get('path'), c.get('partitionKey')) not in new]
+        delete_cookies(conn, old)
+        removed = len(old)
+    return {'count': len(accepted), 'failed': len(errors), 'errors': errors[:5], 'persistedSession': persisted, 'removed': removed, **_state(all_cookies(conn))}
 
 
-def export_cookies(conn):
+def _state(cookies):
+    return {'total': len(cookies), 'sites': websites(cookies)}
+
+
+def export_cookies(conn, sites=None):
+    """All of them, or the ones of these websites."""
     out = []
     for c in all_cookies(conn):
+        if sites and site_of(c.get('domain')) not in sites:
+            continue
         item = {'domain': c.get('domain', ''), 'name': c.get('name', ''), 'value': c.get('value', ''),
                 'path': c.get('path', '/'), 'secure': bool(c.get('secure')), 'httpOnly': bool(c.get('httpOnly')),
                 'hostOnly': not str(c.get('domain', '')).startswith('.'), 'session': bool(c.get('session'))}

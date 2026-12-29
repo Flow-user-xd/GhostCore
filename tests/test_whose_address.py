@@ -54,7 +54,7 @@ class ATest(unittest.TestCase):
     """What "Test" on the Proxies page finds out and keeps."""
 
     def result(self, exit_geo, entry=None):
-        with mock.patch.object(server.geo_lookup, 'check_proxy', lambda *a: {'online': True, 'type': 'SOCKS5', 'latency': 90, 'notice': ''}), \
+        with mock.patch.object(server.geo_lookup, 'check_proxy', lambda *a, **more: {'online': True, 'type': 'SOCKS5', 'latency': 90, 'notice': ''}), \
                 mock.patch.object(server, 'resolve_exit_geo', lambda px: exit_geo), mock.patch.object(server, 'resolve_ip_geolocation', lambda ip: dict(entry or {'known': False})):
             return server.test_single_proxy(dict(PROXY, id='px-1'))
 

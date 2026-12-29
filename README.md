@@ -22,7 +22,8 @@ Separate browser profiles with their own fingerprint, proxy, cookies and storage
 ## What it does
 
 - **Profiles.** Each profile is its own Chromium user-data folder with its own fingerprint, hardware preset, screen, language, time zone, proxy, cookies and local
-  storage. Quick-random, bulk create (1 to 50), clone, start page, and a delete that can also erase what the browser stored.
+  storage. Quick-random, bulk create (1 to 50), clone, start page.
+- **Recycle bin.** A deleted profile stays there for 30 days with everything it had, cookies and logins included. "Undo" right after deleting, or later the three dots at the top. "Erase it for good now" in the question skips the bin.
 - **Groups, notes, "last used".** Put profiles into groups, write a note to each, search in both, show one group alone, and sort the list by name, group or last use.
 - **Throw-away profiles** (the three dots at the top). For one visit: such a profile opens at once, as a PC of its own, and is erased with everything in it when its browser is closed. See [Throw-away profiles](#throw-away-profiles).
 - **Templates** (the three dots at the top, or "Make a template of it" at a profile). What a group of new profiles has in common, typed once: kind of machine, proxy, start page, languages, extensions, group and more. "New profile",
@@ -33,9 +34,10 @@ Separate browser profiles with their own fingerprint, proxy, cookies and storage
 - **Proxy pool.** HTTP, HTTPS, SOCKS5 and SOCKS4. Paste them in any common notation (`ip:port:user:pass`, `user:pass@host:port`, `socks5://...`, IPv6 in brackets). A test logs in,
   opens a connection through the proxy, finds the real type and shows the address websites see, and whose it is: a hosting company, an internet provider, a company ... Many websites are stricter with addresses of hosting
   companies. When a proxy does not work the dashboard says why (wrong login, expired plan, not reachable ...).
-  All proxies run through a local bridge, so the browser never gets the login.
+  All proxies run through a local bridge, so the browser never gets the login. See [Proxies](#proxies).
 - **Traffic counter.** What goes through each profile and each proxy is counted, per month and in all (many proxies are paid by the gigabyte). The browser cache is kept between starts, which saves
   traffic; a switch in the profile empties it at every start instead.
+- **Leave out what costs traffic** (in the profile): pictures, video, advertising. The browser does not even ask for them. A website can notice it, and many captchas need their pictures, so nothing is left out unless you say so.
 - **Address watch.** GhostCore remembers where each profile came out the last time and says so when the country or a formerly steady address is another one, when an address of an internet provider has become one of a hosting
   company, or when two profiles come out at the same address. If you want, a start in another country waits for your yes (Settings).
 - **Kill switch** (Settings). A rule in the Windows Firewall that lets GhostCore's browser talk to this PC only: a profile with a proxy reaches the internet through GhostCore and its proxy or not at
@@ -45,15 +47,26 @@ Separate browser profiles with their own fingerprint, proxy, cookies and storage
 - **Check this profile** (the three dots at a profile, or its summary). GhostCore opens the profile once and compares it with an ordinary browser on this PC: about 140 checks (150 with a proxy) in plain words, what is
   wrong first, with what to do about it. The profile starts in an empty folder, so its cookies, logins and tabs are not touched, and no website is opened.
 - **Copy a report** for whoever helps you: versions, this PC, the last check, the last warnings. Proxy logins, addresses, names and codes are taken out, and you see the text before you copy it.
-- **Cookies.** Import and export (JSON or cookies.txt) through the browser itself. A stopped profile is read by a hidden browser that has no way to the network.
+- **Cookies.** Which websites have some in a profile, and how many; export or delete those of single websites; import (JSON or cookies.txt) that adds, replaces the ones of the same websites, or replaces all. The browser itself does it; a
+  stopped profile is read by a hidden browser that has no way to the network.
+- **Extensions** (the three dots at the top). Added once, for as many profiles as you like: by the address of its page in the Chrome Web Store, or from a folder, `.crx` or `.zip`. You see in plain words what it may do before it is added. See
+  [Extensions](#extensions).
+- **Timetable** (the three dots at the top). Opens profiles by the clock, also a whole group, and closes them again. A start that was missed because the PC was off is made up for until its end.
+- **Profiles from a list** (the three dots at the top). CSV, Excel or JSON, also as AdsPower and GoLogin export them: names, groups, notes, proxies, start pages and cookies. Fingerprints are not taken over: each profile becomes a PC of its own
+  that fits this one.
+- **Windows.** "Show window" at an open profile, and "Arrange the open windows...": side by side, one behind the other, or into the taskbar, on the screen you choose.
+- **Light or dark**, and keys: `Ctrl+K` finds a profile or a command, `?` shows the others (Settings, "Look and keys").
 - **Backup and restore** of profiles and proxies: without proxy passwords, or with them and encrypted with a password you choose. A restore adds what is missing, sets known profiles
   back, or replaces everything; nothing happens before you have chosen. Besides that, GhostCore keeps one copy a day of both lists for two weeks in `backups/`.
+- **Automatic backup** (Settings). An encrypted copy of all settings in a folder you choose, on a USB drive, another disk or in OneDrive, whenever something changed. See [Backups and the recycle bin](#backups-and-the-recycle-bin).
+- **Password for the dashboard** (Settings), with a lock that closes by itself when nobody uses it. See [Password and lock](#password-and-lock).
 - **Take a whole profile to another PC** (the three dots at a profile): one file with its settings, proxy login, cookies, website data, history, bookmarks and extensions, encrypted with a password you choose. On the other PC:
   the three dots at the top, "Bring in a profile from another PC". See [Moving a profile](#moving-a-profile-to-another-pc).
 - **No window of its own.** GhostCore runs with an icon beside the clock: a click opens the dashboard, a right-click shows the open profiles, starts one of the last used, or ends GhostCore.
 - **Command line export** of a profile (.bat file, Command Prompt, PowerShell), with a note on what is missing when a profile is started that way.
 - **Location and language.** With a proxy, both follow the proxy's exit address at every launch ("Match to the proxy automatically"). Switch that off to type your own coordinates and
   languages; the time zone keeps following the proxy. A profile with a proxy and no known position answers "location unavailable", never this PC's real position. Websites still have to ask.
+- **Access for scripts** (Settings). A token of its own for every script, with limited rights, to be taken back one by one. See [Scripts that drive a profile](#scripts-that-drive-a-profile-playwright-puppeteer).
 - **Browser engine** install, change and *go back to the one before* from the dashboard, and a notice when there is a newer one, with a button that installs it.
 
 ## How the protection is layered
@@ -78,7 +91,7 @@ start.bat
 ```
 
 `start.bat` looks for Python 3.10 or newer (and offers to install it), installs the one package in `requirements.txt` when it is missing, offers to install the portable Ungoogled
-Chromium (you pick a version; the download is checked against its published SHA-256) and starts the server. **The dashboard then opens in your browser by itself, already unlocked.**
+Chromium (you pick a version; the download is checked against its published SHA-256) and starts the server. **The dashboard then opens in your browser by itself, already logged in.**
 
 GhostCore has no window of its own: the black one closes by itself after a few seconds, and an icon stays beside the clock (Windows often hides new icons behind the small arrow there; drag it out to see it all the time). To end
 GhostCore, right-click the icon and choose Exit, or use the button on the Settings page. If profiles are open, you are asked whether their browsers are to be closed as well. `start.bat --window` keeps everything in the black window,
@@ -86,8 +99,10 @@ as it was before: useful when something does not work. Closing that window ends 
 
 Start it normally, not with "Run as administrator": then the browser cannot be given a private line, and GhostCore tells you so at the profile.
 
-The address it opens contains a code that works once. Your browser gets a session of its own, which ends after a week without use. If the dashboard is locked, just start GhostCore again:
-a second start does not disturb the running one, it only opens the dashboard. (Or paste the text of the file `ghostcore.token` into the lock page.)
+The address it opens contains a code that works once. Your browser gets a session of its own, which ends after a week without use. If it is over, just start GhostCore again:
+a second start does not disturb the running one, it only opens the dashboard. (Or paste the text of the file `ghostcore.token` into the page that says GhostCore is locked.)
+
+**After an update** (`git pull`, or files copied over the old ones) the running GhostCore is still the old one. The dashboard notices that and has a "Start again" button.
 
 Manual start:
 
@@ -190,6 +205,10 @@ GhostCore holds proxy logins and session cookies, so the dashboard is hardened o
 - **Login.** Every API call and every file needs one. `ghostcore.token` is the master key: scripts send it as `X-GhostCore-Token`. The browser never gets it: GhostCore opens the
   dashboard with a code that works once and for ten minutes, and the browser receives a signed session (`HttpOnly`, `SameSite=Strict`) that ends after a week without use and cannot be
   turned back into the token. Neither the token nor a code is ever written to the log. **Keep `ghostcore.token` private; it is in `.gitignore`.** Delete it to end all sessions.
+- **Proxy passwords stay in the server.** The dashboard runs in your everyday browser, beside its extensions. It gets a stand-in for every proxy password (`stand_in.py`), which is good for saving and testing but is no password. "Show" in
+  the editor, an export and an encrypted backup are the only ways one leaves GhostCore, and with a password for the dashboard it asks again first. (Moving a whole profile is the exception: the page encrypts that file itself, logins included.)
+- **Scripts get only what they need.** `ghostcore.token` opens everything. A token made under Settings, "Access for scripts", sees names and starts and stops profiles, and only if you allow it gets an automation port. It never sees proxies,
+  cookies or settings. `script_tokens.json` holds fingerprints of these tokens, not the tokens.
 - **Cross-site protection.** Requests with a foreign `Host` / `Origin`, or that the browser labels `Sec-Fetch-Site: cross-site`, are refused (blocks DNS rebinding and malicious web
   pages poking `localhost:3000`). No CORS headers are ever sent.
 - **Nothing is lost by a bad request.** Every request is checked completely before anything is stored; one that arrives empty, cut off or in the wrong shape changes nothing. The dashboard sends
@@ -212,8 +231,11 @@ GhostCore holds proxy logins and session cookies, so the dashboard is hardened o
 - **Strict CSP and security headers**; no inline scripts, no third-party requests — fonts are bundled (SIL OFL, see `assets/fonts`). Only the dashboard's own files are served (allow-list).
 - **Input validation**: profile ids, request sizes, start pages (http / https only), command lines and `.bat` files (no `shell=True` anywhere), extension archives (size limits), and extension folders on
   other computers (refused: Windows would send your account's password hash there).
-- **Secrets at rest.** Proxy passwords are sealed with **Windows DPAPI** (bound to your Windows account) and verified by a round trip before they replace the plain text; anything that cannot be
+- **Secrets at rest.** The password, the user name and the link for a new address of every proxy are sealed with **Windows DPAPI** (bound to your Windows account) and verified by a round trip before they replace the plain text; anything that cannot be
   sealed stays readable rather than being lost. This protects files at rest — backups, cloud-sync folders, copied folders, accidental commits. It does **not** protect against malware already running as you.
+  A list that comes from another PC or another Windows account cannot be opened: GhostCore says so and asks for the login again, instead of sending something senseless to the proxy.
+- **Extensions.** One from the Chrome Web Store is only used when it is signed with the key that belongs to its id. What it may do is shown before it is added, and again when a newer version wants more. It can still do all of that: an
+  extension that may read all websites can read your logins. One with the right to change the proxy could send a profile around its proxy; the kill switch prevents that.
 - **Supply chain.** The Chromium download comes from an address GhostCore builds itself from a checked release tag, must match its published SHA-256 (or `GHOSTCORE_CHROMIUM_SHA256`), and is unpacked
   beside the old engine, which stays available. The Python installer `start.bat` downloads is only started when its digital signature is valid.
 - **Checks and reports.** A check of a profile serves its test pages on `127.0.0.1` while it runs, takes a result only with a key made for that check, never gives the stand-in your proxy's login, and removes its temporary folders. Its
@@ -224,7 +246,7 @@ GhostCore holds proxy logins and session cookies, so the dashboard is hardened o
   changed, left out, swapped or cut off is noticed. On the way in, only files that such a profile can hold are written, below a new folder; an automation port or access to private addresses is never switched on by a file. The content
   itself is a whole browser, so open only files from people you trust fully.
 - **No telemetry.** Network calls GhostCore itself makes: GitHub's public list of Chromium releases (when you open the engine window and, while a dashboard is open, at most twice a day: the switch
-  "Tell me when there is a newer browser engine" or `GHOSTCORE_ENGINE_CHECK=0` ends that); an HTTPS IP-geolocation lookup, at launch and in a proxy test asked *through the proxy itself* (the exit address), when a
+  "Tell me when there is a newer browser engine" or `GHOSTCORE_ENGINE_CHECK=0` ends that); the Chrome Web Store, when you add an extension from there or look for a newer version of one; an HTTPS IP-geolocation lookup, at launch and in a proxy test asked *through the proxy itself* (the exit address), when a
   profile is saved about the proxy's own address (`GHOSTCORE_GEO_LOOKUP=0` disables every lookup; you then set time zone / locale by hand); and, while a dashboard is open, a check of your saved proxies every
   five minutes (`GHOSTCORE_PROXY_CHECK_SECONDS=0` disables it). Browser-level background traffic (sync, breakpad, domain reliability, pings) is switched off for profiles.
 
@@ -242,6 +264,7 @@ See [SECURITY.md](SECURITY.md) to report a vulnerability.
 | `GHOSTCORE_GEO_URL` | built-in | Use this URL for the exit-IP lookup (it must answer in the ipwho.is or ipinfo.io format). |
 | `GHOSTCORE_PROXY_CHECK_SECONDS` | `300` | Pause between two checks of the saved proxies while a dashboard is open (at least 60; `0` = never). |
 | `GHOSTCORE_ENGINE_CHECK` | on | `0` never asks GitHub by itself whether there is a newer engine, whatever the Settings page says. |
+| `GHOSTCORE_EXTENSION_STORE_URL` | Chrome Web Store | Fetch extensions from here instead (`{id}` and `{version}` are filled in). The signature has to be right all the same. |
 | `GHOSTCORE_CDP_SUPERVISOR` | on | `0` disables the native DevTools layer (weaker fallback). |
 | `GHOSTCORE_CDP_ORIGINS` | dashboard origins | Comma-separated origins allowed to use a profile's automation port. |
 | `GHOSTCORE_CDP_TRACE` | off | `1` prints which DevTools targets the supervisor configured (debugging). |
@@ -268,35 +291,55 @@ curl -H "X-GhostCore-Token: %TOKEN%" -d "{\"id\": \"prof-1\"}" http://127.0.0.1:
 
 | Call | What it does |
 | --- | --- |
-| `GET /api/profiles` | All profiles with their state, the engine's path, the revision number. |
-| `GET /api/profiles/active` | What is running or starting (`"Active"`, or `"Port 9222"` with an automation port), why the last start failed (`ask`: it waits for a yes, `"country"` or `"killswitch"`; send `accept` back as it is), notes about a new or shared address, missing protection or proxy problems. |
+| `GET /api/profiles` | All profiles with their state, the engine's path, the revision number, how many lie in the recycle bin (`binned`). |
+| `GET /api/profiles/active` | What is running or starting (`"Active"`, or `"Port 9222"` with an automation port), why the last start failed (`ask`: it waits for a yes, `"country"` or `"killswitch"`; send `accept` back as it is), notes about a new or shared address, missing protection or proxy problems; `newer` (an update lies in the folder), `locksIn` (seconds until the dashboard locks itself), `noBackup` (why the automatic backup has not worked for days). |
 | `POST /api/profiles/launch` `{id, accept, automation, front}` | Starts a profile in the background. `front: true` lays its window over the others when it is there (the dashboard asks for that). `automation: true` opens a DevTools port for this start and answers with its address (`wsEndpoint`) for Puppeteer / Playwright; without it `port` and `wsEndpoint` are `null`. `accept: ["country"]` is the yes. |
 | `POST /api/profiles/stop` `{id}` | Asks the browser to close (cookies are written), ends it after 10 s. |
 | `POST /api/profiles/update` `{upsert, remove}` | Changes some profiles and leaves the others as they are. A profile with `throwAway: true` is erased when its browser is closed. |
-| `POST /api/profiles/save` `{profiles, baseRevision}` | Replaces the whole list; refused (409) when somebody else changed it since `baseRevision`. |
-| `POST /api/profiles/delete` `{ids, erase}` | Closes and removes profiles; `erase` also deletes what their browsers stored. |
+| `POST /api/profiles/save` `{profiles, baseRevision}` | Replaces the whole list; refused (409) when somebody else changed it since `baseRevision`. Profiles that are missing in the new list go into the recycle bin. |
+| `POST /api/profiles/delete` `{ids, erase}` | Closes profiles and puts them into the recycle bin; `erase: true` erases them for good, with what their browsers stored. |
+| `GET /api/profiles/bin`, `POST /api/profiles/bin/restore` `{ids}`, `POST /api/profiles/bin/erase` `{ids}` | The recycle bin: what is in it, back into the list, or gone for good. |
 | `POST /api/profiles/pack` `{id, close}` | One whole profile as a stream, **not encrypted**: cookies, website data, proxy login. The dashboard encrypts it. `close: true` closes an open browser first (409 otherwise). |
 | `POST /api/profiles/unpack/start`, `.../part?ticket=&n=` (the piece as `application/octet-stream`), `.../finish` `{ticket, extensions}`, `.../stop` `{ticket}` | Brings such a stream in as a new profile. The answer to the first pieces says what is in it, `finish` what had to change on this PC. |
 | `POST /api/profiles/check` `{id}`, `GET /api/profiles/check`, `POST /api/profiles/check/stop` | Checks one profile in the background; `state` is `none`, `running` (with `steps`), `done` (with `result`: groups, what is wrong, advice), `failed` (with `error`) or `stopped`. One at a time (409). |
 | `GET /api/profiles/leftovers`, `POST /api/profiles/leftovers/erase` `{folders}` | Browser folders no profile uses any more. |
-| `GET /api/profiles/cookies/export?id=`, `POST .../import` `{id, cookies}`, `POST .../clear` `{id}` | Cookies of one profile. |
+| `GET /api/profiles/cookies/export?id=&sites=`, `POST .../import` `{id, cookies, mode}`, `POST .../clear` `{id}` | Cookies of one profile. `sites`: only of these websites (`a.example,b.example`). `mode`: `merge` (as before), `sites` (the older ones of the websites in the file go) or `all`. |
+| `GET /api/profiles/cookies/sites?id=`, `POST /api/profiles/cookies/delete` `{id, sites}` | Which websites have cookies in a profile, and how many; delete those of some websites. |
+| `POST /api/profiles/windows` `{ids, how, screen}`, `GET /api/system/screens` | The windows of open profiles: `front`, `tile`, `cascade` or `minimize` (only on Windows). |
 | `GET /api/profiles/diagnostics` | Whether the extension, the DevTools layer and the proxy bridge of each open browser are at work. |
 | `GET /api/profile/prepare-cli?id=`, `GET /api/profile/download-launcher?id=` | The command line and the `.bat` file of a profile. |
 | `GET /api/profile/resolve-proxy-geo?ip=` | Place, time zone and languages for an address. |
 | `GET /api/templates`, `POST /api/templates/save` `{template}`, `POST /api/templates/delete` `{id}` | What new profiles can start from. The profiles themselves are made by the dashboard. |
+| `GET /api/extensions`, `POST /api/extensions/look` `{where}`, `.../add` `{ticket}`, `.../forget` `{ticket}`, `.../newer` `{id}`, `.../remove` `{id}` | The extension library. `look` fetches or reads one and says what it may do; `add` takes it in. A profile names it in `customExtensions` as `lib:<id>`. |
+| `GET /api/timetable`, `POST /api/timetable/save` `{entry}`, `POST /api/timetable/delete` `{id}` | The timetable: `profiles` or `group`, `days` (0 is Monday), `start`, `stop`, `spread` (minutes), `on`. |
+| `POST /api/import/read` (the file as `application/octet-stream`) | A list from another program as columns and rows, with a guess what each column is. Nothing is stored. |
 | `GET /api/proxies`, `POST /api/proxies/update` `{upsert, remove}`, `POST /api/proxies/save` `{proxies}` | The proxy pool. |
+| `POST /api/proxies/add` `{proxies}` | Adds new ones; one that is there already (same address, port and user name) takes over the new password and type. Answers with `fresh`, `same` and `updated`. |
+| `POST /api/proxies/export` `{ids}`, `POST /api/proxy/password` `{password}` | The lines with logins; the password behind one stand-in. |
+| `POST /api/proxy/new-address` `{id}` | Opens the link for a new address that was saved with this proxy of the pool, waits until the proxy comes out somewhere else (at most a minute) and says where. |
+| `POST /api/backup` `{filePassword}`, `POST /api/backup/open` `{file, filePassword}` | The text for a backup file (encrypted when it has a password); what is in an encrypted one. |
+| `GET /api/auto-backup`, `POST /api/auto-backup` `{folder, filePassword}`, `.../now`, `.../off` | The automatic backup. |
 | `POST /api/proxy/test` `{type, ip, port, username, password}`, `POST /api/proxies/test-all` `{proxies}` | Does it work, what is it really, where does it come out, and whose address is that (`network`, `networkKind`: `hosting`, `isp`, `business`, `education`, `government` or nothing). |
 | `GET /api/proxies/health` | Results of the background check. |
 | `GET /api/activity` | Traffic of profiles and proxies in bytes (`[from the proxy, to the proxy]`, this month and in all), the last address of every profile and whose it is, and when it was used the last time. |
 | `POST /api/activity/reset` `{profiles}`, `{proxies}`, `{all: true}` or `{exits: true}` | Sets counters to zero, or forgets the addresses. |
-| `GET /api/settings`, `POST /api/settings` `{engineCheck, warnExitChange, askCountryChange, warnSharedExit, strictGpu}` | The switches of the Settings page; send only the ones to change. |
+| `GET /api/settings`, `POST /api/settings` `{engineCheck, warnExitChange, askCountryChange, warnSharedExit, strictGpu, lockMinutes}` | The settings; send only the ones to change. |
+| `POST /api/lock/password` `{old, new}`, `POST /api/lock/now`, `POST /api/lock/confirm` `{entered}` | Sets, changes or removes (`new: ""`) the password of the dashboard; locks it; types it in once more before something secret is given out (an answer 403 with `ask: "password"` wants that). |
 | `GET /api/system/kill-switch`, `POST /api/system/kill-switch` `{on}`, `POST /api/system/kill-switch/test` | Is the rule there, does it work; switch it (Windows asks the person at the PC, `busy` says so meanwhile); try it now. |
 | `GET /api/system/chromium-versions`, `GET /api/system/chromium-status`, `POST /api/system/install-chromium` `{version}`, `POST /api/system/engine-rollback` | The browser engine. |
 | `GET /api/system/engine-news`, `POST /api/system/engine-look`, `POST /api/system/engine-later` `{version}` | Is there a newer engine; look now; not before three days have passed. |
 | `GET /api/system/report` | The text of "Copy a report". |
-| `GET /api/version`, `GET /api/host`, `POST /api/host/refresh` | The engine's version; what this PC really is. |
+| `GET /api/scripts`, `POST /api/scripts/add` `{name, right}`, `POST /api/scripts/remove` `{id}` | The tokens for scripts: `right` is `run` or `drive`; the answer to `add` holds the token, which is shown only this once. |
+| `GET /api/version`, `GET /api/host`, `POST /api/host/refresh` | The engine's version and which build of GhostCore answers; what this PC really is. |
 | `POST /api/session/logout` | Ends the session of this browser. |
-| `POST /api/system/exit` `{close}` | Ends GhostCore; `close: true` closes the open browsers first. |
+| `POST /api/system/exit` `{close}`, `POST /api/system/restart` | Ends GhostCore; `close: true` closes the open browsers first. Starts it again, for example after an update (only without open profiles, and only when it runs with its icon). |
+
+A proxy has `id`, `type`, `ip`, `port`, `username`, `password` and, if you like, `label`, `group`, `tlsOnly` (type `HTTPS`: encrypted or not at all) and `rotateUrl` (the link for a new address).
+
+**A token with limited rights** (Settings, "Access for scripts") starts with `gcs_` and is sent in the same header. It can use `GET /api/version`, `GET /api/profiles` (id, name, group), `GET /api/profiles/active`, `POST /api/profiles/launch` and
+`POST /api/profiles/stop`, nothing else. With the right `run` a launch never opens an automation port; with `drive` it does when the script asks for one, and the script can then read the cookies of the browser it started.
+
+A script that sends the text of `ghostcore.token` gets proxy passwords as they are stored. The dashboard, which has a session instead of the token, gets a stand-in for each (`gckept:...`); every call takes a stand-in where a password belongs.
 
 ### Scripts that drive a profile (Playwright, Puppeteer)
 
@@ -307,7 +350,7 @@ program on this PC can use that port and read the profile's cookies.
 import json, time, urllib.request
 from playwright.sync_api import sync_playwright
 
-token = open('ghostcore.token').read().strip()
+token = open('ghostcore.token').read().strip()       # or a token with the right "Start, stop and control" from the Settings page
 
 def ghostcore(path, body=None):
     request = urllib.request.Request('http://127.0.0.1:3000' + path, json.dumps(body).encode() if body else None, {'X-GhostCore-Token': token})
@@ -339,6 +382,53 @@ If you want such a claim anyway, tick **Allow choices this PC cannot really have
 dialog then lists what a website could catch for the open profile. Nothing it does affects your PC; it only changes what that profile tells websites.
 The Windows version and scale stay the PC's own. `python tests/mismatch_probe/run_probe.py --beyond` measures what is detectable on your PC.
 
+## Proxies
+
+**One place for a proxy.** On the Proxies page each one can have a label and a group, and "Edit" changes everything about it; the list sorts by name, state, speed or group and shows one group alone. When you change a proxy that profiles use, GhostCore asks
+whether they are to use the changed one too.
+
+**A new address.** Sellers of mobile and residential proxies often give you a link that makes the proxy take another address. Save it with the proxy ("Edit", *Link for a new address*). "New address" on the Proxies page, or "New address of
+its proxy" at a profile, opens the link and waits until the proxy really comes out somewhere else, then says where. The link is a secret like a password: it is stored sealed and not shown again. It is opened from this PC, not through the proxy, and only when you
+press the button. It may also belong to a modem in your own network.
+
+**When a proxy does not answer**, the profile says so in the list, and "Use another proxy..." offers the working ones that no profile uses: the ones of the same country first, because an account that suddenly appears in another country looks stolen.
+
+**Encrypted only.** Many proxies that are sold as "HTTPS" are plain HTTP ones, and your login then travels to them unencrypted; GhostCore says so. Tick this box, and it uses the proxy encrypted or not at all: no fallback to plain HTTP, and
+the proxy's certificate must be valid and carry its name or address.
+
+**Leaving things out to save traffic.** In a profile or a template you can leave out *pictures*, *video* and *advertising*. The rules are carried out by the browser itself, so what is left out costs nothing. It is not invisible: a page can see
+that its pictures did not arrive, and "Check this profile" lists it under "chosen by you". Captchas with pictures do not work without pictures.
+
+## Password and lock
+
+Without a password the dashboard opens for whoever sits at this PC and starts `start.bat`. Settings, **Password and lock**, "Set a password..." changes that:
+
+- GhostCore asks for it when it was started, and when nobody has used the dashboard for some minutes (5 to 60, or never). A minute before, the page says so; moving the mouse is enough to stay. What you have typed into an open window and
+  not saved is lost when it locks.
+- "Lock now" is in the dashboard on the left and in the menu of the icon. While it is locked, that menu shows no names and starts nothing.
+- Open profiles run on, and so do scripts: whoever has the text of `ghostcore.token` needs no password.
+- Before a proxy password, cookies, a whole profile or an encrypted backup leaves GhostCore, it asks again, unless you typed the password in the last five minutes.
+- After three wrong tries the next one has to wait, up to a minute.
+
+**What it is for:** somebody who sits down at your unlocked PC and clicks. It does not encrypt anything, so it does not stop somebody who can open your folders: the browser data of the profiles lies on the disk as before.
+
+**Forgotten?** End GhostCore (right-click its icon, Exit), delete the file `password.json` in the GhostCore folder and start it again. Nothing else is lost.
+
+## Backups and the recycle bin
+
+| | Where | What is in it | How long |
+| --- | --- | --- | --- |
+| Recycle bin | `recycle_bin.json`, and the browser data stays where it was | one deleted profile with everything: settings, cookies, logins | 30 days, or until you erase it for good |
+| Daily copies | `backups/`, on the same disk | the lists of profiles, proxies and templates; proxy passwords sealed for your Windows account | the newest 14 |
+| "Back up all profiles..." | a file you keep yourself | profiles, proxies, templates; proxy passwords only when you encrypt it | as long as you keep it |
+| Automatic backup | a folder you choose, below it `GhostCore backups` | the same, always encrypted, proxy passwords included | one file a day, the newest 14 |
+| "Take to another PC" | a file you keep yourself | one whole profile with cookies and logins, encrypted | as long as you keep it |
+
+**The automatic backup** (Settings) writes when something has changed, at most once an hour; changes of one day go into the same file. Every file is read back and opened before it counts. Choose a USB drive, another disk, or a folder that OneDrive,
+Google Drive or Dropbox keeps in step; a network folder needs a drive letter. Two PCs can use the same folder. If the drive is not there, GhostCore tries again every hour, and after three days it says so on every page.
+Write its password down somewhere else than on this PC: GhostCore keeps only the key made from it, sealed for your Windows account, so after a broken disk the files open with the password and with nothing else.
+"Restore from a backup file..." (the three dots at the top) reads them, also on another PC. Cookies and logins are not in them; for those, use "Take to another PC".
+
 ## Throw-away profiles
 
 "Throw-away profile..." (the three dots at the top) asks for a start page and a proxy, makes a random PC and opens it. When its browser is closed, by you, by GhostCore or by a crash, GhostCore erases it: cookies, logins, history, cache, the
@@ -350,6 +440,17 @@ use, it tries again every half minute and says so at the profile.
 - **What stays:** files you downloaded (they are in your Downloads folder), and lines in `ghostcore.log` that a profile with this name was open. Erased means deleted: somebody who examines the disk with special tools may find
   remains. Websites, your proxy's seller and your internet provider know what they saw.
 - A throw-away profile is left out of backup files, cannot be packed for another PC, and cannot be started from a `.bat` file, because then nobody would erase it.
+
+## Extensions
+
+"Extensions..." (the three dots at the top) keeps each extension once, for as many profiles as you like: tick them in the editor of a profile, select profiles in the list and choose "Extensions...", or put them into a template.
+
+- **From the Chrome Web Store:** paste the address of its page. GhostCore fetches the file, checks its signature, and gives it the same id as in an ordinary Chrome.
+- **From this PC:** the path of a folder, a `.crx` or a `.zip`. A folder can also be used where it lies, for an extension you are writing yourself.
+- **Newer versions:** the browser of a profile does not look for them. "Newer version?" does, for one or for all. One that wants to do more than before asks you first. The profiles get it at their next start and keep what it has stored.
+- **What fits a profile:** leave out extensions that change the fingerprint (user agent, canvas, WebRTC ...). GhostCore does that, and two of them contradict each other. Websites can recognise some extensions, so a rare one in all profiles
+  connects them. An extension with the right to change the proxy (VPN extensions, for example) can replace the proxy of the profile; the window says so.
+- Extensions made for old browsers (Manifest V2) do not work in current versions of Chromium, and are refused.
 
 ## Templates
 
@@ -384,12 +485,13 @@ python tests/fp_audit/run.py                # fingerprint audit in a real Chromi
 python tests/leak_audit/run.py --chromium PATH          # name lookups, IPv6, WebRTC, direct connections, contact with this PC, version sync (--quick: 20 seconds)
 python tests\mismatch_probe\run_probe.py    # on your Windows PC: the profile against the untouched browser
 python tests/dashboard_buttons_check.py --chromium PATH # and profile_editor_check, webrtc_editor_check, location_editor_check, chromium_modal_check, dashboard_safety_check, settings_and_traffic_check, check_window_check,
-                                            # groups_and_notes_check, move_profile_check, templates_and_visits_check:
+                                            # groups_and_notes_check, move_profile_check, templates_and_visits_check, safekeeping_check, proxy_pool_check,
+                                            # extensions_check, cookies_check, import_list_check, timetable_check, look_and_keys_check:
                                             # the real dashboard, clicked through in a real browser (they need Playwright)
 ```
 
-What the unit tests cover, by file name: storage and secrets (`test_store`, `test_secure_store`), groups, notes and last use (`test_groups_and_use`), a whole profile in one file (`test_profile_move`, which also moves a real one), throw-away profiles (`test_throw_away`), templates (`test_templates`), the icon beside the clock and the start without a window (`test_tray`), the server and its login (`test_server_api`, `test_server_security`), starting, stopping and restarting (`test_launch_and_restart`),
-the private line (`test_private_line`), the supervisor (`test_supervisor_*`, `test_cdp_auth`), the kill switch (`test_kill_switch`), what websites may reach on this PC (`test_local_addresses`), the check of a profile and the report (`test_profile_check`, which also opens real browsers, `test_check_proxy`, `test_probe_*`, `test_report`), proxies (`test_proxy_bridge`, `test_bridge_upstreams`, `test_proxy_line`, `test_geo_exit`, `test_whose_address`), voices (`test_voices`), cookies (`test_cookie_ops`), traffic, addresses and settings (`test_activity`, `test_traffic_count`, `test_round_one`), the engine installer (`test_engine_install`), the page script (`test_canvas_*`,
+What the unit tests cover, by file name: storage and secrets (`test_store`, `test_secure_store`, `test_stand_in`), the recycle bin (`test_recycle_bin`), the password of the dashboard (`test_dashboard_lock`), the automatic backup (`test_auto_backup`), an update while GhostCore runs (`test_newer`), groups, notes and last use (`test_groups_and_use`), a whole profile in one file (`test_profile_move`, which also moves a real one), throw-away profiles (`test_throw_away`), templates (`test_templates`), the icon beside the clock and the start without a window (`test_tray`), the server and its login (`test_server_api`, `test_server_security`), starting, stopping and restarting (`test_launch_and_restart`),
+the private line (`test_private_line`), the supervisor (`test_supervisor_*`, `test_cdp_auth`), the kill switch (`test_kill_switch`), what websites may reach on this PC (`test_local_addresses`), the check of a profile and the report (`test_profile_check`, which also opens real browsers, `test_check_proxy`, `test_probe_*`, `test_report`), proxies (`test_proxy_bridge`, `test_bridge_upstreams`, `test_proxy_line`, `test_proxy_extras`, `test_geo_exit`, `test_whose_address`), what a profile leaves out (`test_data_saver`), tokens for scripts (`test_script_access`), voices (`test_voices`), cookies (`test_cookie_ops`, `test_cookie_websites`), extensions (`test_extension_library`), lists of other programs (`test_import_table`, `test_import_row`), the timetable (`test_timetable`), windows (`test_window_layout`), traffic, addresses and settings (`test_activity`, `test_traffic_count`, `test_round_one`), the engine installer (`test_engine_install`), the page script (`test_canvas_*`,
 `test_noise_seeds`, `test_native_look`, `test_battery`, `test_webrtc_modes`, ...), the extension as a whole (`test_real_extension`), and the start files (`test_start_files`, which really runs `start.bat --check` on Windows).
 
 Tools: `tools/capture.html` + `tools/capture_to_preset.py` (turn a real PC into a preset), `tools/build_catalog.py` (regenerates
@@ -418,13 +520,23 @@ check_rules.py         what the answers mean: about 150 checks in groups, with a
 check_proxy.py         the stand-in for the proxy in a check, a listener that plays a program of this PC, the list of a browser's connections (also used by the leak audit)
 check_page/            the test page (probe.js, sw.js, tab.html) and the page of a website out there (outside.html)
 report.py              "Copy a report": collects, and takes out everything secret
-cookie_ops.py          cookie import / export / clear through the browser
+cookie_ops.py          cookie import / export / clear through the browser, also for single websites
+extension_library.py   extensions for many profiles: the Chrome Web Store, signatures, what one may do (extension_library/)
+import_table.py        lists of profiles from other programs: CSV, Excel, JSON, AdsPower
+timetable.py           opening and closing profiles by the clock (timetable.json)
+window_layout.py       where the windows of open profiles go on the screen
 profile_move.py        one whole profile as a stream, and back: what travels, and the checks on the way in
 tray.py                the icon beside the clock (Win32 calls through ctypes, no extra package)
 activity.py            traffic of every profile and proxy, where each profile came out the last time and when it was used (activity.json)
 app_settings.py        the switches of the Settings page (settings.json)
 store.py               JSON storage: atomic writes, backups, recovery
-secure_store.py        DPAPI sealing of stored proxy passwords
+secure_store.py        DPAPI sealing of stored proxy logins
+stand_in.py            what the dashboard gets instead of a proxy password
+sealed_file.py         encrypted backup files: AES-256-GCM through Windows (CNG) or OpenSSL
+auto_backup.py         the automatic backup: when, where, and is it really good (auto_backup.json)
+dashboard_lock.py      the password of the dashboard and when it locks itself (password.json)
+script_access.py       tokens for scripts, with limited rights (script_tokens.json)
+data_saver.py          what a profile leaves out to save traffic: the rules for pictures, video and advertising
 host_info.py           reads what this PC really is (threads, memory, screen, Windows build), once, through the real browser
 profile_rules.py       which machines a profile may claim: GPUs, threads, memory, screens, presets; what fits this PC, and which cards are related to its own
 gpu_strings.py         WebGL vendor / renderer strings in the shape a real Chrome reports; WebGPU names
@@ -436,11 +548,11 @@ setup_portable_chromium.py   downloads, checks, installs and rolls back the brow
 ghostcore_extension/   the extension each profile gets a copy of: inject.js (page script; a marked part also runs in workers),
                        background.js (login to the bridge, words typed into the address bar, reading aloud), popup (what this profile claims)
 index.html, app.js, index.css, boot.js, matrix_bg.js, rabbit.js, src/data/   the dashboard: plain JavaScript, no build step
-                       (src/data/proxyLine.js reads and writes proxy lines; profileRules.js and deviceCatalog.js mirror profile_rules.py)
+                       (src/data/proxyLine.js reads proxy lines, importRow.js a row of another program's list; profileRules.js and deviceCatalog.js mirror profile_rules.py)
 tests/, tools/         see above
 ```
 
-Files GhostCore writes next to itself (all in `.gitignore`): `profiles.json`, `proxies.json`, `templates.json` with their `.bak` files and `backups/`, `activity.json`, `settings.json`, `ghostcore.token`, `ghostcore.log`, `ghostcore_start.log`, `host_snapshot.json`,
+Files GhostCore writes next to itself (all in `.gitignore`): `profiles.json`, `proxies.json`, `templates.json` with their `.bak` files and `backups/`, `recycle_bin.json`, `activity.json`, `settings.json`, `auto_backup.json`, `password.json`, `script_tokens.json`, `timetable.json`, `extension_library/`, `ghostcore.token`, `ghostcore.log`, `ghostcore_start.log`, `host_snapshot.json`,
 `browser_core/` (with the kill switch on also `chrome_direct.exe` in it), `browser_core_previous/`. The browser data of the profiles (cookies, logins, history) lies in `GhostCoreProfiles` in your user folder.
 
 ## Responsible use

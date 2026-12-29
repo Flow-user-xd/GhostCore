@@ -53,7 +53,7 @@ one to run after a change to the bridge or the launch switches: it looks at a pr
 
 ## Never commit
 
-`profiles.json`, `proxies.json`, `templates.json`, `activity.json`, `settings.json`, `backups/`, `*.bak`, `*.gcprofile`, `ghostcore.token`, cookie exports, or logs. They contain proxy logins, sessions and addresses. The pre-commit hook
+`profiles.json`, `proxies.json`, `templates.json`, `recycle_bin.json`, `activity.json`, `settings.json`, `auto_backup.json`, `password.json`, `backups/`, `*.bak`, `*.gcprofile`, `ghostcore.token`, cookie exports, or logs. They contain proxy logins, sessions and addresses. The pre-commit hook
 (`tools/secret_scan.py`) blocks them; `.gitignore` lists them. In examples and tests use addresses reserved for examples (`203.0.113.x`, `198.51.100.x`, `example.com`): the scan lets those pass.
 
 ## Pull requests

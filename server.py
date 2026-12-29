@@ -4,9 +4,11 @@ It listens on this PC only (127.0.0.1 and ::1) unless GHOSTCORE_ALLOW_LAN=1, ans
 that is not part of the dashboard.  README.md has the list of API calls; SECURITY.md says what is protected against what.
 """
 import concurrent.futures
+import datetime
 import errno
 import hashlib
 import hmac
+import html
 import http.client
 import ipaddress
 import json
@@ -23,6 +25,7 @@ import sys
 import threading
 import time
 import unicodedata
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -32,21 +35,31 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 import activity as activity_mod
 import app_settings
+import auto_backup
 import cdp_client
 import check_rules
 import cookie_ops
+import dashboard_lock
+import data_saver
+import extension_library
 import firewall
 import geo_lookup
 import host_info
+import import_table
 import profile_check
 import profile_move
 import profile_rules
 import report as report_mod
+import script_access
+import sealed_file
 import secure_store
 import setup_portable_chromium as setup
+import stand_in
+import timetable
 import stealth_engine
 import store as store_mod
 import tray
+import window_layout
 from proxy_bridge import is_local_address, split_host_port
 
 if sys.platform == 'win32':
@@ -108,6 +121,7 @@ if not (1024 <= PORT <= 65535):
 PROFILES_FILE = os.path.join(BASE_DIR, 'profiles.json')
 PROXIES_FILE = os.path.join(BASE_DIR, 'proxies.json')
 TEMPLATES_FILE = os.path.join(BASE_DIR, 'templates.json')
+BIN_FILE = os.path.join(BASE_DIR, 'recycle_bin.json')
 PROFILES_BASE_DIR = stealth_engine.PROFILES_DIR            # one folder per profile: <id>_<name>
 settings = app_settings.Settings(os.path.join(BASE_DIR, 'settings.json'), logger)
 activity = activity_mod.Activity(None, logger)             # traffic, and where each profile came out the last time.  main() gives it its file: who only imports this module (the tests) leaves the numbers alone
@@ -269,7 +283,11 @@ def _default_profiles(host=None):
 _profiles_store = store_mod.get_store(PROFILES_FILE, logger)
 _proxies_store = store_mod.get_store(PROXIES_FILE, logger)
 _templates_store = store_mod.get_store(TEMPLATES_FILE, logger)
+_bin_store = store_mod.get_store(BIN_FILE, logger)
 _profiles_lock = _profiles_store.lock
+times = timetable.Timetable(os.path.join(BASE_DIR, 'timetable.json'), lambda pid: is_valid_profile_id(pid), logger)
+library = extension_library.Library(os.path.join(BASE_DIR, 'extension_library'), lambda: stealth_engine.get_installed_chromium_version()[1], logger)
+stealth_engine.library = library
 
 
 def _sync_profile_browser_version(data):
@@ -481,17 +499,17 @@ def _geo_from_ipinfo(data):
     }
 
 
-def resolve_exit_geo(proxy):
+def resolve_exit_geo(proxy, fresh=False):
     """Where websites will think this proxy is: the geo of its EXIT address, asked through the proxy itself
     (geo_lookup.py).  Returns the same dict as resolve_ip_geolocation plus 'exitIp', or None when lookups are
-    switched off (GHOSTCORE_GEO_LOOKUP=0), the proxy cannot be reached or the lookup service did not answer."""
+    switched off (GHOSTCORE_GEO_LOOKUP=0), the proxy cannot be reached or the lookup service did not answer.  `fresh`: not the answer from a moment ago."""
     try:
         ip = str(proxy.get('ip', '')).strip()
         port = str(proxy.get('port', '')).strip()
         if not ip or not port.isdigit():
             return None
         raw = geo_lookup.fetch_exit_geo_raw(proxy.get('type') or 'socks5', ip, int(port),
-                                            proxy.get('username', '') or '', proxy.get('password', '') or '')
+                                            proxy.get('username', '') or '', proxy.get('password', '') or '', use_cache=not fresh, tls_only=proxy.get('tlsOnly') is True)
         geo = _geo_from_ipwho(raw) or _geo_from_ipinfo(raw)
         if not geo:
             return None
@@ -663,12 +681,22 @@ def _changed():
         return _revision['n']
 
 
+def _store_profiles(profiles, before, for_good=()):
+    """Write the list (the lock is held).  What leaves it goes into the recycle bin, except `for_good` and throw-away profiles; what is in it is not in the bin any more."""
+    ids = {p.get('id') for p in profiles}
+    gone = [p for p in before if p.get('id') not in ids and p.get('id') not in for_good and p.get('throwAway') is not True and is_valid_profile_id(p.get('id'))]
+    if gone:
+        _change_bin(add=gone)                                # (first: whatever happens now, it is in one of the two)
+    _profiles_store.write(secure_store.protect_all(profiles))
+    _change_bin(drop=ids | set(for_good))
+    _changed()
+
+
 def save_profiles(profiles_data):
     """Replace the whole list."""
     prepare_profiles(profiles_data)
     with _profiles_lock:
-        _profiles_store.write(secure_store.protect_all(profiles_data))
-        _changed()
+        _store_profiles(profiles_data, load_profiles())
 
 
 def merge_records(current, upsert, remove=(), position='start'):
@@ -680,13 +708,14 @@ def merge_records(current, upsert, remove=(), position='start'):
     return new + kept if position == 'start' else kept + new
 
 
-def update_profiles(upsert=(), remove=(), position='start'):
-    """Change some profiles and leave every other one exactly as it is stored now (also what another tab saved a second ago)."""
+def update_profiles(upsert=(), remove=(), position='start', for_good=()):
+    """Change some profiles and leave every other one exactly as it is stored now (also what another tab saved a second ago).  `for_good`: the ones of `remove` that do not go into the
+    recycle bin."""
     prepare_profiles(upsert)
     with _profiles_lock:
-        merged = merge_records(load_profiles(), upsert, set(remove), position)
-        _profiles_store.write(secure_store.protect_all(merged))
-        _changed()
+        before = load_profiles()
+        merged = merge_records(before, upsert, set(remove), position)
+        _store_profiles(merged, before, for_good)
     return merged
 
 
@@ -723,6 +752,18 @@ def _fill_in_location(proxy):
                 proxy['lat'], proxy['lng'] = geo['lat'], geo['lng']
 
 
+FOREIGN_LOGIN = 'The saved login of this proxy was encrypted by another Windows user and cannot be read here. Type it in again.'
+
+
+def has_foreign_login(proxy):
+    """Sealed by another Windows user, or on another PC: of no use to anybody here."""
+    return any(secure_store.is_protected(proxy.get(k)) for k in ('username', 'password'))
+
+
+def without_foreign_login(proxy):
+    return dict(proxy, username='', password='') if has_foreign_login(proxy) else proxy
+
+
 def load_proxies():
     data = _proxies_store.read(default=[])
     return secure_store.reveal_all(data) if isinstance(data, list) else []
@@ -753,7 +794,7 @@ def get_profile_user_data_dir(profile_id):
         return None
     name = None
     try:
-        prof = next((p for p in load_profiles() if p.get('id') == profile_id), None)
+        prof = next((p for p in load_profiles() if p.get('id') == profile_id), None) or next((e['profile'] for e in load_bin() if e['profile']['id'] == profile_id), None)
         name = prof.get('name') if prof else None
     except Exception:
         pass
@@ -794,8 +835,8 @@ def _set_cookie_count(profile_id, count):
         logger.warning(f"[Cookies] could not store the cookie count: {e}")
 
 
-def import_profile_cookies(profile_id, cookie_input):
-    """Import cookies through the browser. Returns {'count', 'failed', 'errors', 'persistedSession', 'total'}.
+def import_profile_cookies(profile_id, cookie_input, mode='merge'):
+    """Import cookies through the browser (mode: see cookie_ops.import_cookies). Returns {'count', 'failed', 'errors', 'persistedSession', 'removed', 'total'}.
     Raises cookie_ops.CookieError / cdp_client.CdpError with a message fit for the user."""
     ud = get_profile_user_data_dir(profile_id)
     if not ud:
@@ -804,24 +845,41 @@ def import_profile_cookies(profile_id, cookie_input):
         raise cookie_ops.CookieError('Unknown profile. Save the profile first, then import cookies.')
     parsed = cookie_ops.parse_cookie_input(cookie_input)
     if not parsed:
-        return {'count': 0, 'failed': 0, 'errors': [], 'persistedSession': 0, 'total': None}
+        return {'count': 0, 'failed': 0, 'errors': [], 'persistedSession': 0, 'removed': 0, 'total': None, 'sites': None}
     with profile_lock(profile_id):
         with cookie_ops.cookie_session(ud, _open_browser(profile_id), get_chrome_executable(), log=logger.info) as conn:
-            result = cookie_ops.import_cookies(conn, parsed)
+            result = cookie_ops.import_cookies(conn, parsed, mode if mode in cookie_ops.MODES else 'merge')
     _set_cookie_count(profile_id, result.get('total'))
     return result
 
 
-def export_profile_cookies(profile_id):
+def _with_stored_cookies(profile_id, work, never):
+    """work(connection to the browser of this profile); `never` for a profile that was never opened: there is nothing, so no browser is needed."""
     ud = get_profile_user_data_dir(profile_id)
     if not ud:
         raise cookie_ops.CookieError('Invalid profile id.')
     with profile_lock(profile_id):
         where = _open_browser(profile_id)
         if where is None and not os.path.isdir(os.path.join(ud, 'Default')):
-            return []                              # never launched: nothing to export, no browser needed
+            return never
         with cookie_ops.cookie_session(ud, where, get_chrome_executable(), log=logger.info) as conn:
-            return cookie_ops.export_cookies(conn)
+            return work(conn)
+
+
+def export_profile_cookies(profile_id, sites=None):
+    return _with_stored_cookies(profile_id, lambda conn: cookie_ops.export_cookies(conn, sites), [])
+
+
+def websites_with_cookies(profile_id):
+    sites = cookie_ops.websites(_with_stored_cookies(profile_id, cookie_ops.all_cookies, []))
+    _count_if_other(profile_id, sum(s['count'] for s in sites))
+    return sites
+
+
+def _count_if_other(profile_id, count):
+    """(Looking at the cookies must not store the list of profiles, and wake up every open dashboard, each time.)"""
+    if any(p.get('id') == profile_id and (p.get('storage') or {}).get('cookiesCount') != count for p in load_profiles()):
+        _set_cookie_count(profile_id, count)
 
 
 def clear_profile_cookies(profile_id):
@@ -851,7 +909,7 @@ _incoming_lock = threading.Lock()
 INCOMING_SECONDS = 1200            # one that nobody goes on with is dropped
 # What a profile from outside may bring with it.  Its extensions come as folders of their own; an open door (automation port, private addresses) stays closed until the person opens it here.
 _MOVED_KEYS = {'id', 'name', 'group', 'notes', 'tags', 'os', 'browser', 'useragent', 'resolution', 'hardware', 'proxy', 'storage', 'startUrl', 'keepCache', 'fingerprintSeed', 'canvasSeed',
-               'acceptLanguage', 'locale', 'timezone', 'lat', 'lng'}
+               'acceptLanguage', 'locale', 'timezone', 'lat', 'lng', 'saver'}
 
 
 def pack_profile(profile, close_it):
@@ -872,8 +930,8 @@ def pack_profile(profile, close_it):
         if is_open():
             raise ApiError(409, 'The browser of this profile could not be closed, so nothing was packed.', open=True)
     record = {k: v for k, v in profile.items() if k in _MOVED_KEYS}
-    if secure_store.is_protected(str((record.get('proxy') or {}).get('password') or '')):
-        record['proxy'] = dict(record['proxy'], password='')            # sealed by another Windows user: of no use to anybody
+    if isinstance(record.get('proxy'), dict):
+        record['proxy'] = without_foreign_login(record['proxy'])
     own, _notes = stealth_engine.usable_extensions(profile.get('customExtensions'), folder)
     extensions = [profile_move.own_extension(f) for f in own] + profile_move.installed_extensions(folder)
     files = profile_move.files_of(folder)
@@ -900,7 +958,7 @@ def _machine_of(profile):
 
 def _place_for(record):
     """The folder for a profile that is brought in.  It keeps its id when that is free here; another id must not change its canvas and audio noise."""
-    ids, old = {p.get('id') for p in load_profiles()}, record.get('id')
+    ids, old = {p.get('id') for p in load_profiles()} | binned_ids(), record.get('id')
     seed = record.get('fingerprintSeed') or record.get('canvasSeed') or old
     for new in (old, f'prof-{int(time.time() * 1000)}-{secrets.token_hex(3)}'):
         if is_valid_profile_id(new) and new not in ids:
@@ -945,11 +1003,61 @@ def take_in_profile(unpack, with_extensions):
         after = _machine_of(record)
         cookies = import_profile_cookies(record['id'], unpack.cookies)
     except Exception:
-        update_profiles(remove=[record['id']])
+        update_profiles(remove=[record['id']], for_good=[record['id']])
         shutil.rmtree(profile_move.long_path(folder), ignore_errors=True)
         raise
     logger.info(f"[Move] '{record['id']}' was brought in: {unpack.files} files, {cookies['count']} cookies ({cookies['failed']} refused), {len(record['customExtensions'])} extensions.")
     return record, cookies, [f'{what}: {before[what]} \u2192 {after[what]}' for what in before if before[what] != after[what]]
+
+
+# ---------------------------------------------------------------------------------------------- proxies: a new address
+# Sellers of mobile proxies give a link with each: whoever opens it gets another address after a few seconds.
+ROTATE_WAIT, ROTATE_PAUSE = 75, 4                     # seconds: how long the new address is waited for, and between two looks
+_rotating = set()
+
+
+class _OnlyWeb(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return super().redirect_request(req, fp, code, msg, headers, newurl) if newurl.lower().startswith(('http://', 'https://')) else None
+
+
+def _open_link(link):
+    """Open the seller's link from this PC (it is about the proxy, so not through it).  Returns the words of its answer; raises ApiError."""
+    opener = urllib.request.OpenerDirector()
+    for handler in (urllib.request.ProxyHandler(), urllib.request.HTTPHandler(), urllib.request.HTTPSHandler(), urllib.request.HTTPDefaultErrorHandler(), _OnlyWeb(), urllib.request.HTTPErrorProcessor()):
+        opener.add_handler(handler)
+    words = lambda raw: ' '.join(re.sub(r'<(script|style).*?</\1>|<[^>]*>', ' ', raw.decode('utf-8', 'replace'), flags=re.S | re.I).split())[:160]
+    try:
+        with opener.open(urllib.request.Request(link, headers={'User-Agent': geo_lookup.NEUTRAL_USER_AGENT}), timeout=60) as answer:
+            return words(answer.read(65536))
+    except urllib.error.HTTPError as e:
+        try:
+            said = words(e.read(65536))
+        except (OSError, http.client.HTTPException):
+            said = ''
+        raise ApiError(502, f"The seller's page answered with an error (HTTP {e.code}){': ' + said if said else ''}.")
+    except (OSError, http.client.HTTPException, ValueError) as e:
+        reason = getattr(e, 'reason', None) or e
+        raise ApiError(502, f"The seller's page could not be opened ({getattr(reason, 'strerror', None) or reason}).")
+
+
+def new_address(px):
+    """Open the link and wait until the proxy comes out somewhere else.  Returns {'before', 'after', 'changed', 'said', ...}."""
+    before = (resolve_exit_geo(px, fresh=True) or {}).get('exitIp') or px.get('exitIp') or ''
+    said = _open_link(px['rotateUrl'])
+    logger.info(f"[Proxies] The link for a new address was opened for {_proxy_address(px)}.")
+    if not GEO_LOOKUP_ENABLED:
+        return {'before': '', 'after': '', 'changed': None, 'said': said}
+    until, after = time.time() + ROTATE_WAIT, ''
+    while time.time() < until:
+        after = (resolve_exit_geo(px, fresh=True) or {}).get('exitIp') or ''          # (nothing for a while: the modem is dialling)
+        if after and after != before:
+            break
+        time.sleep(ROTATE_PAUSE)
+    result = test_single_proxy(px)
+    _remember_test_results([result])
+    _health_of(px, result)
+    return {'before': before, 'after': after, 'changed': bool(after and before and after != before), 'said': said, **{k: result.get(k) for k in ('status', 'error', 'location', 'network', 'networkKind')}}
 
 
 # ---------------------------------------------------------------------------------------------- proxies: test and watch
@@ -959,13 +1067,12 @@ def test_single_proxy(px, look_up=True):
     current_type = str(px.get('type') or 'SOCKS5').strip().upper()
     base = {"id": px.get('id'), "ip": ip, "port": port, "type": current_type, "detectedType": current_type, "typeChanged": False}
     problem = proxy_address_problem(ip, port)
-    password = str(px.get('password') or '')
-    if not problem and secure_store.is_protected(password):
-        problem = 'The saved password was encrypted by another Windows user and cannot be read here. Type it in again.'
+    if not problem and has_foreign_login(px):
+        problem = FOREIGN_LOGIN
     if problem:
         return dict(base, status="offline", latency=None, error=problem, kind="address")
 
-    found = geo_lookup.check_proxy(current_type, ip.strip('[]'), int(port), str(px.get('username') or ''), password)
+    found = geo_lookup.check_proxy(current_type, ip.strip('[]'), int(port), str(px.get('username') or ''), str(px.get('password') or ''), tls_only=px.get('tlsOnly') is True)
     if not found['online']:
         return dict(base, status="offline", latency=None, error=f"It does not work: {found['error']}.", kind=found['kind'])
     detected = found['type']
@@ -1058,7 +1165,8 @@ def check_saved_proxies():
 
 def housekeeping_loop():
     """Runs as long as the server: closes what belonged to browsers the person closed, stores the traffic counters, looks after the proxies and for a newer engine."""
-    next_check = next_engine = 0.0
+    next_check = next_engine = next_emptying = next_turn = 0.0
+    next_backup = time.time() + 60                                     # (the first minute belongs to whoever has just started GhostCore)
     while True:
         time.sleep(3)
         try:
@@ -1066,6 +1174,15 @@ def housekeeping_loop():
             activity.save(force=False)
             for pid in [pid for pid, due in list(_doomed.items()) if due and time.time() >= due]:
                 throw_away(pid)
+            if time.time() >= next_emptying:
+                next_emptying = time.time() + 3600
+                empty_old_bin()
+            if time.time() >= next_turn:
+                next_turn = time.time() + 10
+                threading.Thread(target=look_at_timetable, daemon=True).start()
+            if time.time() >= next_backup:
+                next_backup = time.time() + 600
+                threading.Thread(target=backups.run_if_due, daemon=True).start()
             if settings.get('killSwitch') and _shield['tested'] is None and not _shield['busy'] and not host_info.pending() and not kill_switch_problem():
                 _shield['tested'] = {'at': int(time.time()), 'result': 'unknown'}                      # (once, also when the test itself fails)
                 _in_the_background('testing', _test_kill_switch)
@@ -1111,14 +1228,13 @@ def launch_arguments(profile):
         for _code, _text in profile_rules.host_differences(profile, _host()):
             logger.warning(f"Profile '{profile.get('name')}' is set to claim more than this PC has: {_text}")
     webrtc_mode = profile_rules.webrtc_mode(proxy.get('webrtc'))
-    password = str(proxy.get('password') or '')
-    if secure_store.is_protected(password):
+    if has_foreign_login(proxy):
         # Sealed with DPAPI but not readable here (another Windows user, or DPAPI is not working in this process):
-        # sending the sealed text to the proxy as a password can only fail, so say so and use an empty one.
-        password = ''
+        # sending the sealed text to the proxy can only fail, so say so and send none.
         if proxy.get('enabled'):
-            notes.append('The saved proxy password was encrypted by another Windows user and cannot be read, so it was not used. Type it in again in the profile.')
-            logger.warning(f"[Secrets] The proxy password of '{profile.get('name')}' cannot be decrypted in this session, so it was NOT used.")
+            notes.append('The saved proxy login was encrypted by another Windows user and cannot be read, so it was not used. Type it in again in the profile.')
+            logger.warning(f"[Secrets] The proxy login of '{profile.get('name')}' cannot be decrypted in this session, so it was NOT used.")
+        proxy = without_foreign_login(proxy)
     proxy_str = ''
     if proxy.get('enabled'):
         ip, port = str(proxy.get('ip') or '').strip().strip('[]'), str(proxy.get('port') or '').strip()
@@ -1130,11 +1246,11 @@ def launch_arguments(profile):
         webgl_vendor=hardware.get('webGlVendor', 'Google Inc. (NVIDIA)'),
         webgl_renderer=hardware.get('webGlRenderer', 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 (0x00002206) Direct3D11 vs_5_0 ps_5_0, D3D11)'),
         cpu_cores=int(hardware.get('cpuCores', 8)), memory_gb=int(hardware.get('memoryGb', 16)),
-        proxy_user=str(proxy.get('username') or ''), proxy_pass=password,
+        proxy_user=str(proxy.get('username') or ''), proxy_pass=str(proxy.get('password') or ''),
         custom_extensions=profile.get('customExtensions') or [],
         fingerprint_seed=profile.get('fingerprintSeed') or profile.get('canvasSeed') or profile['id'],
         webrtc=webrtc_mode, os_name=profile.get('os'), beyond_pc=beyond_pc, keep_cache=profile.get('keepCache') is not False,
-        private_network=proxy.get('privateNetwork') is True,
+        private_network=proxy.get('privateNetwork') is True, tls_only=proxy.get('tlsOnly') is True, saver=data_saver.clean(profile.get('saver')),
     ), notes
 
 
@@ -1294,7 +1410,7 @@ def adopt_running(profile):
         try:
             arguments, notes = launch_arguments(profile)
             bridge, more = stealth_engine.reattach_profile(found['where'], found['pid'], user_data_dir, record, arguments['proxy_str'], arguments['proxy_user'],
-                                                           arguments['proxy_pass'], arguments['private_network'])
+                                                           arguments['proxy_pass'], arguments['private_network'], arguments['tls_only'])
             notes = notes + more
         except Exception as e:
             logger.warning(f"[Reconcile] '{profile.get('name')}': {e}")
@@ -1434,7 +1550,7 @@ def erase_browser_data(path):
     if not _looks_like_browser_data(path):
         raise ValueError('this folder does not look like browser data')
     if cdp_client.find_running_browser(path):
-        raise ValueError('its browser is still open')
+        raise OSError('its browser is still open')
     # renaming first is all or nothing: when a file is still in use Windows refuses, and the folder stays complete
     doomed = os.path.join(base, f'_erasing_{uuid.uuid4().hex[:12]}')
     _passing.add(os.path.basename(doomed))
@@ -1468,7 +1584,7 @@ def _folder_size(path, deadline):
 
 def leftover_folders():
     """Browser folders no profile uses any more: deleting a profile left its cookies, logins and history on the disk without a word."""
-    ids = [p['id'] for p in load_profiles() if is_valid_profile_id(p.get('id'))]
+    ids = [p['id'] for p in load_profiles() if is_valid_profile_id(p.get('id'))] + sorted(binned_ids())
     used = {os.path.normcase(os.path.abspath(get_profile_user_data_dir(i) or '')) for i in ids}
     out, deadline = [], time.time() + 8
     for name in sorted(os.listdir(PROFILES_BASE_DIR)):
@@ -1482,8 +1598,87 @@ def leftover_folders():
     return out
 
 
+# ---------------------------------------------------------------------------------------------- recycle bin
+# A deleted profile stays in recycle_bin.json for 30 days, and what its browser stored stays where it is.  "Bring back" gives all of it back, with cookies and logins.
+BIN_DAYS = 30
+
+
+def _bin_entries():
+    """[{'deletedAt': seconds, 'profile': {...}}] as they are stored, what was deleted last comes first."""
+    stored, now = _bin_store.read(default=[]), int(time.time())
+    return [{'deletedAt': e['deletedAt'] if isinstance(e.get('deletedAt'), int) and e['deletedAt'] > 0 else now, 'profile': e['profile']} for e in (stored if isinstance(stored, list) else [])
+            if isinstance(e, dict) and isinstance(e.get('profile'), dict) and is_valid_profile_id(e['profile'].get('id'))]
+
+
+def load_bin():
+    return secure_store.reveal_all(_bin_entries())
+
+
+def binned_ids():
+    return {e['profile']['id'] for e in _bin_entries()}
+
+
+def _change_bin(add=(), drop=()):
+    with _bin_store.lock:
+        entries, new = _bin_entries(), {p['id'] for p in add}
+        kept = [e for e in entries if e['profile']['id'] not in new and e['profile']['id'] not in drop]
+        if new or len(kept) < len(entries):
+            fresh = [{'deletedAt': int(time.time()), 'profile': {k: v for k, v in p.items() if k not in ('status', 'pid')}} for p in add]
+            _bin_store.write(secure_store.protect_all(fresh + kept), backups=False)
+
+
+def bring_back(ids):
+    """From the recycle bin into the list.  Returns the profiles that came back."""
+    with _profiles_lock:
+        listed = {p.get('id') for p in load_profiles()}
+        back = _checked_profiles([e['profile'] for e in load_bin() if e['profile']['id'] in ids and e['profile']['id'] not in listed])
+        if back:
+            update_profiles(back)
+    return back
+
+
+def erase_from_bin(ids):
+    """For good: what the browser stored, the settings, the counters, the place in the backups.  Returns what could not be erased: [{'id', 'name', 'error'}]."""
+    problems = []
+    for entry in [e for e in _bin_entries() if e['profile']['id'] in ids]:
+        pid = entry['profile']['id']
+        with profile_lock(pid):
+            if pid in _profile_ids():                         # it is in the list again: then this is only an old note, and its data is in use
+                _change_bin(drop=[pid])
+                continue
+            try:
+                erase_browser_data(get_profile_user_data_dir(pid))
+            except ValueError:                               # no browser ever stored anything there
+                pass
+            except OSError as e:
+                problems.append({'id': pid, 'name': str(entry['profile'].get('name') or pid), 'error': str(e.strerror or e)})
+                continue
+            forget_for_good([pid])
+            _change_bin(drop=[pid])
+        logger.info(f"[Recycle bin] '{pid}' is erased for good.")
+    return problems
+
+
+def empty_old_bin():
+    old = [e['profile']['id'] for e in _bin_entries() if time.time() - e['deletedAt'] > BIN_DAYS * 86400]
+    for p in erase_from_bin(old) if old else []:
+        logger.warning(f"[Recycle bin] '{p['id']}' could not be erased after {BIN_DAYS} days ({p['error']}). GhostCore tries again.")
+
+
+def forget_for_good(ids):
+    activity.forget(ids)
+    forget_in_backups(ids)
+    times.forget_profiles(ids)
+
+
+def _profile_ids():
+    stored = _profiles_store.read(default=[])
+    return {p.get('id') for p in stored if isinstance(p, dict)} if isinstance(stored, list) else set()
+
+
 def delete_profiles(ids, erase):
-    """Remove profiles: a running browser is closed first; `erase` also deletes what the browser stored.  Returns the answer for the dashboard."""
+    """Remove profiles: a running browser is closed first.  They go into the recycle bin; with `erase` they are erased for good, with everything their browsers stored.  Returns the answer
+    for the dashboard."""
     folders, problems = {}, []
     # All locks at once and until the end: a profile that is just starting is waited for and closed, and nothing can start one in between.
     locks = [profile_lock(pid) for pid in sorted(set(ids))]
@@ -1494,13 +1689,13 @@ def delete_profiles(ids, erase):
         for pid in ids:
             folders[pid] = get_profile_user_data_dir(pid)
             stop_profile(pid)
-        profiles = update_profiles(remove=ids)
-        activity.forget(ids)
-        forget_in_backups(for_one_visit)
+        for_good = set(ids) if erase else for_one_visit
+        profiles = update_profiles(remove=ids, for_good=for_good)
+        forget_for_good(for_good)
         for pid in ids:
             launch_errors.pop(pid, None)
             _doomed.pop(pid, None)
-            if erase or pid in for_one_visit:
+            if pid in for_good:
                 try:
                     erase_browser_data(folders[pid])
                 except (OSError, ValueError) as e:
@@ -1508,7 +1703,7 @@ def delete_profiles(ids, erase):
     finally:
         for lock in locks:
             lock.release()
-    return {"success": True, "profiles": with_status(profiles), "revision": _revision['n'], "notErased": problems}
+    return {"success": True, "profiles": with_status(profiles), "revision": _revision['n'], "notErased": problems, "binned": len(binned_ids())}
 
 
 # ---------------------------------------------------------------------------------------------- throw-away profiles
@@ -1547,9 +1742,8 @@ def erase_throw_away(profile_id):
                 _doomed.pop(profile_id, None)
                 return True
             erase_browser_data(get_profile_user_data_dir(profile_id))
-            update_profiles(remove=[profile_id])
-            activity.forget([profile_id])
-            forget_in_backups([profile_id])
+            update_profiles(remove=[profile_id], for_good=[profile_id])
+            forget_for_good([profile_id])
             launch_errors.pop(profile_id, None)
             _doomed.pop(profile_id, None)
         logger.info(f"[Throw-away] '{profile_id}' was closed and is erased.")
@@ -1615,7 +1809,7 @@ def build_launcher(prof):
             timezone_id=px_tz, width=res.get('width', 1920), height=res.get('height', 1080), useragent=useragent,
             fingerprint_seed=prof.get('fingerprintSeed') or prof.get('canvasSeed') or prof['id'], locale=px_locale,
             accept_language=px_cfg.get('acceptLanguage') or prof.get('acceptLanguage') or '', webrtc=px_webrtc, cdp_workers=False, os_name=prof.get('os'), proxied=has_proxy)
-    custom, notes = stealth_engine.usable_extensions(prof.get('customExtensions'), user_data_dir)
+    custom, notes = stealth_engine.usable_extensions(prof.get('customExtensions'), user_data_dir, renew=prof['id'] not in running_processes)
 
     args = [f'--user-data-dir={user_data_dir}']
     if prof.get('automationPort') is True:
@@ -1848,7 +2042,7 @@ def report_text():
         ('Kill switch', f"{'on' if shield['on'] else 'off'}, wanted {'on' if shield['wanted'] else 'off'}, last test {(shield['tested'] or {}).get('result', 'none')}{', ' + shield['why'] if shield['why'] else ''}"),
         ('Switches', ', '.join(f"{k}={v if v in ('0', '1') else '...'}" for k, v in sorted(os.environ.items()) if k.startswith('GHOSTCORE_')) or 'none'),
     ]
-    known = report_mod.known_secrets(profiles, proxies, API_TOKEN)
+    known = report_mod.known_secrets(profiles + [e['profile'] for e in load_bin()], proxies, API_TOKEN)
     if _check.get('name'):
         known.setdefault(_check['name'], '[the profile]')               # (it may have another name by now, or be gone)
     mask = report_mod.Mask(known)
@@ -1959,7 +2153,7 @@ SECURITY_HEADERS = (
      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; "
      "img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; "
      "form-action 'self'; frame-ancestors 'none'"),
-    ('Referrer-Policy', 'no-referrer'),
+    ('Referrer-Policy', 'same-origin'),              # (other websites learn nothing.  With "no-referrer" the browser sends "Origin: null" with our own login form, and that is refused)
     ('X-Frame-Options', 'DENY'),
     ('Cross-Origin-Opener-Policy', 'same-origin'),
     ('Cross-Origin-Resource-Policy', 'same-origin'),
@@ -2040,6 +2234,18 @@ def session_seconds_left(value):
         return 0
 
 
+UNLOCK_COOKIE = 'gc_unlock'
+# The password of the dashboard, if there is one.  Being logged in (the token, a login code, the session cookie) is not enough then: see dashboard_lock.py.
+dash_lock = dashboard_lock.Lock(os.path.join(BASE_DIR, 'password.json'), hmac.new(API_TOKEN.encode('utf-8'), b'ghostcore unlock 1', hashlib.sha256).digest(), lambda: settings.get('lockMinutes'), logger)
+
+
+def needs_password_again(req):
+    """Before something secret leaves GhostCore (a proxy password, cookies, a whole profile): was the password of the dashboard typed in just now?  The dashboard asks for it and repeats
+    the request.  Scripts, and a dashboard without a password, are never asked."""
+    if not req.is_script() and not dash_lock.is_fresh(req.cookie_values(UNLOCK_COOKIE)):
+        raise ApiError(403, 'Type the password of the dashboard again first.', ask='password')
+
+
 _login_codes = {}
 _login_lock = threading.Lock()
 
@@ -2090,7 +2296,7 @@ def _records(data, key):
     return value
 
 
-GROUP_LIMIT, NOTES_LIMIT = 60, 4000
+GROUP_LIMIT, LABEL_LIMIT, NOTES_LIMIT = 60, 60, 4000
 
 
 def _plain_text(value, limit, lines=False):
@@ -2121,12 +2327,43 @@ def _checked_profiles(profiles):
         if p.get('throwAway') is not True:                   # (only a clear yes: this mark erases things)
             p.pop('throwAway', None)
         for key, limit in (('group', GROUP_LIMIT), ('notes', NOTES_LIMIT)):
-            text = _plain_text(p.get(key), limit, lines=key == 'notes')
-            if text:
-                p[key] = text
-            else:
-                p.pop(key, None)
+            _keep_text(p, key, _plain_text(p.get(key), limit, lines=key == 'notes'))
+        p['saver'] = data_saver.clean(p.get('saver'))
+        if not p['saver']:
+            del p['saver']
+        if isinstance(p.get('proxy'), dict):
+            _only_real_https(p['proxy'])
+            for key in ('label', 'group', 'rotateUrl'):      # (these belong to the entry on the Proxies page)
+                p['proxy'].pop(key, None)
     return profiles
+
+
+def _keep_text(record, key, text):
+    if text:
+        record[key] = text
+    else:
+        record.pop(key, None)
+
+
+def _only_real_https(proxy):
+    """`tlsOnly`: encrypted or not at all.  Only an HTTPS proxy can keep that promise."""
+    if proxy.get('tlsOnly') is not True or str(proxy.get('type') or '').upper() != 'HTTPS':
+        proxy.pop('tlsOnly', None)
+
+
+def _checked_link(value):
+    """The seller's link that gives a proxy a new address, or ''.  Raises ApiError."""
+    link = str(value or '').strip()
+    if not link:
+        return ''
+    try:
+        parts = urllib.parse.urlsplit(link)
+        good = parts.scheme in ('http', 'https') and parts.hostname and (parts.port is None or parts.port > 0) and len(link) <= 2000 and not re.search(r'[\s\x00-\x1f\x7f]', link)
+    except ValueError:
+        good = False
+    if not good and not secure_store.is_protected(link):
+        raise ApiError(400, 'The link for a new address must be a whole web address, for example https://seller.example/rotate?key=...  Nothing was saved.')
+    return link
 
 
 # A template is what a group of new profiles has in common, typed once (templates.json).  It never holds a machine, a noise seed, a cookie or a login: every profile made from it
@@ -2154,7 +2391,7 @@ def _checked_template(t):
     return {'id': t['id'] if is_valid_profile_id(t.get('id')) else 'tpl-' + uuid.uuid4().hex[:12], 'name': name, 'machine': t['machine'] if t.get('machine') in profile_rules.CATEGORIES else '',
             'proxy': 'free' if t.get('proxy') == 'free' else 'none', 'country': country if t.get('proxy') == 'free' and re.fullmatch('[A-Z]{2}', country) else '',
             'languages': clean_accept_language(typed), 'webrtc': profile_rules.webrtc_mode(t.get('webrtc')), 'startUrl': start, 'extensions': extensions,
-            'group': _plain_text(t.get('group'), GROUP_LIMIT), 'keepCache': t.get('keepCache') is not False, 'throwAway': t.get('throwAway') is True}
+            'group': _plain_text(t.get('group'), GROUP_LIMIT), 'keepCache': t.get('keepCache') is not False, 'throwAway': t.get('throwAway') is True, 'saver': data_saver.clean(t.get('saver'))}
 
 
 def load_templates():
@@ -2177,6 +2414,10 @@ def _checked_proxies(proxies):
             raise ApiError(400, f'Proxy {i}: {problem} Nothing was saved.')
         if not isinstance(px.get('id'), str) or not px['id']:
             px['id'] = 'px-' + uuid.uuid4().hex[:12]
+        _only_real_https(px)
+        for key, limit in (('label', LABEL_LIMIT), ('group', GROUP_LIMIT)):
+            _keep_text(px, key, _plain_text(px.get(key), limit))
+        _keep_text(px, 'rotateUrl', _checked_link(px.get('rotateUrl')))
     return proxies
 
 
@@ -2203,6 +2444,13 @@ def with_status(profiles):
     return profiles
 
 
+def _proxy_fails(info):
+    """Did the last connection of this open browser fail because of its proxy (and not because of the website)?"""
+    bridge = info.get('bridge')
+    last = bridge.diagnostics().get('lastError') if bridge is not None and hasattr(bridge, 'diagnostics') else None
+    return bool(last) and last['kind'] != 'target'
+
+
 def notes_for(info):
     """What the person should know about an open browser: an address that is new or shared, protection that is missing, a proxy that stopped working."""
     notes = list(info.get('warnings') or []) + [n for n in [shared_exit_warning(info)] if n] + list(info.get('notes') or [])
@@ -2221,7 +2469,7 @@ def notes_for(info):
 
 def api_version(req, data):
     major_v, full_v = stealth_engine.get_installed_chromium_version()
-    return {"major": major_v, "full": full_v, "icon": _icon['tray'] is not None}
+    return {"major": major_v, "full": full_v, "icon": _icon['tray'] is not None, "build": BUILD}
 
 
 def api_host(req, data):
@@ -2239,12 +2487,16 @@ def api_host_refresh(req, data):
 def api_profiles(req, data):
     sweep_closed_browsers()
     return {"profiles": with_status(load_profiles()), "chromePath": CHROME_EXEC, "profilesDir": PROFILES_BASE_DIR,
-            "chromeAvailable": CHROME_EXEC is not None, "revision": _revision['n'], "lan": ALLOW_LAN}
+            "chromeAvailable": CHROME_EXEC is not None, "revision": _revision['n'], "lan": ALLOW_LAN, "binned": len(binned_ids()),
+            "hasPassword": dash_lock.is_set()}
 
 
 def api_profiles_active(req, data):
     """Asked every few seconds by an open dashboard."""
     _dashboard['last_seen'] = time.time()
+    idle = str(req.headers.get('X-GhostCore-Idle') or '')
+    if idle.isdigit() and not req.is_script():
+        dash_lock.used(int(idle[:9]))
     sweep_closed_browsers()
     running = list(running_processes.items())
     recent = time.time() - 600
@@ -2252,7 +2504,9 @@ def api_profiles_active(req, data):
             "launching": sorted(_launching), "errors": {pid: e for pid, e in list(launch_errors.items()) if e['at'] > recent},
             "warnings": {pid: {'text': text, 'at': int(info['started_at'])} for pid, info in running if info['started_at'] > recent
                          for text in [' '.join(list(info.get('warnings') or []) + [shared_exit_warning(info)]).strip()] if text},
-            "engineLook": int(_engine_news['at']), "notes": {pid: notes for pid, info in running for notes in [notes_for(info)] if notes}, "revision": _revision['n']}
+            "engineLook": int(_engine_news['at']), "notes": {pid: notes for pid, info in running for notes in [notes_for(info)] if notes}, "revision": _revision['n'],
+            "proxyTrouble": [pid for pid, info in running if _proxy_fails(info)],
+            "newer": newer_in_folder(), "locksIn": dash_lock.locks_in(), "noBackup": backups.reminder()}
 
 
 def api_profiles_diagnostics(req, data):
@@ -2284,8 +2538,8 @@ def api_profiles_save(req, data):
     if data.get('baseRevision') is not None and data['baseRevision'] != _revision['n']:
         raise ApiError(409, 'The profiles were changed somewhere else in the meantime, so nothing was saved.', revision=_revision['n'])
     save_profiles(profiles)
-    activity.keep_only([p['id'] for p in profiles])
-    return {"success": True, "profiles": with_status(profiles), "revision": _revision['n']}
+    activity.keep_only([p['id'] for p in profiles] + sorted(binned_ids()))
+    return {"success": True, "profiles": with_status(profiles), "revision": _revision['n'], "binned": len(binned_ids())}
 
 
 def api_profiles_update(req, data):
@@ -2301,6 +2555,35 @@ def api_profiles_delete(req, data):
     if not ids:
         raise ApiError(400, 'The request names no profile, so nothing was deleted.')
     return delete_profiles(ids, data.get('erase') is True)
+
+
+def api_bin(req, data):
+    """What lies in the recycle bin, how big it is and when it is erased."""
+    out, listed, deadline = [], _profile_ids(), time.time() + 8
+    for e in _bin_entries():
+        p = e['profile']
+        folder = get_profile_user_data_dir(p['id'])
+        if p['id'] not in listed:
+            out.append({'id': p['id'], 'name': str(p.get('name') or p['id']), 'group': str(p.get('group') or ''), 'deletedAt': e['deletedAt'], 'erasedAt': e['deletedAt'] + BIN_DAYS * 86400,
+                        'megabytes': round(_folder_size(folder, deadline) / 1048576, 1) if folder and os.path.isdir(folder) else 0})
+    return {"profiles": out, "days": BIN_DAYS}
+
+
+def api_bin_restore(req, data):
+    """{"ids": [...]}: back into the list, with everything they had."""
+    back = bring_back(_ids(data))
+    if not back:
+        raise ApiError(404, 'This is not in the recycle bin any more.')
+    return {"success": True, "restored": [p['id'] for p in back], "profiles": with_status(load_profiles()), "revision": _revision['n'], "binned": len(binned_ids())}
+
+
+def api_bin_erase(req, data):
+    """{"ids": [...]}: for good."""
+    ids = _ids(data)
+    if not ids:
+        raise ApiError(400, 'The request names no profile, so nothing was erased.')
+    problems = erase_from_bin(ids)
+    return {"success": not problems, "notErased": problems, "binned": len(binned_ids())}
 
 
 def api_leftovers(req, data):
@@ -2440,6 +2723,7 @@ def api_pack(req, data):
         raise ApiError(404, 'This profile does not exist any more.')
     if profile.get('throwAway') is True:
         raise ApiError(409, 'This is a throw-away profile. Choose "Keep this profile" first, then it can be moved.')
+    needs_password_again(req)
     _pack_problem['text'] = ''
     with profile_lock(pid):                                 # nobody starts it meanwhile
         about, blocks = pack_profile(profile, data.get('close') is True)
@@ -2476,6 +2760,14 @@ def _incoming_one(ticket):
         raise ApiError(404, 'This was stopped, or it took too long. Start again.')
     one['at'] = time.time()
     return one
+
+
+def api_import_read(req, body):
+    """A list of profiles from another program (the body is the file itself): its columns, its rows, and what each column probably is.  Nothing is stored."""
+    try:
+        return dict(import_table.read(body), success=True)
+    except import_table.TableError as e:
+        raise ApiError(400, str(e))
 
 
 def api_unpack_part(req, body):
@@ -2521,12 +2813,73 @@ def api_unpack_stop(req, data):
     return {"success": True}
 
 
+def _known_profile(pid):
+    if not is_valid_profile_id(pid) or not any(p.get('id') == pid for p in load_profiles()):
+        raise ApiError(404, 'This profile is not in the list any more.')
+    return pid
+
+
+def _asked_sites(value):
+    if not isinstance(value, list) or any(not isinstance(s, str) or not s or len(s) > 255 for s in value):
+        raise ApiError(400, 'The list of websites is damaged.')
+    return {s.lower() for s in value}
+
+
+def _cookie_work(what, call, *args):
+    try:
+        return call(*args)
+    except (cookie_ops.CookieError, cdp_client.CdpError) as e:
+        raise ApiError(409, str(e))
+    except OSError as e:
+        logger.warning(f'[Cookies] {what} failed: {e}')
+        raise ApiError(500, f'The cookies could not be read ({e.strerror or e}).')
+
+
+def api_windows(req, data):
+    """{"ids": [...], "how": "front", "tile", "cascade" or "minimize", "screen": 0}: moves the windows of these open profiles."""
+    ids, how, screen = _ids(data), data.get('how'), data.get('screen', 0)
+    if how not in window_layout.HOW or type(screen) is not int:
+        raise ApiError(400, 'Choose how the windows are to lie.')
+    if not window_layout.AVAILABLE:
+        raise ApiError(501, 'Windows can only be moved on Windows.')
+    pids = [info['pid'] for info in (running_processes.get(pid) for pid in ids) if info and info.get('pid')]
+    try:
+        moved = window_layout.arrange(pids, how, screen)
+    except OSError as e:
+        raise ApiError(500, f'The windows could not be moved ({e.strerror or e}).')
+    if not moved:
+        raise ApiError(409, 'No window was found. If the profile has just been started, wait a moment.')
+    return {"success": True, "windows": moved}
+
+
+def api_screens(req, data):
+    return {"screens": window_layout.screens(), "possible": window_layout.AVAILABLE}
+
+
+def api_cookies_sites(req, data):
+    """?id=: which websites have cookies in this profile, and how many.  No names and no values of cookies."""
+    sites = _cookie_work('reading', websites_with_cookies, _known_profile(req.query.get('id', '')))
+    return {"success": True, "sites": sites, "total": sum(s['count'] for s in sites)}
+
+
+def api_cookies_delete(req, data):
+    """{"id": ..., "sites": ["example.com", ...]}: deletes the cookies of these websites and no others."""
+    pid, sites = _known_profile(data.get('id')), _asked_sites(data.get('sites'))
+    if not sites:
+        raise ApiError(400, 'No website was chosen, so nothing was deleted.')
+    deleted, left = _cookie_work('deleting', _with_stored_cookies, pid, lambda conn: cookie_ops.delete_websites(conn, sites), (0, []))
+    _set_cookie_count(pid, len(left))
+    return {"success": True, "deleted": deleted, "sites": cookie_ops.websites(left), "total": len(left)}
+
+
 def api_cookies_export(req, data):
-    profile_id = req.query.get('id', '')
+    """?id=...&sites=a.example,b.example (without `sites`: all of them)"""
+    needs_password_again(req)
+    profile_id, sites = req.query.get('id', ''), _asked_sites([s for s in req.query.get('sites', '').split(',') if s])
     prof_name = next((p.get('name', '') for p in load_profiles() if p.get('id') == profile_id), '')
     result = {"success": True, "cookies": [], "profileName": prof_name, "profileId": profile_id}
     try:
-        result['cookies'] = export_profile_cookies(profile_id)
+        result['cookies'] = export_profile_cookies(profile_id, sites)
     except (cookie_ops.CookieError, cdp_client.CdpError) as e:
         result.update(success=False, error=str(e))
     except Exception as e:
@@ -2537,9 +2890,9 @@ def api_cookies_export(req, data):
 
 def api_cookies_import(req, data):
     try:
-        result = import_profile_cookies(data.get('id'), data.get('cookies'))
+        result = import_profile_cookies(data.get('id'), data.get('cookies'), data.get('mode'))
         return {"success": True, "count": result['count'], "failed": result['failed'], "errors": result['errors'],
-                "persistedSession": result['persistedSession'], "total": result['total']}
+                "persistedSession": result['persistedSession'], "removed": result['removed'], "total": result['total'], "sites": result['sites']}
     except (cookie_ops.CookieError, cdp_client.CdpError) as e:
         return {"success": False, "error": str(e)}
     except Exception as e:
@@ -2579,6 +2932,85 @@ def api_proxies_update(req, data):
     return {"success": True, "proxies": merged, "revision": _revision['n']}
 
 
+def api_proxies_add(req, data):
+    """{"proxies": [...]}: new ones go to the end of the list.  One that is there already (same address, port and user name) is not added again: it takes over a new password and
+    type.  `guessed`: nobody said the type of this one, so it does not change a known one.  Label, group and the like only fill what is empty."""
+    key = lambda px: (str(px.get('ip') or '').strip().lower(), str(px.get('port') or '').strip(), str(px.get('username') or ''))
+    extras = ('label', 'group', 'rotateUrl', 'tlsOnly')
+    found = _checked_proxies([{k: px.get(k) for k in ('type', 'ip', 'port', 'username', 'password', 'guessed') + extras} for px in _records(data, 'proxies')])
+    with _proxies_store.lock:
+        pool = load_proxies()
+        known, count = {key(px): px for px in reversed(pool)}, {'fresh': 0, 'same': 0, 'updated': 0}
+        changed = set()
+        for px in found:
+            old, password, kind, guessed = known.get(key(px)), str(px['password'] or ''), str(px['type'] or 'SOCKS5').upper(), px.pop('guessed') is True
+            if old is None:
+                known[key(px)] = dict(px, type=kind, username=str(px['username'] or ''), password=password, location='', latency=0)
+                pool.append(known[key(px)])
+                count['fresh'] += 1
+                changed.add(px['id'])
+                continue
+            count['same'] += 1
+            news = {k: v for k, v in (('password', password), ('type', '' if guessed else kind)) if v and v != old.get(k)}
+            news.update({k: px[k] for k in extras if px.get(k) and not old.get(k)})
+            if news:
+                old.update(news)
+                _only_real_https(old)
+                changed.add(old.get('id'))
+        count['updated'] = len(changed) - count['fresh']
+        if changed:
+            save_proxies(pool)
+    return {"success": True, "proxies": pool, "revision": _revision['n'], **count}
+
+
+def _proxy_line(px):
+    """One line that says everything, as src/data/proxyLine.js reads it: type, login (also with : and @ in it), address."""
+    code = lambda text: urllib.parse.quote(text, safe="!*'()")
+    px = without_foreign_login(px)
+    user, password, host = str(px.get('username') or ''), str(px.get('password') or ''), str(px.get('ip') or '')
+    login = f"{code(user)}{':' + code(password) if password else ''}@" if user or password else ''
+    return f"{str(px.get('type') or 'SOCKS5').lower()}://{login}{f'[{host}]' if ':' in host else host}:{px.get('port')}"
+
+
+def api_proxies_export(req, data):
+    """{"ids": [...]}: these proxies with their logins, one per line."""
+    wanted = data.get('ids')
+    if not isinstance(wanted, list) or not wanted:
+        raise ApiError(400, 'The request names no proxy.')
+    needs_password_again(req)
+    lines = [_proxy_line(px) for px in load_proxies() if px.get('id') in wanted]
+    return {"text": '\r\n'.join(lines + ['']), "count": len(lines)}
+
+
+def api_proxy_password(req, data):
+    """{"password": a stand-in}: the password itself, for somebody who wants to see it."""
+    password = data.get('password')
+    if not isinstance(password, str) or not password:
+        raise ApiError(400, 'There is no password.')
+    if secure_store.is_protected(password):
+        raise ApiError(409, 'This password was encrypted by another Windows user and cannot be read here. Type it in again.')
+    needs_password_again(req)
+    return {"plain": password}
+
+
+def api_proxy_new_address(req, data):
+    """{"id": ...}: opens the seller's link for this proxy, and answers when it comes out at another address (or after a good minute)."""
+    px = next((x for x in load_proxies() if x.get('id') == data.get('id')), None)
+    if px is None:
+        raise ApiError(404, 'This proxy is not in the list any more.')
+    if not px.get('rotateUrl'):
+        raise ApiError(409, 'There is no link for a new address at this proxy. Choose "Edit" and paste the one your seller gave you.')
+    if secure_store.is_protected(px['rotateUrl']) or has_foreign_login(px):
+        raise ApiError(409, FOREIGN_LOGIN)
+    if px['id'] in _rotating:
+        raise ApiError(409, 'This proxy is getting a new address right now.')
+    _rotating.add(px['id'])
+    try:
+        return dict(new_address(px), success=True)
+    finally:
+        _rotating.discard(px['id'])
+
+
 def api_proxy_test(req, data):
     res = test_single_proxy(data)
     _remember_test_results([res])
@@ -2590,6 +3022,77 @@ def api_proxy_test(req, data):
 def api_proxies_test_all(req, data):
     proxies = _records(data, 'proxies')
     return {"success": True, "results": test_all_proxies_concurrent(proxies)}
+
+
+def backup_content(with_passwords):
+    """What goes into a backup file: the settings of all profiles but the throw-away ones, the proxies and the templates.  Cookies and logins stay in the browser folders."""
+    def plain(record):
+        record = {k: dict(v) if k == 'proxy' and isinstance(v, dict) else v for k, v in record.items() if k not in ('status', 'pid')}
+        for part in (record, record.get('proxy')):
+            for key in ('password', 'username', 'rotateUrl'):
+                if isinstance(part, dict) and key in part and (secure_store.is_protected(part[key]) or (key != 'username' and not with_passwords)):
+                    part[key] = ''
+        return record
+    created = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+    return {'ghostcoreBackup': 2, 'created': created, 'passwords': with_passwords, 'profiles': [plain(p) for p in load_profiles() if p.get('throwAway') is not True],
+            'proxies': [plain(px) for px in load_proxies()], 'templates': load_templates(), 'timetable': [{k: v for k, v in e.items() if k != 'next'} for e in times.all()]}
+
+
+backups = auto_backup.AutoBackup(os.path.join(BASE_DIR, 'auto_backup.json'), lambda: backup_content(True), [BASE_DIR, PROFILES_BASE_DIR], logger)
+
+
+def api_auto_backup(req, data):
+    return dict(backups.state(), suggestions=auto_backup.suggestions())
+
+
+def api_auto_backup_set(req, data):
+    """{"folder": ..., "filePassword": ...}: the first backup is made at once.  Without a password the one that is set stays."""
+    needs_password_again(req)
+    folder, password = data.get('folder'), data.get('filePassword') or ''
+    if not isinstance(folder, str) or not isinstance(password, str):
+        raise ApiError(400, 'The request is not valid, so nothing was changed.')
+    try:
+        backups.set_up(folder, password)
+    except (auto_backup.BackupError, sealed_file.SealError) as e:
+        raise ApiError(400, str(e))
+    return dict(backups.state(), success=True)
+
+
+def api_auto_backup_now(req, data):
+    try:
+        backups.run()
+    except auto_backup.BackupError as e:
+        raise ApiError(409, str(e))
+    return dict(backups.state(), success=True)
+
+
+def api_auto_backup_off(req, data):
+    backups.switch_off()
+    return dict(backups.state(), success=True)
+
+
+def api_backup(req, data):
+    """{"filePassword": ...}: the text for a backup file, with the proxy passwords in it and encrypted.  Without a password for the file: readable, and without theirs."""
+    password = data.get('filePassword') or ''
+    if not isinstance(password, str) or 0 < len(password) < 8:
+        raise ApiError(400, 'Use at least 8 characters for the password of the file.')
+    content = backup_content(bool(password))
+    if password:
+        needs_password_again(req)
+        try:
+            salt = sealed_file.new_salt()
+            content = sealed_file.seal(content, sealed_file.key_of(password, salt), salt)
+        except (sealed_file.SealError, OSError) as e:
+            raise ApiError(500, f'The file could not be encrypted, so nothing was saved. {e}')
+    return {"file": json.dumps(content, indent=2, ensure_ascii=False)}
+
+
+def api_backup_open(req, data):
+    """{"file": an encrypted backup, "filePassword": ...}: what is in it."""
+    try:
+        return {"content": sealed_file.unseal(data.get('file'), str(data.get('filePassword') or ''))}
+    except (sealed_file.SealError, OSError) as e:
+        raise ApiError(400, str(e))
 
 
 def api_templates(req, data):
@@ -2625,10 +3128,81 @@ def api_templates_delete(req, data):
         return _store_templates([t for t in load_templates() if t['id'] != data.get('id')])
 
 
+def api_timetable(req, data):
+    return {"entries": times.all()}
+
+
+def api_timetable_save(req, data):
+    """{"entry": {...}}: a new one, or the new version of the one with this id."""
+    if not isinstance(data.get('entry'), dict):
+        raise ApiError(400, 'The request holds no entry, so nothing was saved.')
+    try:
+        entry_id = times.save(data['entry'])
+    except timetable.TimetableError as e:
+        raise ApiError(400, str(e))
+    return {"success": True, "id": entry_id, "entries": times.all()}
+
+
+def api_timetable_delete(req, data):
+    times.remove(data.get('id'))
+    return {"success": True, "entries": times.all()}
+
+
+def _from_library(call, *args):
+    try:
+        return call(*args)
+    except extension_library.LibraryError as e:
+        raise ApiError(400, str(e))
+
+
+def api_extensions(req, data):
+    return {"extensions": library.all()}
+
+
+def api_extensions_look(req, data):
+    """{"where": a link to the Chrome Web Store, an id, or a folder, .crx or .zip on this PC}: what it is and what it may do.  Nothing is added yet; the `ticket` is for that."""
+    return dict(_from_library(library.look, data.get('where')), success=True)
+
+
+def api_extensions_newer(req, data):
+    """{"id": ...}: `found` is what the Web Store has now, with a ticket, or nothing when that is here already."""
+    return {"success": True, "found": _from_library(library.look_for_newer, data.get('id'))}
+
+
+def api_extensions_add(req, data):
+    """{"ticket": ...}: what was looked at goes into the library, in the place of an older version of it.  The profiles get it at their next start."""
+    ext_id = _from_library(library.add, data.get('ticket'))
+    logger.info(f'[Extensions] "{ext_id}" is in the library now.')
+    _changed()
+    return {"success": True, "id": ext_id, "extensions": library.all(), "revision": _revision['n']}
+
+
+def api_extensions_forget(req, data):
+    library.forget(data.get('ticket'))
+    return {"success": True}
+
+
+def api_extensions_remove(req, data):
+    """{"id": ...}: out of the library, and out of every profile and template."""
+    ref = f"{extension_library.MARK}{data.get('id')}"
+    _from_library(library.remove, data.get('id'))
+    without = lambda one, key: dict(one, **{key: [e for e in one[key] if e != ref]})
+    with _profiles_lock:
+        having = [without(p, 'customExtensions') for p in load_profiles() if ref in (p.get('customExtensions') or [])]
+        if having:
+            update_profiles(having)
+    with _templates_store.lock:
+        templates = load_templates()
+        if any(ref in t['extensions'] for t in templates):
+            _templates_store.write([without(t, 'extensions') for t in templates])
+    logger.info(f"[Extensions] \"{data.get('id')}\" was taken out of the library and out of {len(having)} profiles.")
+    _changed()
+    return {"success": True, "extensions": library.all(), "profiles": with_status(load_profiles()), "templates": load_templates(), "revision": _revision['n']}
+
+
 def _keys_of_proxies():
-    """{id in the pool: its key in the counters}.  Read without the passwords: unsealing them takes time, and this is asked every few seconds."""
-    stored = _proxies_store.read(default=[])
-    return {px['id']: activity_mod.proxy_key(px) for px in stored if isinstance(px, dict) and px.get('id')} if isinstance(stored, list) else {}
+    """{id in the pool: its key in the counters}"""
+    return {px['id']: activity_mod.proxy_key(px) for px in load_proxies() if isinstance(px, dict) and px.get('id')}
 
 
 _used_before = {}               # profile id -> when its folder was written the last time (for profiles that were used before GhostCore kept a record)
@@ -2678,7 +3252,7 @@ def api_activity_reset(req, data):
 
 
 def _switches():
-    return {k: v for k, v in settings.all().items() if k in app_settings.SWITCHES}
+    return {k: v for k, v in settings.all().items() if k in app_settings.CHANGEABLE}
 
 
 def api_settings(req, data):
@@ -2686,7 +3260,7 @@ def api_settings(req, data):
 
 
 def api_settings_change(req, data):
-    wrong = [k for k in data if k not in app_settings.SWITCHES]
+    wrong = [k for k in data if k not in app_settings.CHANGEABLE]
     if wrong:
         raise ApiError(400, f'There is no setting "{str(wrong[0])[:40]}", so nothing was changed.')
     try:
@@ -2694,6 +3268,99 @@ def api_settings_change(req, data):
     except ValueError as e:
         raise ApiError(400, str(e))
     return {"success": True, "settings": _switches()}
+
+
+def _unlock_with(req, ticket):
+    req.extra_headers.append(('Set-Cookie', f'{UNLOCK_COOKIE}={ticket}; Path=/; HttpOnly; SameSite=Strict'))          # (gone when the browser is closed)
+
+
+def api_lock_password(req, data):
+    """{"old": ..., "new": ...}: sets, changes or (new: "") removes the password.  Every other browser is locked then."""
+    was_set = dash_lock.is_set()
+    try:
+        _unlock_with(req, dash_lock.change(data.get('old'), data.get('new')))
+    except dashboard_lock.LockError as e:
+        raise ApiError(400, str(e))
+    logger.info(f"[Lock] The dashboard {'has a password now' if not was_set else 'has another password now' if dash_lock.is_set() else 'has no password any more'}.")
+    return {"success": True, "hasPassword": dash_lock.is_set()}
+
+
+def api_lock_confirm(req, data):
+    """{"entered": ...}: the password once more, before something secret is given out."""
+    try:
+        _unlock_with(req, dash_lock.enter(data.get('entered')))
+    except dashboard_lock.LockError as e:
+        raise ApiError(400, str(e))
+    return {"success": True}
+
+
+def api_lock_sure(req, data):
+    """Would something secret be given out right now?"""
+    needs_password_again(req)
+    return {"success": True}
+
+
+def lock_now():
+    if dash_lock.is_set():
+        dash_lock.lock()
+        logger.info('[Lock] The dashboard is locked.')
+
+
+def api_lock_now(req, data):
+    if not dash_lock.is_set():
+        raise ApiError(409, 'The dashboard has no password, so it cannot be locked. Set one on the Settings page.')
+    lock_now()
+    return {"success": True}
+
+
+scripts = script_access.ScriptAccess(os.path.join(BASE_DIR, 'script_tokens.json'), logger)
+
+
+def api_scripts(req, data):
+    return {"tokens": scripts.all()}
+
+
+def api_scripts_add(req, data):
+    """{"name": ..., "right": "run" or "drive"}: a token with limited rights.  Its text is in this answer and nowhere else."""
+    needs_password_again(req)
+    name = _plain_text(data.get('name'), 60)
+    try:
+        token = scripts.add(name, data.get('right'))
+    except ValueError as e:
+        raise ApiError(400, str(e))
+    logger.info(f'[Scripts] There is a new token for scripts: "{name}" ({data["right"]}).')
+    return {"success": True, "token": token, "tokens": scripts.all()}
+
+
+def api_scripts_remove(req, data):
+    """{"id": ...}: from now on this token opens nothing."""
+    if not scripts.remove(data.get('id')):
+        raise ApiError(404, 'There is no such token any more.')
+    logger.info('[Scripts] A token for scripts was taken back.')
+    return {"success": True, "tokens": scripts.all()}
+
+
+# What a script with such a token may ask, and what it gets
+def limited_profiles(req, data):
+    return {"profiles": [{k: p.get(k, '') for k in ('id', 'name', 'group', 'status')} for p in with_status(load_profiles())], "revision": _revision['n']}
+
+
+def limited_active(req, data):
+    sweep_closed_browsers()
+    return {"activePids": {pid: _shown(info) if req.limited == 'drive' else 'Active' for pid, info in list(running_processes.items())}, "launching": sorted(_launching),
+            "errors": {pid: {k: e[k] for k in ('text', 'at', 'ask') if k in e} for pid, e in list(launch_errors.items()) if e['at'] > time.time() - 600}, "revision": _revision['n']}
+
+
+def limited_launch(req, data):
+    """No `accept`: a yes to another country, or to a start without the kill switch, comes from the person."""
+    if data.get('automation') is True and req.limited != 'drive':
+        raise ApiError(403, 'This token may start and stop profiles, but not open an automation port. Make one for that on the Settings page.')
+    answer = api_launch(req, {'id': data.get('id'), 'automation': data.get('automation') is True})
+    return {k: v for k, v in answer.items() if k in ('success', 'alreadyRunning', 'alreadyLaunching', 'hint') or (req.limited == 'drive' and k in ('port', 'wsEndpoint'))}
+
+
+LIMITED_ROUTES = {'GET': {'/api/version': api_version, '/api/profiles': limited_profiles, '/api/profiles/active': limited_active},
+                  'POST': {'/api/profiles/launch': limited_launch, '/api/profiles/stop': api_stop}}
 
 
 def api_resolve_geo(req, data):
@@ -2805,6 +3472,38 @@ def _build_id():
 
 
 BUILD = _build_id()
+_newer = {'at': 0.0, 'seen': None, 'judged': None, 'is': False}
+
+
+def newer_in_folder():
+    """Did an update arrive in the folder since this GhostCore was started?  The page is read from there and is the new one already, but the program is still the old one.
+    Asked every second or two, so the files are only read when their dates or sizes are different, and only when nothing changes any more (an update takes a moment)."""
+    if time.time() - _newer['at'] > 4:
+        _newer['at'] = time.time()
+        try:
+            with os.scandir(BASE_DIR) as entries:
+                files = sorted((e.name, e.stat().st_mtime_ns, e.stat().st_size) for e in entries if e.name.endswith('.py'))
+        except OSError:                                    # one of them is being replaced right now
+            return _newer['is']
+        if files == _newer['seen'] and files != _newer['judged']:
+            _newer.update(judged=files, **{'is': _build_id() != BUILD})
+        _newer['seen'] = files
+    return _newer['is']
+
+
+def api_restart(req, data):
+    """Start the GhostCore that lies in the folder now.  It takes the place of this one (hand_over) and opens no page of its own: the one that asked goes on."""
+    if _icon['tray'] is None:
+        raise ApiError(409, 'GhostCore runs in a window of its own. Close that window, then start it again with start.bat.')
+    if running_processes or _launching:
+        raise ApiError(409, 'A profile is open. Stop it first: a new GhostCore only takes over when none is open.')
+    if checking() or chromium_install_state.get('status') in ENGINE_BUSY or _incoming:
+        raise ApiError(409, 'GhostCore is busy right now (a check, a browser engine or a profile from another PC). Try again when that is finished.')
+    logger.info('[GhostCore] Starts again, because the dashboard asked for it.')
+    start_in_tray = os.path.join(BASE_DIR, 'tools', 'start_in_tray.py')
+    subprocess.Popen([sys.executable, start_in_tray, '--no-browser'], cwd=BASE_DIR, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     **({'creationflags': subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP} if sys.platform == 'win32' else {'start_new_session': True}))
+    return {"success": True}
 
 
 def _token_only(req):
@@ -2843,21 +3542,28 @@ GET_ROUTES = {
     '/api/profiles/active': api_profiles_active,
     '/api/profiles/diagnostics': api_profiles_diagnostics,
     '/api/profiles/check': api_check,
+    '/api/profiles/bin': api_bin,
     '/api/profiles/leftovers': api_leftovers,
     '/api/profiles/pack/problem': api_pack_problem,
     '/api/profiles/cookies/export': api_cookies_export,
+    '/api/profiles/cookies/sites': api_cookies_sites,
+    '/api/system/screens': api_screens,
     '/api/profile/prepare-cli': api_prepare_cli,
     '/api/profile/download-launcher': api_download_launcher,
     '/api/profile/resolve-proxy-geo': api_resolve_geo,
     '/api/proxies': api_proxies,
     '/api/proxies/health': api_proxies_health,
     '/api/templates': api_templates,
+    '/api/extensions': api_extensions,
+    '/api/timetable': api_timetable,
+    '/api/auto-backup': api_auto_backup,
     '/api/system/chromium-versions': api_chromium_versions,
     '/api/system/chromium-status': api_chromium_status,
     '/api/system/engine-news': api_engine_news,
     '/api/system/kill-switch': api_kill_switch,
     '/api/system/report': api_report,
     '/api/settings': api_settings,
+    '/api/scripts': api_scripts,
     '/api/activity': api_activity,
 }
 POST_ROUTES = {
@@ -2865,9 +3571,12 @@ POST_ROUTES = {
     '/api/profiles/save': api_profiles_save,
     '/api/profiles/update': api_profiles_update,
     '/api/profiles/delete': api_profiles_delete,
+    '/api/profiles/bin/restore': api_bin_restore,
+    '/api/profiles/bin/erase': api_bin_erase,
     '/api/profiles/leftovers/erase': api_leftovers_erase,
     '/api/profiles/launch': api_launch,
     '/api/profiles/stop': api_stop,
+    '/api/profiles/windows': api_windows,
     '/api/profiles/check': api_check_start,
     '/api/profiles/check/stop': api_check_stop,
     '/api/profiles/pack': api_pack,
@@ -2876,12 +3585,29 @@ POST_ROUTES = {
     '/api/profiles/unpack/stop': api_unpack_stop,
     '/api/profiles/cookies/import': api_cookies_import,
     '/api/profiles/cookies/clear': api_cookies_clear,
+    '/api/profiles/cookies/delete': api_cookies_delete,
     '/api/proxies/save': api_proxies_save,
     '/api/proxies/update': api_proxies_update,
+    '/api/proxies/add': api_proxies_add,
+    '/api/proxies/export': api_proxies_export,
     '/api/proxies/test-all': api_proxies_test_all,
+    '/api/proxy/password': api_proxy_password,
+    '/api/proxy/new-address': api_proxy_new_address,
     '/api/proxy/test': api_proxy_test,
+    '/api/backup': api_backup,
+    '/api/auto-backup': api_auto_backup_set,
+    '/api/auto-backup/now': api_auto_backup_now,
+    '/api/auto-backup/off': api_auto_backup_off,
+    '/api/backup/open': api_backup_open,
     '/api/templates/save': api_templates_save,
     '/api/templates/delete': api_templates_delete,
+    '/api/timetable/save': api_timetable_save,
+    '/api/timetable/delete': api_timetable_delete,
+    '/api/extensions/look': api_extensions_look,
+    '/api/extensions/newer': api_extensions_newer,
+    '/api/extensions/add': api_extensions_add,
+    '/api/extensions/forget': api_extensions_forget,
+    '/api/extensions/remove': api_extensions_remove,
     '/api/system/install-chromium': api_install_chromium,
     '/api/system/engine-rollback': api_engine_rollback,
     '/api/system/engine-look': api_engine_look,
@@ -2889,15 +3615,28 @@ POST_ROUTES = {
     '/api/system/kill-switch': api_kill_switch_change,
     '/api/system/kill-switch/test': api_kill_switch_test,
     '/api/settings': api_settings_change,
+    '/api/scripts/add': api_scripts_add,
+    '/api/scripts/remove': api_scripts_remove,
+    '/api/lock/password': api_lock_password,
+    '/api/lock/confirm': api_lock_confirm,
+    '/api/lock/sure': api_lock_sure,
+    '/api/lock/now': api_lock_now,
     '/api/activity/reset': api_activity_reset,
     '/api/system/quit': api_quit,
     '/api/system/exit': api_exit,
+    '/api/system/restart': api_restart,
     '/api/session/login-code': api_login_code,
     '/api/session/logout': api_logout,
 }
 RAW_ROUTES = {                       # the body is not JSON but the thing itself
     '/api/profiles/unpack/part': api_unpack_part,
+    '/api/import/read': api_import_read,
 }
+
+
+# Proxy passwords stay here: what goes to the dashboard has a stand-in for each of them, and what comes from it gets the real ones back (stand_in.py).  A script with the access
+# token gets them as they are.
+stand_ins = stand_in.StandIns(API_TOKEN.encode('utf-8'), lambda: [load_profiles(), load_proxies(), load_bin()])
 
 
 # ---------------------------------------------------------------------------------------------- HTTP
@@ -2907,11 +3646,15 @@ main{max-width:34rem;padding:2rem;background:#fff;border:1px solid #d5dcea;borde
 code{background:#eef2fb;padding:.1rem .4rem;border-radius:4px}form{display:flex;gap:.6rem;margin:1rem 0 0}
 input{flex:1;min-width:0;padding:.6rem .7rem;border:1px solid #9aa8c4;border-radius:8px;font:inherit}
 button{padding:.6rem 1.1rem;border:0;border-radius:8px;background:#1d4ed8;color:#fff;font:inherit;font-weight:600;cursor:pointer}
-.bad{color:#b42318;font-weight:600}</style></head><body><main><h1>GhostCore is locked</h1>
-<p>Start GhostCore with <code>start.bat</code> (or <code>python server.py</code>): the dashboard then opens by itself, already unlocked. If it is running, just start it once more.</p>
-<p>Or open the file <code>ghostcore.token</code> in the GhostCore folder and paste its text here:</p>__MESSAGE__
-<form method="post" action="/login"><input name="token" type="password" autocomplete="off" autofocus aria-label="Access token" placeholder="gc2_..."><button type="submit">Unlock</button></form>
+.bad{color:#b42318;font-weight:600}.small{color:#55627d;font-size:.88rem;margin-bottom:0}</style></head><body><main><h1>GhostCore is locked</h1>
+__REST__
 </main></body></html>'''
+NOT_LOGGED_IN = '''<p>Start GhostCore with <code>start.bat</code> (or <code>python server.py</code>): the dashboard then opens by itself, already logged in. If it is running, just start it once more.</p>
+<p>Or open the file <code>ghostcore.token</code> in the GhostCore folder and paste its text here:</p>__MESSAGE__
+<form method="post" action="/login"><input name="token" type="password" autocomplete="off" autofocus aria-label="Access token" placeholder="gc2_..."><button type="submit">Open</button></form>'''
+PASSWORD_WANTED = '''<p>Type the password of the dashboard. Profiles that are open go on running.</p>__MESSAGE__
+<form method="post" action="/login"><input name="password" type="password" autocomplete="current-password" autofocus aria-label="Password" placeholder="Password"><button type="submit">Unlock</button></form>
+<p class="small">Forgotten? README.md in the GhostCore folder says what to do, under "Password and lock".</p>'''
 
 
 class GhostCoreRequestHandler(SimpleHTTPRequestHandler):
@@ -2926,6 +3669,7 @@ class GhostCoreRequestHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         self.extra_headers = []
         self.query = {}
+        self.limited = ''                            # what a script with a token of its own may do (script_access.py), else ''
         super().__init__(*args, directory=BASE_DIR, **kwargs)     # whatever folder GhostCore was started from
 
     def version_string(self):
@@ -2974,24 +3718,41 @@ class GhostCoreRequestHandler(SimpleHTTPRequestHandler):
     def _json(self, value, status=200):
         self._send(json.dumps(value).encode('utf-8'), 'application/json', status)
 
-    def _send_locked_page(self, message=''):
-        self._send(LOCK_PAGE.replace('__MESSAGE__', f'<p class="bad">{message}</p>' if message else '').encode('utf-8'), 'text/html; charset=utf-8', 401)
+    def _send_locked_page(self, message='', rest=NOT_LOGGED_IN):
+        rest = rest.replace('__MESSAGE__', f'<p class="bad">{message}</p>' if message else '')
+        self._send(LOCK_PAGE.replace('__REST__', rest).encode('utf-8'), 'text/html; charset=utf-8', 401)
 
     def _log_in(self):
         """The visitor proved who they are: a session of its own for this browser, and an address without any code in it."""
         self._send(b'', 'text/plain', 302, [('Set-Cookie', self._session_cookie()), ('Location', '/')])
+
+    def _unlock(self, password):
+        """The form of the locked dashboard."""
+        try:
+            _unlock_with(self, dash_lock.enter(password))
+        except dashboard_lock.LockError as e:
+            return self._send_locked_page(html.escape(str(e)), PASSWORD_WANTED)
+        self._send(b'', 'text/plain', 302, [('Location', '/')])
 
     @staticmethod
     def _session_cookie():
         return f'{SESSION_COOKIE}={new_session()}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_SECONDS}'
 
     # ------------------------------------------------------------ who may ask
+    def cookie_values(self, wanted):
+        return [value for name, _, value in (part.strip().partition('=') for part in (self.headers.get('Cookie') or '').split(';')) if name == wanted]
+
     def _session_left(self):
-        return max([session_seconds_left(value) for name, _, value in (part.strip().partition('=') for part in (self.headers.get('Cookie') or '').split(';'))
-                    if name == SESSION_COOKIE] or [0])
+        return max([session_seconds_left(value) for value in self.cookie_values(SESSION_COOKIE)] or [0])
+
+    def is_script(self):
+        return _token_matches(self.headers.get('X-GhostCore-Token'))
 
     def _logged_in(self):
-        return _token_matches(self.headers.get('X-GhostCore-Token')) or self._session_left() > 0
+        return self.is_script() or self._session_left() > 0
+
+    def _unlocked(self):
+        return self.is_script() or dash_lock.admits(self.cookie_values(UNLOCK_COOKIE))
 
     def _host_allowed(self, host):
         if host in ALLOWED_HOSTS or host in EXTRA_HOSTS:
@@ -3028,15 +3789,30 @@ class GhostCoreRequestHandler(SimpleHTTPRequestHandler):
             if (code and use_login_code(code)) or _token_matches(token):
                 self._log_in()
                 return False
+            if self._logged_in() and not self._unlocked():
+                self._send_locked_page(rest=PASSWORD_WANTED)
+                return False
             if self._logged_in():
                 if 0 < self._session_left() < SESSION_SECONDS - 24 * 3600:
                     self.extra_headers.append(('Set-Cookie', self._session_cookie()))      # in use: the week starts again
                 return True
             self._send_locked_page('This link was used already or is too old.' if code else '')
             return False
+        self.limited = scripts.right_of(self.headers.get('X-GhostCore-Token'))
+        if self.limited:
+            if path in LIMITED_ROUTES.get(self.command, {}):
+                return True
+            self._json({"success": False, "error": "This token may only see, start and stop profiles."}, 403)
+            return False
         if not self._logged_in():
             self._json({"error": "unauthorized", "hint": "open GhostCore from the link it prints at start-up"}, 401)
             return False
+        if not self._unlocked():
+            self.extra_headers.append(('X-GhostCore-Locked', '1'))           # (the page then loads itself again, and that is the page that asks for the password)
+            self._json({"error": "The dashboard is locked.", "locked": True}, 401)
+            return False
+        if self.command == 'POST' and not self.is_script():
+            dash_lock.used()                                      # whoever clicks is there
         return True
 
     # ------------------------------------------------------------ requests
@@ -3072,9 +3848,13 @@ class GhostCoreRequestHandler(SimpleHTTPRequestHandler):
         """Call one API function; every way it can fail becomes an answer the dashboard can show."""
         self.query = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
         try:
-            answer = route(self, data)
+            answer = route(self, stand_ins.open(data))
             if answer is not None:
-                self._json(answer)
+                self._json(answer if self.is_script() else stand_ins.hide(answer))
+        except stand_in.Unknown:
+            self._json({"success": False, "error": "A saved proxy password is not stored any more, so nothing was changed. Type it in again."}, 409)
+        except RecursionError:
+            self._json({"success": False, "error": "The request is nested too deeply, so nothing was changed."}, 400)
         except ApiError as e:
             self._json(dict(e.more, success=False, error=str(e)), e.status)
         except store_mod.StoreError as e:
@@ -3093,10 +3873,11 @@ class GhostCoreRequestHandler(SimpleHTTPRequestHandler):
         if not self._guard():
             return
         path = urlparse(self.path).path
-        if path in GET_ROUTES:
-            return self._run(GET_ROUTES[path], {})
+        routes = LIMITED_ROUTES['GET'] if self.limited else GET_ROUTES
+        if path in routes:
+            return self._run(routes[path], {})
         if path == '/login':
-            return self._send_locked_page()
+            return self._send_locked_page(rest=PASSWORD_WANTED if self._logged_in() and not self._unlocked() else NOT_LOGGED_IN)
         if not self._static_allowed(self.path):
             self.send_error(404, "Not found")
             return None
@@ -3142,8 +3923,10 @@ class GhostCoreRequestHandler(SimpleHTTPRequestHandler):
         if body is None:
             return
         if path == '/login':
-            offered = (parse_qs(body[:2000].decode('utf-8', 'replace')).get('token') or [''])[0].strip()
-            if _token_matches(offered):
+            form = parse_qs(body[:4000].decode('utf-8', 'replace'), keep_blank_values=True)
+            if 'password' in form and self._logged_in():
+                return self._unlock(form['password'][0])
+            if _token_matches((form.get('token') or [''])[0].strip()):
                 return self._log_in()
             time.sleep(0.5)
             return self._send_locked_page('That is not the text in ghostcore.token.')
@@ -3151,7 +3934,7 @@ class GhostCoreRequestHandler(SimpleHTTPRequestHandler):
             if (self.headers.get('Content-Type') or '').split(';')[0].strip().lower() != 'application/octet-stream':
                 return self._json({"success": False, "error": "This address takes application/octet-stream."}, 415)
             return self._run(RAW_ROUTES[path], body)
-        route = POST_ROUTES.get(path)
+        route = (LIMITED_ROUTES['POST'] if self.limited else POST_ROUTES).get(path)
         if route is None:
             return self._json({"success": False, "error": "Not found"}, 404)
         try:
@@ -3251,8 +4034,8 @@ def open_dashboard():
     _open_in_browser(f"http://{_link['host']}:{PORT}/?gc_login={new_login_code()}")
 
 
-def _start_from_icon(pid, name):
-    """There is no page that could show what goes wrong, so the icon says it."""
+def _start_and_say(pid, name):
+    """There may be no page that could show what goes wrong, so the icon says it.  Returns what went wrong, or None."""
     icon = _icon['tray']
     try:
         api_launch(None, {'id': pid})
@@ -3268,8 +4051,45 @@ def _start_from_icon(pid, name):
         icon.say(name[:63], news)
     if failed and icon:
         icon.say(f'{name}: {"waits for your yes" if failed.get("ask") else "not started"}'[:63], failed['text'])
-        if failed.get('ask'):
-            open_dashboard()
+    return failed
+
+
+def _start_from_icon(pid, name):
+    if (_start_and_say(pid, name) or {}).get('ask') and _icon['tray']:
+        open_dashboard()
+
+
+_turn = threading.Lock()
+
+
+def look_at_timetable():
+    """Open and close what the timetable says, one profile after the other."""
+    def start(pid, entry):
+        name = names.get(pid) or pid
+        logger.info(f"[Timetable] '{name}' is opened ({entry['start']}{', ' + entry['name'] if entry['name'] else ''}).")
+        failed = _start_and_say(pid, name)
+        if failed:
+            logger.warning(f"[Timetable] '{name}' was not opened: {failed['text']}")
+            launch_errors.setdefault(pid, {'text': f"The timetable could not open it. {failed['text']}", 'at': int(time.time())})
+        return pid in running_processes
+
+    def stop(pid):
+        logger.info(f"[Timetable] '{names.get(pid) or pid}' is closed.")
+        stop_profile(pid)
+    if not _turn.acquire(blocking=False):                     # the turn before is still opening browsers
+        return
+    try:
+        names = {}
+
+        def known():
+            profiles = load_profiles()
+            names.update({p['id']: str(p.get('name') or p['id']) for p in profiles if p.get('id')})
+            return [(p['id'], str(p.get('group') or '')) for p in profiles if p.get('id')]
+        times.look(known, lambda pid: pid in running_processes or pid in _launching, start, stop)
+    except Exception as ex:
+        logger.warning(f'[Timetable] {ex}')
+    finally:
+        _turn.release()
 
 
 def _exit_from_icon():
@@ -3288,6 +4108,9 @@ def icon_menu():
     title = lambda pid: names.get(pid, pid)
     now, starting = sorted(running_processes, key=lambda pid: title(pid).lower()), sorted(set(_launching) - set(running_processes))
     items = [tray.Item('Open the dashboard', do=open_dashboard, main=True), tray.LINE]
+    if not dash_lock.is_open():                          # (no names, and nothing to start: whoever sits here has not typed the password)
+        return items + [tray.Item('Locked, no profile is open' if not now else 'Locked, one profile is open' if len(now) == 1 else f'Locked, {len(now)} profiles are open'), tray.LINE,
+                        tray.Item('Exit GhostCore', do=_exit_from_icon)]
     items += [tray.Item(title(pid), sub=[tray.Item('Show its windows', do=lambda pid=pid: tray.bring_to_front((running_processes.get(pid) or {}).get('pid'))),
                                          tray.Item('Stop', do=lambda pid=pid: stop_profile(pid))]) for pid in now[:25]]
     items += [tray.Item(f'{title(pid)} (starting)') for pid in starting[:5]]
@@ -3299,6 +4122,8 @@ def icon_menu():
     recent = sorted((pid for pid in names if pid not in running_processes and pid not in _launching), key=lambda pid: -used.get(pid, 0))[:12]
     if recent:
         items.append(tray.Item('Start a profile', sub=[tray.Item(title(pid), do=lambda pid=pid: _start_from_icon(pid, title(pid))) for pid in recent]))
+    if dash_lock.is_set():
+        items += [tray.LINE, tray.Item('Lock the dashboard', do=lock_now)]
     return items + [tray.LINE, tray.Item('Show the log', do=lambda: os.startfile(LOG_FILE)), tray.Item('Exit GhostCore', do=_exit_from_icon)]
 
 
@@ -3408,14 +4233,14 @@ def _seal_stored_passwords():
     if not ok and sys.platform == 'win32':
         time.sleep(secure_store._RETRY_AFTER + 0.2)        # one bad moment at start-up must not switch encryption off
         ok = secure_store.is_available()
-    for path in (PROFILES_FILE, PROXIES_FILE, PROFILES_FILE + '.bak', PROXIES_FILE + '.bak'):
+    for path in (PROFILES_FILE, PROXIES_FILE, PROFILES_FILE + '.bak', PROXIES_FILE + '.bak', BIN_FILE):
         if secure_store.migrate_file(path, logger) == 'failed':
             logger.warning(f"[Secrets] Could not seal {os.path.basename(path)}; it was left unchanged.")
     if ok:
-        logger.info('[Secrets] Stored proxy passwords are encrypted with Windows DPAPI (tied to this Windows user).')
+        logger.info('[Secrets] Stored proxy logins are encrypted with Windows DPAPI (tied to this Windows user).')
     else:
         logger.warning('[Secrets] Encryption at rest is unavailable on this system (' + (secure_store.last_error() or 'reason unknown') +
-                       '); proxy passwords are stored as plain text. Keep profiles.json/proxies.json private.')
+                       '); proxy logins are stored as plain text. Keep profiles.json/proxies.json private.')
 
 
 def main(argv):

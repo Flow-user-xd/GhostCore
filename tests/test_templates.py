@@ -11,8 +11,8 @@ import server  # noqa: E402
 from server_harness import Server, profile  # noqa: E402
 
 FULL = {'name': 'Shops Germany', 'machine': profile_rules.CATEGORIES[0], 'proxy': 'free', 'country': 'DE', 'languages': 'de-DE,de', 'webrtc': 'Chrome', 'startUrl': 'https://example.com/shop',
-        'extensions': ['C:\\Tools\\one', 'D:\\two.crx'], 'group': 'Shops', 'keepCache': False, 'throwAway': True}
-PLAIN = {'machine': '', 'proxy': 'none', 'country': '', 'languages': '', 'webrtc': 'Engine', 'startUrl': '', 'extensions': [], 'group': '', 'keepCache': True, 'throwAway': False}
+        'extensions': ['C:\\Tools\\one', 'D:\\two.crx'], 'group': 'Shops', 'keepCache': False, 'throwAway': True, 'saver': {'video': True}}
+PLAIN = {'machine': '', 'proxy': 'none', 'country': '', 'languages': '', 'webrtc': 'Engine', 'startUrl': '', 'extensions': [], 'group': '', 'keepCache': True, 'throwAway': False, 'saver': {}}
 
 
 class WhatGetsIn(unittest.TestCase):
