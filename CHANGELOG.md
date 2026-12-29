@@ -1,5 +1,84 @@
 # Changelog
 
+## Wave 5, round 6, part 6 - scripts, GitHub, order in the code, Hindi (29 Dec 2026)
+
+Nos. 45, 48, 47, 19, 28, 18 and the rest of 43 of the improvement list. Only no. 49 (one .exe) is left, on purpose.
+
+### New
+
+- **Hindi** (43): Settings, "Look, language and keys". Menus, buttons, headings, labels, the table, the editor, cookies, proxies, the settings with their explanations, and the most frequent messages: about 430 texts. Rarer and longer messages stay English, and so does the advice after a check. Names, groups and notes
+  are never touched, and nothing Hindi is stored: what is saved is the same in both languages. `Ctrl+K` finds commands by their Hindi names too.
+- **A client for scripts** (45): `ghostcore_client.py`, one file without any package. `with GhostCore().opened('Shop 1') as profile:` starts a profile, gives Playwright or Puppeteer its address, and closes it at the end. Two complete examples in `examples/`.
+- **A real PC for the list of machines** (18): `tools/capture_to_preset.py capture.json --cpu "..." --ram 16 --add`. It checks the machine against the same rules as every other one and writes the dashboard's list anew. Real captures are what is still
+  missing: they have to come from real PCs.
+- **`setup_portable_chromium.py`** has `--help`, `--status` (what is installed, is there a newer one) and `--version newest`.
+
+### Changed
+
+- **`server.py` had 4,431 lines and has 1,185** (47). It keeps what is shared: the lists, the open browsers, starting and stopping. Fourteen files with one job each took the rest (README, "Project layout"). Nothing behaves differently; the tests of the
+  server are the same ones as before.
+- **The one package is pinned** (28): `requirements.txt` names one exact version with the SHA-256 of every file, and pip refuses anything else. A version that is installed already and fits is still fine, so `start.bat` needs no internet.
+- **On GitHub** (19, 28): Python 3.14 is tested as well; the fingerprint audit counts now (it was only for information); a style check; once a week a run against the newest browsers; a security check of the code; releases with checksum and a signed
+  statement of origin. All actions in current versions, named by commit.
+
+### Fixed
+
+- `setup_portable_chromium.py --help` downloaded 200 MB and installed an engine: it did not know the word and did what it does without one. An unknown option is refused now.
+- `tools/capture_to_preset.py` printed the screen of a scaled display ("125 %") in the wrong size: it looked for the scale in the wrong place.
+- About twenty small slips the style checks found (48): values nobody used, imports nobody needed.
+
+### Tests
+
+- New: `test_client` (with real browsers, Playwright and Puppeteer), `test_style` (ruff, every script can be read, every name one part of the server takes from another exists), `test_capture`, `test_hindi`; the command line of the engine script in
+  `test_engine_install`; `look_and_keys_check` clicks through the dashboard in Hindi, looks for English left behind, saves a profile, and compares what was stored.
+
+## Wave 5, round 6, part 5 - a password for single profiles (29 Dec 2026)
+
+No. 21 of the improvement list. No. 36 was looked into and left out.
+
+### New
+
+- **A password for a profile** (the three dots at it). Everything its browser stored is encrypted while it is closed: for a PC that others use too, and for a laptop that gets lost. Opening asks for the password; several profiles with the same
+  one need one question. Closing takes about a second for every 60 MB. After a crash or a power cut the next start of GhostCore encrypts what was left open. A forgotten password cannot be replaced: then the data of the profile is lost.
+- For scripts: `POST /api/profiles/password`, and `password` in the launch call.
+
+### Left out, with the reason
+
+- **UDP through SOCKS5, for calls (36).** Chromium cannot do that. The way around it, a relay inside GhostCore, would show websites a relay address no ordinary Chrome has, and many proxies do not carry UDP.
+
+### Tests
+
+- New: `test_vault` (every step interrupted, every kind of damage, real browsers, GhostCore killed while such a profile is open), also run on Windows Python with Windows' own encryption, and `profile_password_check` in a real dashboard.
+
+## Wave 5, round 6, part 4 - looking like an ordinary browser (29 Dec 2026)
+
+No. 13, 14, 16 and 17 of the improvement list. No. 12 and 15 were looked into and left out, see below.
+
+### New
+
+- **Canvas and sound, for each profile**: its own noise (as before), or this PC's own picture and sound without any (editor, step Hardware). Without noise a website finds nothing changed, but profiles set like this look alike to it.
+- **Memory:** the service workers of websites you have closed no longer stay until the profile is closed. After a visit to eight such websites, 5 page processes were left in our test instead of 13.
+- **The noise also covers WebGL 2 pictures that are read into a buffer of the graphics card.** They were this PC's own there, so a page could compare both ways of reading.
+
+### Fixed
+
+- **A service worker showed this PC's time zone** once the tab it was first used in had been closed. Now the settings are given to it again.
+- **The first lines of a service worker** read this PC's own core count in most starts of the browser when the worker was installed already. The settings now always come first.
+- **A page could wait for ever** after its tab had crashed, when the website has a service worker: it was held at its next start and nobody let it go.
+- **Pages without https** (`http://`) go through a proxy like those of a Chrome without one: the connection stays open for the next request, and the header lines stand where Chrome writes them. Until now every request asked to close the connection.
+  A website that did not follow that got the next request as it was meant for GhostCore, with the login of GhostCore's own bridge in it. That login is good for nothing outside this PC, but it names GhostCore.
+
+### Left out, with the reason
+
+- **Keyboard layout (12).** Every key you press tells a website which keyboard you have. Another answer to the question for the layout would contradict that.
+- **Fonts for each profile (15).** Measured: a font hidden with the means a browser has is still found by another way, and the hidden ones are listed in every page. That is a clearer sign than the same fonts in all profiles of a PC.
+- Two rare ways to read pixels stay as they are, see the README ("Measured results and honest limits").
+
+### Tests
+
+- New: `test_supervisor_workers` (a real browser: started again, tab closed, process gone, website closed), `test_canvas_choice`; `test_proxy_bridge` compares every byte a website gets with and without a proxy, with a real browser too.
+  `test_supervisor_service_worker` and `test_canvas_rules` have new parts, the check of a profile has four more questions, and the audit now insists on the first line of a service worker.
+
 ## Wave 5, round 6, part 3 - extensions, cookies, windows, lists, timetable, dark look (29 Dec 2026)
 
 No. 25, 38, 39, 40, 41, 43 and 46 of the improvement list.

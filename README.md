@@ -55,11 +55,12 @@ Separate browser profiles with their own fingerprint, proxy, cookies and storage
 - **Profiles from a list** (the three dots at the top). CSV, Excel or JSON, also as AdsPower and GoLogin export them: names, groups, notes, proxies, start pages and cookies. Fingerprints are not taken over: each profile becomes a PC of its own
   that fits this one.
 - **Windows.** "Show window" at an open profile, and "Arrange the open windows...": side by side, one behind the other, or into the taskbar, on the screen you choose.
-- **Light or dark**, and keys: `Ctrl+K` finds a profile or a command, `?` shows the others (Settings, "Look and keys").
+- **Light or dark, English or Hindi**, and keys: `Ctrl+K` finds a profile or a command, `?` shows the others (Settings, "Look, language and keys"). In Hindi some longer messages stay English, and so does the advice after a check.
 - **Backup and restore** of profiles and proxies: without proxy passwords, or with them and encrypted with a password you choose. A restore adds what is missing, sets known profiles
   back, or replaces everything; nothing happens before you have chosen. Besides that, GhostCore keeps one copy a day of both lists for two weeks in `backups/`.
 - **Automatic backup** (Settings). An encrypted copy of all settings in a folder you choose, on a USB drive, another disk or in OneDrive, whenever something changed. See [Backups and the recycle bin](#backups-and-the-recycle-bin).
 - **Password for the dashboard** (Settings), with a lock that closes by itself when nobody uses it. See [Password and lock](#password-and-lock).
+- **Password for a profile** (the three dots at it): cookies, logins and history are encrypted while it is closed. See [A password for one profile](#a-password-for-one-profile).
 - **Take a whole profile to another PC** (the three dots at a profile): one file with its settings, proxy login, cookies, website data, history, bookmarks and extensions, encrypted with a password you choose. On the other PC:
   the three dots at the top, "Bring in a profile from another PC". See [Moving a profile](#moving-a-profile-to-another-pc).
 - **No window of its own.** GhostCore runs with an icon beside the clock: a click opens the dashboard, a right-click shows the open profiles, starts one of the last used, or ends GhostCore.
@@ -114,7 +115,7 @@ python server.py
 
 ## Measured results and honest limits
 
-`tests/fp_audit/run.py` starts a real Chromium the same way GhostCore does, opens a page that behaves like a fingerprinting script, and checks **67 things** (the list grows whenever a
+`tests/fp_audit/run.py` starts a real Chromium the same way GhostCore does, opens a page that behaves like a fingerprinting script, and checks **68 things** (the list grows whenever a
 new leak is found): configured values appear everywhere; main page, same-origin / `about:blank` / `srcdoc` / sandboxed iframes, dedicated, blob, shared and service workers all agree; time
 zone and locale are consistent in `Date`, `Intl` and `toLocaleString`; HTTP headers match `navigator`; canvas and audio output is stable between runs; flat-colour canvases are untouched.
 `tests/test_native_look.py` does the part that matters most for anti-detection: **every function and getter of about 30 interfaces is compared with an untouched Chromium** (name, length,
@@ -141,22 +142,29 @@ What GhostCore **cannot** do (and what it does not claim):
   canvas / audio / user-agent differ), and a claimed GPU that differs a lot from your real one (an RTX 4090 on a laptop with Intel graphics)
   can be exposed through WebGL limits or WebGPU limits. Random profiles therefore keep to cards of the same family as your real one (see [Hardware choices](#hardware-choices-in-the-profile-editor)).
   Profiles saved by older versions with a macOS / Linux / mobile claim are converted to Windows 11 when they load (logged once).
+  Hiding some of the fonts in each profile was tried and left out. It would leave more of a trace than it takes away: a page can load a font of the PC by another way (`local()`) and would find it there, and the hidden ones would stand in
+  `document.fonts` of every page.
+- **The keyboard is the real one.** A website can ask which letter is on which key (`navigator.keyboard.getLayoutMap()`). In a German profile on a PC with an English keyboard it gets the English one. GhostCore leaves that as it is: every key you
+  press says the same (`event.code` and `event.key`), and a different answer would contradict your typing.
 - **Voices for reading aloud are listed as Chrome lists them, but spoken by this PC.** An ordinary Chrome on Windows offers websites the voices Windows came with and after them 19 network voices of Google. The portable engine has only
   the first part, and that part is your PC's: "Microsoft David - English (United States)" in a profile that is German in every other way. GhostCore's extension adds Chrome's 19, and, where this PC's voices do not fit the profile's
   language, the ones Windows has for that language instead of yours. Pages get the browser's own voice objects, not things made by a script. When a page reads a text aloud with one of the added voices, a voice of this PC speaks it, and
   nothing is sent to Google. So the text may have the wrong accent, and a page that follows such a voice step by step sees the text end at once, before it is heard. Profiles in English keep American voices in every country: they are
   common wherever English is spoken. In a language Windows has no voice for, a profile shows the English ones, as such a Windows does.
-- **Canvas / audio noise is deterministic per profile.** That stops linking profiles by hash, but a site that compares a canvas against a server-side reference render can still notice
+- **Canvas / audio noise is deterministic per profile, and you can switch it off.** That stops linking profiles by hash, but a site that compares a canvas against a server-side reference render can still notice
   noise. The noise is as small as it can be: the last bit of some pixels on soft edges (text, curves), decided only by the pixel's position. So the same pixel is changed the same way by
-  `getImageData` (any part), `toDataURL`, `toBlob`, `drawImage` onto another canvas, WebGL `readPixels`, in frames and in workers, and reading, writing back and reading again gives the
+  `getImageData` (any part), `toDataURL`, `toBlob`, `drawImage` onto another canvas, WebGL `readPixels` (also into a buffer of the graphics card), in frames and in workers, and reading, writing back and reading again gives the
   same picture. Everything a site can know beforehand stays exact: flat colours, rectangles, QR codes, photos, pixels the page wrote itself, silent audio. Half-transparent pixels that a graphics card and the processor would
   round differently are left alone, so it does not matter which of the two a page gets its answer from.
-  A few rare ways to read pixels are not covered (WebGL2 pixel buffers, `VideoFrame.copyTo`, WebGPU buffers).
+  Two rare ways to read pixels are not covered and give this PC's own picture: `VideoFrame.copyTo`, where nothing tells a drawn picture from one whose pixels the page knows, and WebGPU, where a program on the graphics card can calculate
+  whatever it likes and read it back.
 - **A tab opened by another program with an address already in it** (possible only in a profile with an automation port) is not held back by Chromium. GhostCore configures it within a few milliseconds; in our test 40 of 40 such tabs had the
   profile's values in their first script, and 33 of 36 when 12 were opened at the same moment on a small machine. Tabs the user opens and links or pop-ups inside the profile are held until they are configured.
-- **The very first statement of a service worker.** Dedicated and shared workers are paused until GhostCore has configured them, so even their first statement sees the profile's values (the audit
-  checks this). A new service worker is paused too, but answers nothing before it runs. GhostCore therefore lets it go and configures it right after, in one burst: whatever it does when a page
-  asks it something sees the profile, but code at the very top of its script can still read this PC's own core count and time zone. The audit lists this as a note.
+- **A service worker may live longer than in an ordinary Chrome.** Workers of every kind are held until they have their settings, so even the first line of their script sees the profile (the audit checks this). The settings last as long as
+  GhostCore stays connected to the worker, and the browser never stops a service worker somebody is connected to; an ordinary Chrome stops it half a minute after its last job. So it keeps running as long as a page of its website is open.
+  When the last one is closed, GhostCore lets go of it, and the browser stops it as usual.
+- **Calls (WebRTC) in a profile with a proxy use TCP.** Chromium cannot send UDP through a SOCKS5 proxy (its own documentation says so), so a call goes through the server of the website, or does not connect. A detour through a relay inside
+  GhostCore would work with proxies that carry UDP (many do not), but every website that asks would see a relay no ordinary Chrome has. So GhostCore leaves it at that.
 - **IP quality, behaviour, TLS / HTTP2 fingerprints and account history are outside the browser's control.** Residential vs. data-centre proxies
   and human-like behaviour decide a lot. The TLS fingerprint is real Chromium's (good), but it belongs to the Chromium *build* you installed; GhostCore
   keeps the user-agent major version in sync with it.
@@ -242,6 +250,8 @@ GhostCore holds proxy logins and session cookies, so the dashboard is hardened o
   result is kept in memory only. "Copy a report" sends nothing: it puts the text on your screen, with every stored name, address, login and code replaced by a word in `[ ]` (`report.py`).
 - **What is remembered.** `activity.json` holds the traffic counters, the last exit address and country of every profile, and when it was used the last time: no websites, no passwords, and only a fingerprint of a proxy's user name.
   The Settings page can empty the counters and the addresses. Groups and notes are stored as readable text in `profiles.json`: they are no place for passwords.
+- **A profile with a password.** `vault.py` encrypts the browser's folder when the profile is closed: AES-256-GCM with a random key, which is locked with the password (PBKDF2-SHA-256, 600,000 rounds). While the profile is open the key lies beside
+  it, sealed for your Windows account, so that GhostCore can encrypt it again after a crash.
 - **A profile in a file.** The file of "Take to another PC" is encrypted in the dashboard, piece by piece (AES-256-GCM, key from your password with PBKDF2-SHA-256, 600,000 rounds); the password never leaves the page. A piece that was
   changed, left out, swapped or cut off is noticed. On the way in, only files that such a profile can hold are written, below a new folder; an automation port or access to private addresses is never switched on by a file. The content
   itself is a whole browser, so open only files from people you trust fully.
@@ -281,7 +291,7 @@ See [SECURITY.md](SECURITY.md) to report a vulnerability.
 ### The API
 
 The dashboard talks to `server.py` over a small JSON API; scripts can use it too, with the text of `ghostcore.token` in the header `X-GhostCore-Token`. Every answer is JSON; an error is
-`{"success": false, "error": "<a sentence>"}` with status 400, 404, 409, 500 or 503.
+`{"success": false, "error": "<a sentence>"}` with status 400, 404, 409, 423, 500 or 503.
 
 ```bat
 set /p TOKEN=<ghostcore.token
@@ -295,6 +305,7 @@ curl -H "X-GhostCore-Token: %TOKEN%" -d "{\"id\": \"prof-1\"}" http://127.0.0.1:
 | `GET /api/profiles/active` | What is running or starting (`"Active"`, or `"Port 9222"` with an automation port), why the last start failed (`ask`: it waits for a yes, `"country"` or `"killswitch"`; send `accept` back as it is), notes about a new or shared address, missing protection or proxy problems; `newer` (an update lies in the folder), `locksIn` (seconds until the dashboard locks itself), `noBackup` (why the automatic backup has not worked for days). |
 | `POST /api/profiles/launch` `{id, accept, automation, front}` | Starts a profile in the background. `front: true` lays its window over the others when it is there (the dashboard asks for that). `automation: true` opens a DevTools port for this start and answers with its address (`wsEndpoint`) for Puppeteer / Playwright; without it `port` and `wsEndpoint` are `null`. `accept: ["country"]` is the yes. |
 | `POST /api/profiles/stop` `{id}` | Asks the browser to close (cookies are written), ends it after 10 s. |
+| `POST /api/profiles/password` `{id, old, new}` | A password for one profile: without `old` it gets its first one, with both another one, without `new` none any more. A launch of such a profile needs `password` too; without it, or with a wrong one, the answer is 423 with `ask: "password"`. `encrypting` in `GET /api/profiles/active` names the ones that are being encrypted after closing. |
 | `POST /api/profiles/update` `{upsert, remove}` | Changes some profiles and leaves the others as they are. A profile with `throwAway: true` is erased when its browser is closed. |
 | `POST /api/profiles/save` `{profiles, baseRevision}` | Replaces the whole list; refused (409) when somebody else changed it since `baseRevision`. Profiles that are missing in the new list go into the recycle bin. |
 | `POST /api/profiles/delete` `{ids, erase}` | Closes profiles and puts them into the recycle bin; `erase: true` erases them for good, with what their browsers stored. |
@@ -346,25 +357,21 @@ A script that sends the text of `ghostcore.token` gets proxy passwords as they a
 A profile has no DevTools port unless you ask for one. Send `"automation": true` with the launch call, or tick **Automation port** in the profile (Basics) if it is always driven by a script. While such a window is open, every
 program on this PC can use that port and read the profile's cookies.
 
+`ghostcore_client.py` is a small client for Python, without any package. Copy it next to your script:
+
 ```python
-import json, time, urllib.request
+from ghostcore_client import GhostCore
 from playwright.sync_api import sync_playwright
 
-token = open('ghostcore.token').read().strip()       # or a token with the right "Start, stop and control" from the Settings page
-
-def ghostcore(path, body=None):
-    request = urllib.request.Request('http://127.0.0.1:3000' + path, json.dumps(body).encode() if body else None, {'X-GhostCore-Token': token})
-    return json.load(urllib.request.urlopen(request))
-
-address = ghostcore('/api/profiles/launch', {'id': 'prof-1', 'automation': True})['wsEndpoint']
-while 'prof-1' not in (now := ghostcore('/api/profiles/active'))['activePids']:
-    if 'prof-1' in now['errors']:
-        raise SystemExit(now['errors']['prof-1']['text'])
-    time.sleep(0.5)
-with sync_playwright() as p:
-    page = p.chromium.connect_over_cdp(address).contexts[0].new_page()
+with GhostCore().opened('Shop Berlin') as shop, sync_playwright() as pw:             # by name or id; closed again at the end
+    page = pw.chromium.connect_over_cdp(shop.address).contexts[0].new_page()        # contexts[0] is the profile itself, with its cookies and its proxy
     page.goto('https://example.com')
 ```
+
+It finds the token in the GhostCore folder; elsewhere give it one: `GhostCore(token='gcs_...')`, or the variable `GHOSTCORE_TOKEN`. A token with the right "Start, stop and control" from the Settings page is enough. `start()`, `stop()`, `profiles()`
+and `find()` do the single steps, `call()` everything else in the table above. What goes wrong comes as a `GhostCoreError` with a sentence.
+
+Whole examples: `examples/playwright_example.py`, and for Node `examples/puppeteer_example.js`, which needs no client. The tests run both.
 
 ## Hardware choices in the profile editor
 
@@ -377,6 +384,10 @@ because a website can measure each (parallel workers, the `Sec-CH-Device-Memory`
 itself names them in WebGPU) are alike in all of that, and only their speed differs. So random profiles ("Quick random", "Create many", "New fingerprint", "Randomize", a new profile in the editor) only get cards of the family of the
 card in this PC; the Settings page says which one that is and how many machines of it fit, and has the switch for it. When the list has fewer than three such machines for a PC, other cards of the same maker are used too. In the editor the
 related cards stand first, every other card can still be chosen, and a line below says what a website could notice. "Check this profile" names a card of another family among the things "chosen by you".
+
+**Canvas and sound.** Websites draw a hidden picture, or play a sound nobody hears, to recognise a PC by its last bits. *This profile's own* (the rule) changes a few of those bits, always the same ones for a profile, so no two profiles look
+alike; a page that searches closely can find that something was changed. *This PC's own, without noise* changes nothing, so there is nothing to find, but every profile set like this and your ordinary browser then show websites the same
+picture. Take it for a website that turns noise away, and for as few profiles as possible. "Check this profile" follows the choice.
 
 If you want such a claim anyway, tick **Allow choices this PC cannot really have** in that profile's editor (off by default, per profile). The
 dialog then lists what a website could catch for the open profile. Nothing it does affects your PC; it only changes what that profile tells websites.
@@ -413,6 +424,18 @@ Without a password the dashboard opens for whoever sits at this PC and starts `s
 **What it is for:** somebody who sits down at your unlocked PC and clicks. It does not encrypt anything, so it does not stop somebody who can open your folders: the browser data of the profiles lies on the disk as before.
 
 **Forgotten?** End GhostCore (right-click its icon, Exit), delete the file `password.json` in the GhostCore folder and start it again. Nothing else is lost.
+
+### A password for one profile
+
+This one does encrypt. The three dots at a profile, **"Set a password..."**: everything its browser stored (cookies, logins, history, open tabs) is then one encrypted file whenever the profile is closed, and GhostCore asks for the password
+when you open it. Several profiles with the same password are opened together with one question.
+
+- **Forgotten means lost.** GhostCore does not know the password and has no way around it. A backup of the settings does not hold the data of the profile either.
+- **While it is open** its data lies on the disk as with any browser. When you close it, encrypting takes about a second for every 60 MB. If the PC goes off in between, the next start of GhostCore encrypts what was left open, without asking.
+- At every moment one complete copy is there: the encrypted file is only replaced after the new one was read back and compared, and the folder is only deleted after that.
+- What the browser can load again (the cache) is thrown away at closing, so pages load like the first time after opening.
+- What needs its data while it is closed says so: cookies, "Take to another PC", the `.bat` file. The timetable cannot open it. Its settings (name, note, proxy) are not encrypted.
+- The files that were there before are deleted, not overwritten; somebody who examines the disk may find remains. Against a stolen laptop, switch on BitLocker or Windows' device encryption as well.
 
 ## Backups and the recycle bin
 
@@ -486,16 +509,22 @@ python tests/leak_audit/run.py --chromium PATH          # name lookups, IPv6, We
 python tests\mismatch_probe\run_probe.py    # on your Windows PC: the profile against the untouched browser
 python tests/dashboard_buttons_check.py --chromium PATH # and profile_editor_check, webrtc_editor_check, location_editor_check, chromium_modal_check, dashboard_safety_check, settings_and_traffic_check, check_window_check,
                                             # groups_and_notes_check, move_profile_check, templates_and_visits_check, safekeeping_check, proxy_pool_check,
-                                            # extensions_check, cookies_check, import_list_check, timetable_check, look_and_keys_check:
+                                            # extensions_check, cookies_check, import_list_check, timetable_check, look_and_keys_check, profile_password_check:
                                             # the real dashboard, clicked through in a real browser (they need Playwright)
 ```
 
-What the unit tests cover, by file name: storage and secrets (`test_store`, `test_secure_store`, `test_stand_in`), the recycle bin (`test_recycle_bin`), the password of the dashboard (`test_dashboard_lock`), the automatic backup (`test_auto_backup`), an update while GhostCore runs (`test_newer`), groups, notes and last use (`test_groups_and_use`), a whole profile in one file (`test_profile_move`, which also moves a real one), throw-away profiles (`test_throw_away`), templates (`test_templates`), the icon beside the clock and the start without a window (`test_tray`), the server and its login (`test_server_api`, `test_server_security`), starting, stopping and restarting (`test_launch_and_restart`),
-the private line (`test_private_line`), the supervisor (`test_supervisor_*`, `test_cdp_auth`), the kill switch (`test_kill_switch`), what websites may reach on this PC (`test_local_addresses`), the check of a profile and the report (`test_profile_check`, which also opens real browsers, `test_check_proxy`, `test_probe_*`, `test_report`), proxies (`test_proxy_bridge`, `test_bridge_upstreams`, `test_proxy_line`, `test_proxy_extras`, `test_geo_exit`, `test_whose_address`), what a profile leaves out (`test_data_saver`), tokens for scripts (`test_script_access`), voices (`test_voices`), cookies (`test_cookie_ops`, `test_cookie_websites`), extensions (`test_extension_library`), lists of other programs (`test_import_table`, `test_import_row`), the timetable (`test_timetable`), windows (`test_window_layout`), traffic, addresses and settings (`test_activity`, `test_traffic_count`, `test_round_one`), the engine installer (`test_engine_install`), the page script (`test_canvas_*`,
-`test_noise_seeds`, `test_native_look`, `test_battery`, `test_webrtc_modes`, ...), the extension as a whole (`test_real_extension`), and the start files (`test_start_files`, which really runs `start.bat --check` on Windows).
+What the unit tests cover, by file name: storage and secrets (`test_store`, `test_secure_store`, `test_stand_in`), the recycle bin (`test_recycle_bin`), the password of the dashboard (`test_dashboard_lock`), profiles with a password (`test_vault`, also with real browsers), the automatic backup (`test_auto_backup`), an update while GhostCore runs (`test_newer`), groups, notes and last use (`test_groups_and_use`), a whole profile in one file (`test_profile_move`, which also moves a real one), throw-away profiles (`test_throw_away`), templates (`test_templates`), the icon beside the clock and the start without a window (`test_tray`), the server and its login (`test_server_api`, `test_server_security`), starting, stopping and restarting (`test_launch_and_restart`),
+the private line (`test_private_line`), the supervisor (`test_supervisor_*`, `test_cdp_auth`), the kill switch (`test_kill_switch`), what websites may reach on this PC (`test_local_addresses`), the check of a profile and the report (`test_profile_check`, which also opens real browsers, `test_check_proxy`, `test_probe_*`, `test_report`), proxies (`test_proxy_bridge`, `test_bridge_upstreams`, `test_proxy_line`, `test_proxy_extras`, `test_geo_exit`, `test_whose_address`), what a profile leaves out (`test_data_saver`), tokens for scripts (`test_script_access`), the client for scripts and both examples (`test_client`), voices (`test_voices`), cookies (`test_cookie_ops`, `test_cookie_websites`), extensions (`test_extension_library`), lists of other programs (`test_import_table`, `test_import_row`), the timetable (`test_timetable`), windows (`test_window_layout`), traffic, addresses and settings (`test_activity`, `test_traffic_count`, `test_round_one`), the engine installer (`test_engine_install`), the page script (`test_canvas_*`,
+`test_noise_seeds`, `test_native_look`, `test_battery`, `test_webrtc_modes`, ...), the extension as a whole (`test_real_extension`), the machines (`test_profile_rules*`, `test_hardware_pool`, `test_capture`), the browser engine (`test_engine_install`), the Hindi texts (`test_hindi`), slips in the code and names between the parts of the server (`test_style`), and the start files (`test_start_files`, which really runs `start.bat --check` on Windows).
 
-Tools: `tools/capture.html` + `tools/capture_to_preset.py` (turn a real PC into a preset), `tools/build_catalog.py` (regenerates
-`src/data/deviceCatalog.js` from `profile_rules.py`; `--check` for CI), `tools/retire_dead_files.py`.
+**What GitHub does by itself** (`.github/workflows`): every push runs the unit tests on Windows and Linux with the oldest, a middle and the newest Python, the style check, the secret scan and the fingerprint audit (`tests.yml`). Once a week the audits run against the newest Chromium, and the newest engine for Windows is installed and tried (`weekly.yml`): when a new browser breaks something, a mail says so before you meet it. `codeql.yml` is GitHub's own search for security mistakes. A tag such as `v1.0.0` makes a release (`release.yml`): one .zip, its SHA-256, and GitHub's signed statement that it was built from this repository (`gh attestation verify FILE --repo Flow-user-xd/GhostCore`).
+
+**A real PC for the list of machines.** Open `tools/capture.html` in the normal Chrome of a Windows PC you have in front of you, press "Capture this machine" and "Download JSON". Look up the CPU's name and the memory in its Task
+Manager, and run `python tools/capture_to_preset.py capture.json --cpu "Core i7-13700H" --ram 16 --add`. The machine is checked against the same rules as every other one, goes into `machines.py`, and the dashboard's list is written
+anew. Without `--add` it only shows what it would do. With a graphics card GhostCore does not know yet it says what to add where. The capture holds nothing personal, but it does describe that PC.
+
+Other tools: `tools/build_catalog.py` (writes `src/data/deviceCatalog.js` from `profile_rules.py` and `machines.py`; `--check` for CI), `tools/pin_requirements.py` (another version of the one package GhostCore needs, with the checksums
+of its files), `tools/retire_dead_files.py`.
 
 `tools/secret_scan.py` runs as a git pre-commit hook (`python tools/install_git_hooks.py`, once per copy of the repository) and refuses commits that contain `profiles.json`, `proxies.json`,
 their backups, logs, or text that looks like a proxy login, an access token or a private key. It looks at what is staged, not at what the file holds by now.
@@ -507,7 +536,19 @@ start.bat              finds Python, installs what is missing, starts the server
 switch_engine.bat      another browser version; setup_portable_chromium.py --rollback goes back to the one before
 test_fingerprint.bat   opens a profile on public test pages, the same way the dashboard does
 
-server.py              dashboard server: login, API, starting / stopping / taking over browsers, proxy checks
+server.py              the program itself: what is open, the lists and settings, starting / stopping / taking over browsers.  Its parts, one job each:
+  web.py               which requests are answered at all, the dashboard's files, the way from a request to its function
+  api.py               one function per address of the API; api_input.py looks at what comes in, errors.py is the answer when something cannot be done
+  sessions.py          the access token, login codes that work once, sessions
+  places.py            where an address is: country, time zone, languages
+  proxy_tests.py       testing proxies, and a new address through the seller's link
+  moving.py            a whole profile into a file and out of it
+  erasing.py           recycle bin, folders nobody knows, throw-away profiles, encrypting profiles with a password when they are closed
+  launcher_bat.py      the .bat file that starts one profile without GhostCore
+  shield.py            the kill switch: its switch and its test
+  check_run.py         carries out the check of a profile; the report
+  engine_updates.py    installing an engine, going back, looking for a newer one
+  tray_icon.py         the menu of the icon beside the clock, the timetable's starts, the end of the program
 stealth_engine.py      starts one profile: extension settings, browser settings, command line, bridge, supervisor
 cdp_pipe.py            the private line to a browser: starts it, sends and receives, gives the line to the next GhostCore
 cdp_supervisor.py      persistent DevTools connection: opens the first window, native settings for every tab, frame and worker
@@ -533,11 +574,13 @@ store.py               JSON storage: atomic writes, backups, recovery
 secure_store.py        DPAPI sealing of stored proxy logins
 stand_in.py            what the dashboard gets instead of a proxy password
 sealed_file.py         encrypted backup files: AES-256-GCM through Windows (CNG) or OpenSSL
+vault.py               profiles with a password: what their browser stored as one encrypted file while they are closed
 auto_backup.py         the automatic backup: when, where, and is it really good (auto_backup.json)
 dashboard_lock.py      the password of the dashboard and when it locks itself (password.json)
 script_access.py       tokens for scripts, with limited rights (script_tokens.json)
 data_saver.py          what a profile leaves out to save traffic: the rules for pictures, video and advertising
 host_info.py           reads what this PC really is (threads, memory, screen, Windows build), once, through the real browser
+machines.py            machines captured from real PCs (tools/capture_to_preset.py writes it)
 profile_rules.py       which machines a profile may claim: GPUs, threads, memory, screens, presets; what fits this PC, and which cards are related to its own
 gpu_strings.py         WebGL vendor / renderer strings in the shape a real Chrome reports; WebGPU names
 voices.py              the voices for reading aloud: which ones a profile shows, and which of them its extension has to offer
@@ -547,8 +590,9 @@ setup_portable_chromium.py   downloads, checks, installs and rolls back the brow
 
 ghostcore_extension/   the extension each profile gets a copy of: inject.js (page script; a marked part also runs in workers),
                        background.js (login to the bridge, words typed into the address bar, reading aloud), popup (what this profile claims)
-index.html, app.js, index.css, boot.js, matrix_bg.js, rabbit.js, src/data/   the dashboard: plain JavaScript, no build step
+index.html, app.js, index.css, boot.js, matrix_bg.js, rabbit.js, src/data/   the dashboard: plain JavaScript, no build step (hindi.js: its texts in Hindi)
                        (src/data/proxyLine.js reads proxy lines, importRow.js a row of another program's list; profileRules.js and deviceCatalog.js mirror profile_rules.py)
+ghostcore_client.py    a client for your own scripts; examples/ uses it with Playwright, and shows Puppeteer
 tests/, tools/         see above
 ```
 

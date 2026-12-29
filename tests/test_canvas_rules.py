@@ -250,5 +250,55 @@ class OnAGraphicsCard(unittest.TestCase):
                             self.assertLessEqual(differ, plain[canvas][way], '%s canvas, %s (%s, %s reads by the card)' % (canvas, way, seed, limit))
 
 
+BUFFERS = r"""() => {
+  // a picture with slow and quick ramps, read by the processor (into an array) and by the graphics card (into a PIXEL_PACK_BUFFER)
+  const out = { bound: true }, c = document.createElement('canvas'); c.width = 64; c.height = 48;
+  const gl = c.getContext('webgl2', { preserveDrawingBuffer: true }), P = gl.PIXEL_PACK_BUFFER, shader = (t, s) => { const x = gl.createShader(t); gl.shaderSource(x, s); gl.compileShader(x); return x; }, p = gl.createProgram();
+  gl.attachShader(p, shader(gl.VERTEX_SHADER, 'attribute vec2 a; varying vec2 v; void main() { v = a; gl_Position = vec4(a, 0., 1.); }'));
+  gl.attachShader(p, shader(gl.FRAGMENT_SHADER, 'precision highp float; varying vec2 v; void main() { gl_FragColor = vec4(sin(v.x * 3.1) * .5 + .5, v.y * .5 + .5, cos(v.x * v.y * 7.) * .5 + .5, 1.); }'));
+  gl.linkProgram(p); gl.useProgram(p); gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  const array = (x, y, w, h) => { const d = new Uint8Array(w * h * 4).fill(7); gl.readPixels(x, y, w, h, gl.RGBA, gl.UNSIGNED_BYTE, d); return d; };
+  const buffer = (x, y, w, h, at) => {
+    const b = gl.createBuffer(), all = new Uint8Array(at + w * h * 4 + 8), d = new Uint8Array(all.length); gl.bindBuffer(P, b); gl.bufferData(P, all.fill(7), gl.STREAM_READ);
+    gl.readPixels(x, y, w, h, gl.RGBA, gl.UNSIGNED_BYTE, at); if (gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING) !== b) out.bound = false;
+    gl.getBufferSubData(P, 0, d); gl.bindBuffer(P, null);
+    out.around = (out.around || 0) + d.subarray(0, at).filter(v => v !== 7).length + d.subarray(at + w * h * 4).filter(v => v !== 7).length; return d.subarray(at, at + w * h * 4); };
+  const differ = (a, b) => { let n = 0; for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) n++; return n; };
+  out.ways = [[0, 0, 64, 48, 0], [5, 7, 31, 20, 12], [-4, -4, 80, 60, 4]].map(r => differ(array(...r), buffer(...r)));
+  out.picture = Array.from(array(0, 0, 64, 48));
+  // a buffer of the page's own to draw into: numbers, which stay exact
+  const f = gl.createFramebuffer(), t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 64, 48, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, f); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0); gl.drawArrays(gl.TRIANGLES, 0, 3); out.own = Array.from(buffer(0, 0, 64, 48, 0)); gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  // what the browser refuses stays refused, with one error each
+  out.errors = [gl.getError()]; gl.bindBuffer(P, gl.createBuffer()); gl.bufferData(P, 100, gl.STREAM_READ); gl.readPixels(0, 0, 64, 48, gl.RGBA, gl.UNSIGNED_BYTE, 0); out.errors.push(gl.getError(), gl.getError()); gl.bindBuffer(P, null);
+  gl.readPixels(0, 0, 64, 48, gl.RGBA, gl.UNSIGNED_BYTE, 0); out.errors.push(gl.getError(), gl.getError());
+  out.report = window.__report || []; return out;
+}"""
+
+
+class PixelBuffers(unittest.TestCase):
+    """WebGL 2 can read a picture into a buffer of the graphics card, which a page looks at later (added in round 6: it showed this PC's own picture there)."""
+
+    @classmethod
+    def setUpClass(cls):
+        with need_browser()() as pw:
+            browser = launch(pw)
+            try:
+                cls.seen = {seed: page_of(browser, seed and profile(seed)).evaluate(BUFFERS) for seed in (None, 'rules-A', 'rules-B')}
+            finally:
+                browser.close()
+
+    def test_both_ways_show_the_same_picture(self):
+        for seed, seen in self.seen.items():
+            self.assertEqual((seen['ways'], seen['around'], seen['bound'], seen['report']), ([0, 0, 0], 0, True, []), seed)
+        self.assertEqual(len({str(s['picture']) for s in self.seen.values()}), 3, 'untouched, and one for each profile')
+
+    def test_numbers_and_errors_stay_as_they_are(self):
+        for seen in self.seen.values():
+            self.assertEqual(seen['own'], self.seen[None]['own'])
+            self.assertEqual(seen['errors'], [0, 1282, 0, 1282, 0])
+
+
 if __name__ == '__main__':
     unittest.main()

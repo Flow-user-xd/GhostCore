@@ -112,6 +112,7 @@ def main():
                     help='WebRTC mode of the profile (default Engine = the engine as it comes; Chrome = behave like an ordinary Chrome; Disabled)')
     ap.add_argument('--stun', action='store_true', help='also ask Google\'s public STUN server once (needed to see the public address in WebRTC mode Chrome)')
     ap.add_argument('--beyond', action='store_true', help='run the profile with the switch "allow claims this PC cannot really have" (24 threads, 32 GB) and report what a website could catch')
+    ap.add_argument('--no-noise', action='store_true', help="run the profile with this PC's own canvas and sound, without noise")
     args = ap.parse_args()
     if args.chromium:                                 # (before GhostCore's code is loaded: it looks for the browser once, and its version goes into the expected values)
         os.environ['GHOSTCORE_CHROMIUM_PATH'] = os.path.abspath(args.chromium)
@@ -126,7 +127,7 @@ def main():
     chromium = os.path.abspath(chromium)
     if args.wait:
         profile_check.PAGE_SECONDS = args.wait
-    arguments, asked = dict(PROFILE, webrtc=args.webrtc, **(BEYOND if args.beyond else {})), {'stun': 1} if args.stun else {}
+    arguments, asked = dict(PROFILE, webrtc=args.webrtc, noise=not args.no_noise, **(BEYOND if args.beyond else {})), {'stun': 1} if args.stun else {}
     print('Browser:', chromium, '(Chromium %s)' % stealth_engine.get_installed_chromium_version()[0])
     native = ghost = None
     with quietly('native'):

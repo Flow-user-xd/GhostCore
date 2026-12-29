@@ -148,8 +148,8 @@ class InTheServer(unittest.TestCase):
         self.assertEqual(self.page('POST', '/api/proxy/password', {})[0], 400)
         self.assertEqual(self.s.raw('POST', '/api/proxy/password', {'password': kept}, token=None)[0], 401)
         with mock.patch.object(server.secure_store, 'is_protected', lambda v: True):
-            with self.assertRaises(server.ApiError) as refused:
-                server.api_proxy_password(None, {'password': 'sealed'})
+            with self.assertRaises(server.api.ApiError) as refused:
+                server.api.api_proxy_password(None, {'password': 'sealed'})
         self.assertIn('another Windows user', str(refused.exception))
 
     def test_deep_and_broken_requests(self):
@@ -185,7 +185,7 @@ class AddingProxies(unittest.TestCase):
             self.assertEqual((status, answer), (200, {'count': 2, 'text': 'socks5://bob:p%40ss%3Aword@203.0.113.1:1080\r\nsocks5://203.0.113.2:1080\r\n'}))
             self.assertEqual(s.call('POST', '/api/proxies/export', {'ids': []})[0], 400)
         with mock.patch.object(server.secure_store, 'is_protected', lambda v: v == 'sealed'):
-            self.assertEqual(server._proxy_line(pooled(1, 'sealed')), 'socks5://203.0.113.1:1080', 'half a login is of no use to anybody')
+            self.assertEqual(server.api._proxy_line(pooled(1, 'sealed')), 'socks5://203.0.113.1:1080', 'half a login is of no use to anybody')
 
 
 class BackupFiles(unittest.TestCase):

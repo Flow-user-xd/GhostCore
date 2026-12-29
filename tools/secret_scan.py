@@ -14,7 +14,7 @@ import sys
 
 # Files that hold private data whatever is in them: the two data files, their copies (also the daily ones in backups/), whole profiles, traffic and addresses of the profiles, the
 # settings, templates, deleted profiles, password and backup note (of GhostCore itself, not those of an editor in a folder of its own), backup files, the logs, the access token, what this PC's real browser reports, exported cookies.
-FORBIDDEN_NAMES = re.compile(r'(^|/)(profiles|proxies)\.json(\.[^/]*)?$|(^|/)(backups|extension_library)/|(^|/)(profiles|proxies)-\d[^/]*\.json$|\.bak$|\.gcprofile$|(^|/)ghostcore(_start)?\.(log|token)|(^|/)(host_snapshot|activity)\.json|^(settings|templates|timetable|recycle_bin|auto_backup|password|script_tokens)\.json|(^|/)ghostcore_backup[^/]*\.json$|(^|/)cookies?[_-].*\.(json|txt)$', re.I)
+FORBIDDEN_NAMES = re.compile(r'(^|/)(profiles|proxies)\.json(\.[^/]*)?$|(^|/)(backups|extension_library)/|(^|/)(profiles|proxies)-\d[^/]*\.json$|\.bak$|\.(gcprofile|vault|key)$|(^|/)ghostcore(_start)?\.(log|token)|(^|/)(host_snapshot|activity)\.json|^(settings|templates|timetable|recycle_bin|auto_backup|password|script_tokens)\.json|(^|/)ghostcore_backup[^/]*\.json$|(^|/)cookies?[_-].*\.(json|txt)$', re.I)
 SKIP_DIRS = {'.git', 'node_modules', '__pycache__', 'browser_core', 'browser_core_new', 'browser_core_previous', 'browser_core_previous_old', 'browser_core_swap', '_pre_fix_backup'}
 BIGGEST = 5 * 1024 * 1024      # a text file of this project is far smaller; nobody writes a login into a larger one by hand
 URL_CRED = re.compile(r'\b(?:https?|socks[45h]?)://([^\s:/@"\']{1,64}):([^\s@"\']{3,128})@(\[[0-9a-f:]+\]|[\w.\-]+)', re.I)

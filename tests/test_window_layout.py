@@ -47,7 +47,7 @@ class Places(unittest.TestCase):
 class OverTheApi(unittest.TestCase):
     def ask(self, data, moved=1, available=True, running=(('p-1', 11), ('p-2', 22))):
         with mock.patch.object(server, 'running_processes', {k: {'pid': v} for k, v in running}), mock.patch.multiple(wl, AVAILABLE=available, arrange=mock.Mock(return_value=moved)) as _:
-            return server.api_windows(None, data), wl.arrange.call_args
+            return server.api.api_windows(None, data), wl.arrange.call_args
 
     def test_the_open_ones_are_moved(self):
         self.assertEqual(self.ask({'ids': ['p-1', 'p-2', 'p-3'], 'how': 'tile', 'screen': 1}, 2), ({'success': True, 'windows': 2}, mock.call([11, 22], 'tile', 1)))
@@ -56,7 +56,7 @@ class OverTheApi(unittest.TestCase):
     def test_what_is_refused(self):
         for status, data, more in ((400, {'ids': ['p-1'], 'how': 'upside down'}, {}), (400, {'ids': ['p-1'], 'how': 'tile', 'screen': '1'}, {}), (400, {'ids': 'p-1', 'how': 'tile'}, {}), (400, {'ids': ['../x'], 'how': 'tile'}, {}),
                                    (501, {'ids': ['p-1'], 'how': 'tile'}, {'available': False}), (409, {'ids': ['p-1'], 'how': 'tile'}, {'moved': 0})):
-            with self.assertRaises(server.ApiError) as problem:
+            with self.assertRaises(server.api.ApiError) as problem:
                 self.ask(data, **more)
             self.assertEqual(problem.exception.status, status, data)
 

@@ -243,25 +243,25 @@ class InTheServer(OwnFiles):
             f.write(b'engine')
         self.direct = os.path.join(os.path.dirname(self.engine), 'chrome_direct.exe')
         self.windows, self.result = Windows(self), 'refused'
-        for target, name, value in ((server, 'CHROME_EXEC', self.engine), (server, 'get_chrome_executable', lambda: self.engine), (server.setup, 'ENGINE_DIR', os.path.dirname(self.engine)),
-                                    (server, '_shield', {'busy': '', 'error': '', 'tested': None}), (server.firewall, 'try_direct', lambda engine: self.result), (server, 'sweep_closed_browsers', lambda: None)):
+        for target, name, value in ((server, 'CHROME_EXEC', self.engine), (server, 'get_chrome_executable', lambda: self.engine), (server.shield.setup, 'ENGINE_DIR', os.path.dirname(self.engine)),
+                                    (server.shield, '_shield', {'busy': '', 'error': '', 'tested': None}), (server.firewall, 'try_direct', lambda engine: self.result), (server, 'sweep_closed_browsers', lambda: None)):
             patch = mock.patch.object(target, name, value)
             patch.start()
             self.addCleanup(patch.stop)
 
     def done(self):
         for _ in range(200):
-            if not server._shield['busy']:
-                return server.kill_switch()
+            if not server.shield._shield['busy']:
+                return server.shield.kill_switch()
             time.sleep(0.02)
         self.fail('it never ended')
 
     def switch(self, on):
-        server.api_kill_switch_change(None, {'on': on})
+        server.api.api_kill_switch_change(None, {'on': on})
         return self.done()
 
     def test_the_whole_way(self):
-        self.assertEqual({k: server.kill_switch()[k] for k in ('available', 'on', 'wanted', 'busy', 'error', 'tested')},
+        self.assertEqual({k: server.shield.kill_switch()[k] for k in ('available', 'on', 'wanted', 'busy', 'error', 'tested')},
                          {'available': True, 'on': False, 'wanted': False, 'busy': '', 'error': '', 'tested': None})
         self.assertEqual(self.open(2, BERLIN)['engine'], self.engine)
         now = self.switch(True)
@@ -298,9 +298,9 @@ class InTheServer(OwnFiles):
         answer = threading.Event()
         yes = self.windows.run
         with mock.patch.object(firewall, 'run_as_administrator', lambda *a: (answer.wait(10), yes(*a))[1]):
-            self.assertEqual(server.api_kill_switch_change(None, {'on': True})['busy'], 'asking')
-            for again in (lambda: server.api_kill_switch_change(None, {'on': True}), lambda: server.api_kill_switch_change(None, {'on': False})):
-                with self.assertRaises(server.ApiError) as e:
+            self.assertEqual(server.api.api_kill_switch_change(None, {'on': True})['busy'], 'asking')
+            for again in (lambda: server.api.api_kill_switch_change(None, {'on': True}), lambda: server.api.api_kill_switch_change(None, {'on': False})):
+                with self.assertRaises(server.api.ApiError) as e:
                     again()
                 self.assertEqual(e.exception.status, 409)
             answer.set()
@@ -310,7 +310,7 @@ class InTheServer(OwnFiles):
     def test_open_profiles_without_a_proxy_are_not_cut_off(self):
         self.open(2, BERLIN)
         server.running_processes['p-3']['bridge'] = None
-        with self.assertRaisesRegex(server.ApiError, r'Close the open profiles without a proxy first \(Direct\)'):
+        with self.assertRaisesRegex(server.api.ApiError, r'Close the open profiles without a proxy first \(Direct\)'):
             self.switch(True)
         self.assertEqual(self.windows.asked, [])
         server.running_processes.clear()
@@ -321,7 +321,7 @@ class InTheServer(OwnFiles):
         self.switch(True)
         for spoil, says in ((lambda: self.windows.rules.clear(), 'not in the Windows Firewall any more'),
                             (lambda: self.windows.numbers.update({'FirewallPolicy/PublicProfile': 0}), 'switched off for public networks'),
-                            (lambda: server._shield.update(tested={'at': 1, 'result': 'open'}), 'does not apply it')):
+                            (lambda: server.shield._shield.update(tested={'at': 1, 'result': 'open'}), 'does not apply it')):
             self.windows.numbers.clear()
             self.switch(True)
             spoil()
@@ -338,7 +338,7 @@ class InTheServer(OwnFiles):
         self.settings.change({'askCountryChange': True, 'killSwitch': True})
         self.open(0, BERLIN, accept=frozenset({'killswitch'}))
         server.running_processes.clear()
-        with mock.patch.object(server, 'resolve_exit_geo', lambda proxy: PARIS), mock.patch.object(server, 'launch_errors', {}):
+        with mock.patch.object(server.places, 'resolve_exit_geo', lambda proxy: PARIS), mock.patch.object(server, 'launch_errors', {}):
             accept, asked = frozenset(), []
             for _ in range(3):
                 server.launch_errors.clear()
@@ -356,33 +356,33 @@ class InTheServer(OwnFiles):
 
     def test_only_the_engine_of_ghostcore(self):
         with mock.patch.object(server, 'get_chrome_executable', lambda: os.path.join(self.folder, 'Google', 'chrome.exe')):
-            now = server.kill_switch()
+            now = server.shield.kill_switch()
             self.assertEqual((now['available'], now['on']), (False, False))
             self.assertIn('own browser engine', now['why'])
-            with self.assertRaises(server.ApiError):
-                server.api_kill_switch_change(None, {'on': True})
+            with self.assertRaises(server.api.ApiError):
+                server.api.api_kill_switch_change(None, {'on': True})
         self.assertEqual(self.windows.asked, [])
 
     def test_requests_that_make_no_sense(self):
         for body in ({}, {'on': 'yes'}, {'on': 1}, {'on': None}):
-            with self.assertRaises(server.ApiError) as e:
-                server.api_kill_switch_change(None, body)
+            with self.assertRaises(server.api.ApiError) as e:
+                server.api.api_kill_switch_change(None, body)
             self.assertEqual(e.exception.status, 400)
-        with self.assertRaisesRegex(server.ApiError, 'nothing to test'):
-            server.api_kill_switch_test(None, {})
+        with self.assertRaisesRegex(server.api.ApiError, 'nothing to test'):
+            server.api.api_kill_switch_test(None, {})
 
     def test_the_copy_cannot_be_made(self):
         self.switch(True)
         with mock.patch.object(firewall, 'direct_engine', side_effect=OSError(28, 'No space left on device')):
             with self.assertRaisesRegex(stealth_engine.LaunchError, 'could not be made .No space left'):
                 self.open(2, BERLIN)
-            with self.assertRaisesRegex(server.ApiError, 'could not be made'):
+            with self.assertRaisesRegex(server.api.ApiError, 'could not be made'):
                 self.launcher(self.profiles[2])
 
     def launcher(self, p):
         with mock.patch.object(server.stealth_engine, 'PROFILES_DIR', self.folder), mock.patch.object(server, 'PROFILES_BASE_DIR', self.folder), \
                 mock.patch.object(server.stealth_engine, 'prepare_profile_extension', lambda **k: self.folder):
-            return server.build_launcher(p)
+            return server.launcher_bat.build_launcher(p)
 
     def test_the_file_that_starts_a_profile_without_ghostcore(self):
         for number in (0, 2):
@@ -398,7 +398,7 @@ class InTheServer(OwnFiles):
         for wanted, there, tried in ((False, True, False), (True, True, True), (True, False, False)):
             self.settings.change({'killSwitch': wanted})
             self.windows.rules[:] = [rule(*V4, *V6, app=self.engine)] if there else []
-            server._shield.update(busy='', tested=None)
+            server.shield._shield.update(busy='', tested=None)
             rounds = [0]
 
             def tired(seconds):
@@ -406,7 +406,7 @@ class InTheServer(OwnFiles):
                 if rounds[0] > 3:
                     raise SystemExit
             work = mock.Mock(side_effect=lambda what, job: job())
-            with mock.patch.object(server.time, 'sleep', tired), mock.patch.object(server, '_in_the_background', work), mock.patch.object(server.host_info, 'pending', lambda: False), \
+            with mock.patch.object(server.time, 'sleep', tired), mock.patch.object(server.shield, '_in_the_background', work), mock.patch.object(server.host_info, 'pending', lambda: False), \
                     self.assertRaises(SystemExit):
                 server.housekeeping_loop()
             self.assertEqual(work.call_count, 1 if tried else 0, (wanted, there))

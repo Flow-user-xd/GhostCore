@@ -317,8 +317,8 @@ class TheMenuOfTheIcon(unittest.TestCase):
     def words(self, **lock):
         profiles = [h.profile('p-1', 'Secret name'), h.profile('p-2', 'Other name')]
         stand_in = mock.Mock(**{f'{k}.return_value': v for k, v in lock.items()})
-        with mock.patch.multiple(server, dash_lock=stand_in, load_profiles=lambda: profiles, running_processes={'p-1': {}}, _launching={}, sweep_closed_browsers=lambda: None, _last_used=lambda: {}):
-            return [getattr(i, 'text', '') for i in server.icon_menu()]
+        with h.patched(dash_lock=stand_in, load_profiles=lambda: profiles, running_processes={'p-1': {}}, _launching={}, sweep_closed_browsers=lambda: None, _last_used=lambda: {}):
+            return [getattr(i, 'text', '') for i in server.tray_icon.icon_menu()]
 
     def test_locked_it_shows_no_names(self):
         words = self.words(is_open=False, is_set=True)

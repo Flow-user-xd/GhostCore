@@ -46,7 +46,13 @@ one to run after a change to the bridge or the launch switches: it looks at a pr
 * **Security first for anything that touches the API.** New calls go into `GET_ROUTES` / `POST_ROUTES`, check their input before they change anything, and raise `ApiError` with a sentence for the person.
 * **What stays behind when a profile is taken to another PC** is listed at the top of `profile_move.py`, and the same lists are applied on the way in, because a file can come from anybody. When Chromium gets a new file or permission that
   only means something on one PC (keys, devices, folders, the network), it belongs there.
-* **GhostCore usually has no window** (`tools/start_in_tray.py`): nobody sees what is printed. What the person has to know belongs in the dashboard, at the profile, or in a message of the icon (`_icon` in `server.py`).
+* **A text of the dashboard has a Hindi one** in `src/data/hindi.js`, when it is a button, a heading, a label or a short sentence. Change both; `tests/test_hindi.py` names an entry whose English text is gone. What a person typed (names, groups,
+  notes) stands inside `translate="no"`, so it is never looked up there.
+* **`pip install ruff`, then `ruff check .`** before a pull request; `tests/test_style.py` does the same when ruff is there. The JavaScript is checked on GitHub (`tools/eslint.config.mjs`).
+* **`server.py` and its parts** (`server.PARTS`: `api.py`, `web.py`, `places.py` ...). What several of them need (the lists, the open browsers, the settings) stands in `server.py`; a part reaches it as `app.name`, and
+  another part as `part.name`. Never `from places import ...`: the name is looked up when it is used, so a test can replace it (`patched(...)` in `tests/server_harness.py` finds the file it lives in).
+  `tests/test_style.py` tells you when such a name does not exist.
+* **GhostCore usually has no window** (`tools/start_in_tray.py`): nobody sees what is printed. What the person has to know belongs in the dashboard, at the profile, or in a message of the icon (`_icon` in `tray_icon.py`).
   `start.bat --window` shows everything while you work on it.
 * Windows is the supported platform: keep paths and process handling Windows-friendly. `.bat` files must have Windows line endings (`.gitattributes` takes care of it). A batch file is read by position while it runs: whatever follows a
   command that can take long (`server.py`) belongs into the same pair of brackets, because an update may replace the file meanwhile.

@@ -1,0 +1,43 @@
+name: release
+
+# git tag v1.0.0
+# git push origin v1.0.0
+# makes a release of that name: the files as one .zip, its SHA-256, and GitHub's signed statement that this workflow built it from this commit.
+# Anybody can check a download:  gh attestation verify GhostCore-1.0.0.zip --repo Flow-user-xd/GhostCore
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - run: python tools/secret_scan.py --all
+      - run: python -m unittest discover -s tests
+      - name: Pack
+        run: |
+          name="GhostCore-${GITHUB_REF_NAME#v}"
+          git archive --format=zip --prefix="$name/" -o "$name.zip" HEAD
+          sha256sum "$name.zip" | tee SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: 'GhostCore-*.zip'
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" GhostCore-*.zip SHA256SUMS --verify-tag --generate-notes --title "GhostCore ${GITHUB_REF_NAME#v}"

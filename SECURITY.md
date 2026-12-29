@@ -10,7 +10,7 @@ Chromium versions. You should get an answer within a few days; fixes are release
 
 ## Scope
 
-In scope: the dashboard server and its API (`server.py`), the local proxy bridge, the private line to the browsers (`cdp_pipe.py`) and the DevTools supervisor, the kill switch (`firewall.py`), secret storage, the Chromium
+In scope: the dashboard server and its API (`server.py`), the local proxy bridge, the private line to the browsers (`cdp_pipe.py`) and the DevTools supervisor, the kill switch (`firewall.py`), secret storage, profiles with a password (`vault.py`), the Chromium
 download / install path, and the per-profile extension.
 
 Out of scope: bugs in Chromium itself, malware that already runs as your Windows user (it can use DPAPI and read your profile folders), and
@@ -40,7 +40,11 @@ fingerprint *detectability* findings — those are welcome as normal issues (see
 | Reading private files through the dashboard | Static allow-list; path normalisation; profile-id validation |
 | Stolen / synced / committed `profiles.json`, `proxies.json` | User names, passwords and the links for a new address sealed with Windows DPAPI; secret scan pre-commit hook; the files and their backups in `.gitignore`; backup files without passwords, or encrypted (AES-256-GCM, PBKDF2 with 600,000 rounds) |
 | The automatic backup lies in a cloud folder or on a lost USB drive | Always encrypted, with a password of its own; the PC keeps only the key made from it, sealed with Windows DPAPI. Folders on other computers (`\\\\server`) are refused, because Windows would send the account's password hash there |
+| Somebody else uses this Windows account, or has the disk, and copies the folder of a profile | A password for the profile: while it is closed, its folder is one file, encrypted with AES-256-GCM and a random key that only the password opens (PBKDF2-SHA-256, 600,000 rounds). Every block carries its number and a mark for the last one, so nothing can be changed, moved or cut off unnoticed |
+| Encrypting or decrypting is interrupted (crash, power cut, a full disk, a file in use) | One complete copy exists at every moment; the new file is read back and compared before it replaces the old one, and the folder is deleted after that. What was interrupted is done again, also after a new start of GhostCore |
 | A deleted profile, or one that somebody meant to be gone, is still there | "Erase for good" removes the browser data, the settings, the counters and the entry in every copy of the list; without it a deleted profile waits 30 days in the recycle bin and is then erased in the same way |
+| The one package from outside, or a tool GitHub runs for this repository, is replaced by a harmful version | `requirements.txt` lists the SHA-256 of every file pip may install, and pip refuses any other; the actions in `.github/workflows` are named by commit, not by a label somebody can move, and may only read the repository (the release workflow: only what it needs) |
+| A download of GhostCore was changed on its way | A release comes with its SHA-256 and a signed statement of GitHub which commit it was built from |
 | Tampered Chromium or Python download | Address built from a checked release tag, SHA-256 check, archive sanity checks, Authenticode check |
 | `activity.json` (traffic, last exit addresses, last use) is read by somebody else | No websites, no passwords, a proxy's user name only as a fingerprint; never served by the dashboard; in `.gitignore` and refused by the secret scan; can be emptied on the Settings page |
 | A file with a whole profile (`.gcprofile`) falls into other hands | Encrypted in the dashboard with the person's password (AES-256-GCM, PBKDF2-SHA-256 with 600,000 rounds); the password never leaves the page; nothing in the file can be read, not even the profile's name |
@@ -77,6 +81,8 @@ Known residual risks:
 - **Groups and notes** are readable text in `profiles.json` and in a backup without password. The editor says that they are no place for passwords.
 - A private address behind a public name (`something.example` that leads to `192.168.1.1`) is not recognised when the proxy runs on this PC, because the proxy looks the name up.
 - **The password of the dashboard** locks the dashboard, not the files. Whoever can read or delete files of your Windows account gets past it (the token, `password.json`, the profile folders). Scripts with the token are not asked.
+- **A profile with a password** is only encrypted while it is closed. While it is open, and after a crash until GhostCore runs again, its folder and its key (sealed with DPAPI) are readable for your Windows account. The plain files are deleted,
+  not overwritten. Whoever has the encrypted file can try passwords on it for as long as they like, so take a long one. Name, note and proxy of the profile are in `profiles.json` as before.
 - A proxy password you ask to see travels to the page in clear text, over the loopback connection. So does a new one you type in.
 - **The automatic backup** is not a copy of cookies and logins, and it is only as safe as its password: whoever finds the file can try passwords on it for as long as they like.
 - An open browser keeps running when GhostCore ends, but loads nothing new until GhostCore is started again: it has no proxy connection, and new tabs wait for their settings.

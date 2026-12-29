@@ -215,9 +215,9 @@ def compute_profile_fingerprint_seeds(seed_str):
     }
 
 
-def _canvas_dict(seeds):
-    """The canvas-noise parameters as one object, for the worker script."""
-    return {"stride": seeds['canvasStride'], "salt": seeds['canvasSalt'], "phase": seeds['canvasPhase']}
+def _canvas_dict(seeds, noise=True):
+    """The canvas-noise parameters as one object, for the worker script; None: this PC's own picture, untouched (a profile without noise)."""
+    return {"stride": seeds['canvasStride'], "salt": seeds['canvasSalt'], "phase": seeds['canvasPhase']} if noise else None
 
 
 MAX_EXTENSION_BYTES = 300 * 1024 * 1024      # unpacked size and number of files a real extension stays far below; more is a "zip bomb"
@@ -430,7 +430,7 @@ def _worker_of(ext_dir):
         return json.load(f)['background']['service_worker']
 
 
-def prepare_profile_extension(profile_id, user_data_dir, webgl_vendor, webgl_renderer, cpu_cores, memory_gb, timezone_id="", width=1920, height=1080, useragent="", fingerprint_seed=None, locale="", accept_language="", webrtc="Engine", cdp_workers=None, os_name=None, beyond_pc=False, proxied=False, saver=None):
+def prepare_profile_extension(profile_id, user_data_dir, webgl_vendor, webgl_renderer, cpu_cores, memory_gb, timezone_id="", width=1920, height=1080, useragent="", fingerprint_seed=None, locale="", accept_language="", webrtc="Engine", cdp_workers=None, os_name=None, beyond_pc=False, proxied=False, saver=None, noise=True):
     """Create this profile's own copy of the extension with its settings (config.js); returns the folder."""
     ext_dir = os.path.join(user_data_dir, 'ghostcore_ext')
     webgpu_vendor, webgpu_arch = gpu_strings.webgpu_adapter(webgl_renderer)
@@ -454,7 +454,7 @@ def prepare_profile_extension(profile_id, user_data_dir, webgl_vendor, webgl_ren
         dev_mem, webgl_vendor, webgl_renderer, ua_override.get('platform', ''),
         extra={"hardwareConcurrency": threads, "userAgent": useragent or '', "appVersion": re.sub(r'^Mozilla/', '', useragent or ''),
                "languages": languages, "language": languages[0] if languages else ''},
-        canvas=_canvas_dict(seeds), rtc_off=mode == 'Disabled')
+        canvas=_canvas_dict(seeds, noise), rtc_off=mode == 'Disabled')
 
     _write_extension_file(ext_dir, 'inject.js', page_script(with_devtools=use_cdp_workers, with_voices=bool(shown)))
     write_profile_config(ext_dir, {
@@ -470,10 +470,7 @@ def prepare_profile_extension(profile_id, user_data_dir, webgl_vendor, webgl_ren
         'height': int(css_h),
         'availInsetW': int(inset_w),                   # screen.width - availWidth, screen.height - availHeight: the taskbar (the real one on this PC's own system)
         'availInsetH': int(inset_h),
-        'canvasStride': seeds['canvasStride'],
-        'canvasSalt': seeds['canvasSalt'],
-        'canvasPhase': seeds['canvasPhase'],
-        'audioNoise': seeds['audioNoise'],
+        **({k: seeds[k] for k in ('canvasStride', 'canvasSalt', 'canvasPhase', 'audioNoise')} if noise else {}),        # without them inject.js leaves canvas and sound alone
         'webglVendor': webgl_vendor,
         'webglRenderer': webgl_renderer,
         'webgpuVendor': webgpu_vendor,
@@ -677,8 +674,8 @@ def build_worker_shim(memory_gb, webgl_vendor, webgl_renderer, nav_platform="", 
     return re.sub(r'__(TOKEN|SHARED|CLAIM|GPU|CANVAS|RTC_OFF)__', lambda m: values[m.group(1)], _WORKER_SHIM)
 
 
-def _canvas_seed_dict(seed_str):
-    return _canvas_dict(compute_profile_fingerprint_seeds(seed_str))
+def _canvas_seed_dict(seed_str, noise=True):
+    return _canvas_dict(compute_profile_fingerprint_seeds(seed_str), noise)
 
 
 # Features an ordinary Chrome has switched on and the portable engine has compiled in but switched off.  GlobalPrivacyControlApi: without it
@@ -707,7 +704,7 @@ def geolocation_override(geo, seed_str=""):
 
 def build_cdp_settings(ua_str, width, height, webgl_vendor, webgl_renderer, cpu_cores, memory_gb, timezone_id="", locale="",
                        accept_language="", fingerprint_seed=None, profile_id="prof-1", start_url=None, screen=True, os_name=None, beyond_pc=False,
-                       webrtc_off=False, languages_in_prefs=False, geolocation=None):
+                       webrtc_off=False, languages_in_prefs=False, geolocation=None, noise=True):
     """`geolocation`: see geolocation_override.
     `languages_in_prefs`: the profile's language list is already in the browser's own setting (apply_accept_languages wrote it), so the
     DevTools override does not carry acceptLanguage and Chrome keeps sending the header itself, in its own position (fix 22)."""
@@ -724,7 +721,7 @@ def build_cdp_settings(ua_str, width, height, webgl_vendor, webgl_renderer, cpu_
         "locale": (locale or '').strip() if (locale or '').strip() != 'auto' else '',
         "cores": cores,
         "worker_shim": evaluated_worker_shim(build_worker_shim(memory_gb, webgl_vendor, webgl_renderer, ua_override.get("platform", ""),
-                                         canvas=_canvas_seed_dict(fingerprint_seed or profile_id), rtc_off=bool(webrtc_off))),
+                                         canvas=_canvas_seed_dict(fingerprint_seed or profile_id, noise), rtc_off=bool(webrtc_off))),
         "start_url": start_url,
     }
     geo = geolocation_override(geolocation, fingerprint_seed or profile_id)
@@ -1002,14 +999,14 @@ def ignores_load_extension(chrome_path):
 WINDOW_SECONDS = 30          # how long a browser that answers may take for its first window
 
 
-def launch_stealth_profile(profile_id, name, width, height, useragent, proxy_str, port=None, url="about:blank", webgl_vendor="Google Inc. (NVIDIA)", webgl_renderer="ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 (0x00002206) Direct3D11 vs_5_0 ps_5_0, D3D11)", cpu_cores=8, memory_gb=16, proxy_user="", proxy_pass="", timezone_id="America/New_York", custom_extensions=None, fingerprint_seed=None, locale="", accept_language="", webrtc="Engine", os_name=None, beyond_pc=False, geolocation=None, port_reserved=False, wait=False, details=None, keep_cache=True, private_network=False, tls_only=False, saver=None, engine=None, profiles_dir=None, more_switches=(), keep_open=True):
+def launch_stealth_profile(profile_id, name, width, height, useragent, proxy_str, port=None, url="about:blank", webgl_vendor="Google Inc. (NVIDIA)", webgl_renderer="ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 (0x00002206) Direct3D11 vs_5_0 ps_5_0, D3D11)", cpu_cores=8, memory_gb=16, proxy_user="", proxy_pass="", timezone_id="America/New_York", custom_extensions=None, fingerprint_seed=None, locale="", accept_language="", webrtc="Engine", os_name=None, beyond_pc=False, geolocation=None, port_reserved=False, wait=False, details=None, keep_cache=True, private_network=False, tls_only=False, saver=None, noise=True, engine=None, profiles_dir=None, more_switches=(), keep_open=True):
     """Start the browser of one profile; returns (process id, DevTools port or None, proxy bridge or None).
     `port`: open this DevTools port (or the next free one), so that other programs on this PC can drive the browser.  None, the rule: no port; GhostCore has a private
     line to the browser (cdp_pipe), which is in details['where'].
     `keep_cache`: False empties the browser's cache first (pictures, scripts ...); cookies and logins are not part of it.
     `port_reserved`: the caller holds `port` (cdp_client.reserve_port) and gives it back itself.
     `private_network`: the proxy leads into a private network and pages may use it; `tls_only`: an HTTPS proxy that is used encrypted or not at all (see ProxyBridge).
-    `saver`: what the profile leaves out to save traffic (data_saver.py).
+    `saver`: what the profile leaves out to save traffic (data_saver.py).  `noise`: False shows websites this PC's own canvas and sound, without the profile's noise.
     `engine`: another browser program than CHROME_EXEC (firewall.direct_engine).
     `profiles_dir`, `more_switches`, `keep_open`: for a check of the profile (profile_check.py), which must not touch its folder: another place for that folder, more launch
     switches, and whether the window may stay open when GhostCore ends.
@@ -1058,7 +1055,8 @@ def launch_stealth_profile(profile_id, name, width, height, useragent, proxy_str
         os_name=os_name,
         beyond_pc=beyond_pc,
         proxied=bool(proxy_str),
-        saver=saver
+        saver=saver,
+        noise=noise
     )
     if ',' in ext_dir:
         notes.append(f'The page protection could not be loaded: the folder "{user_data_dir}" contains a comma, which the browser cannot take in a list of extensions.')
@@ -1164,7 +1162,7 @@ def launch_stealth_profile(profile_id, name, width, height, useragent, proxy_str
                                                   timezone_id, locale, accept_language, fingerprint_seed, profile_id,
                                                   os_name=os_name, beyond_pc=beyond_pc,
                                                   webrtc_off=(webrtc_mode == 'Disabled'), languages_in_prefs=languages_in_prefs,
-                                                  geolocation=geolocation)
+                                                  geolocation=geolocation, noise=noise)
                 cdp_settings.pop('start_url', None)
                 details['settings'] = dict(cdp_settings)
                 cdp_settings.update(expected_pid=proc.pid, user_data_dir=user_data_dir, open_window=True, start_url=first_page, extension_worker=_worker_of(ext_dir))

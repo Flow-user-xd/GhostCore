@@ -3,7 +3,6 @@ platformVersion rule.  The browser run itself is exercised by tests/mismatch_pro
 Run: python -m unittest discover -s tests -v"""
 import json
 import os
-import platform
 import socket
 import sys
 import tempfile

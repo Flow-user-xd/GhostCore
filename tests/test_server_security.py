@@ -197,7 +197,7 @@ class ServerSecurityTests(unittest.TestCase):
         """(the test above only fails on Windows: Linux shows the answer although the connection is reset)"""
         import server
         for length, sent, left in ((300000, 300000, 0), (5, 300, 295), (3 << 20, 3 << 20, 2 << 20), ('x', 10, 10), (None, 10, 10), (500, 20, 0)):
-            handler = server.GhostCoreRequestHandler.__new__(server.GhostCoreRequestHandler)
+            handler = server.web.GhostCoreRequestHandler.__new__(server.web.GhostCoreRequestHandler)
             handler.headers, handler.connection, handler.rfile = {} if length is None else {'Content-Length': str(length)}, mock.Mock(), io.BufferedReader(io.BytesIO(b'x' * sent))
             handler._read_off()
             self.assertEqual(len(handler.rfile.read()), left, length)
@@ -271,17 +271,17 @@ class PortTests(unittest.TestCase):
 
     def test_a_blocked_port_without_an_owner_is_tried_again(self):
         with mock.patch.object(self.server, 'PORT', self.port):
-            self.assertEqual(self.server._listen(self.kind(2), '127.0.0.1', 10), ('127.0.0.1', self.port))
+            self.assertEqual(self.server.web._listen(self.kind(2), '127.0.0.1', 10), ('127.0.0.1', self.port))
             self.assertEqual(self.tries, 3)
             with self.assertRaises(OSError):
-                self.server._listen(self.kind(99), '127.0.0.1', 0.1)
+                self.server.web._listen(self.kind(99), '127.0.0.1', 0.1)
 
     def test_a_port_with_an_owner_is_not_waited_for(self):
         with socket.socket() as other:
             other.bind(('127.0.0.1', self.port))
             other.listen()
             with mock.patch.object(self.server, 'PORT', self.port), self.assertRaises(OSError):
-                self.server._listen(self.kind(99), '0.0.0.0', 30)
+                self.server.web._listen(self.kind(99), '0.0.0.0', 30)
         self.assertEqual(self.tries, 1)
 
 

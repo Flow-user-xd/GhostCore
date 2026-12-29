@@ -14,6 +14,7 @@ sys.path[:0] = [ROOT, os.path.join(ROOT, 'tests')]
 import cdp_client  # noqa: E402
 import server  # noqa: E402
 import store  # noqa: E402
+import server_harness as h  # noqa: E402
 from server_harness import Server, need_browser, profile  # noqa: E402
 from test_round_one import OwnFiles  # noqa: E402
 
@@ -96,7 +97,7 @@ class Rules(OwnFiles):
         for name, value in (('_profiles_store', self.stored), ('PROFILES_BASE_DIR', self.data), ('get_profile_user_data_dir', lambda pid: os.path.join(self.data, pid)), ('_doomed', {}),
                             ('update_profiles', self.update),
                             ('launch_errors', {})):
-            patch = mock.patch.object(server, name, value)
+            patch = h.patched(**{name: value})
             patch.start()
             self.addCleanup(patch.stop)
 
@@ -110,9 +111,9 @@ class Rules(OwnFiles):
     def test_closed_is_erased_and_the_others_are_left_alone(self):
         self.activity.opened('p-1')
         self.activity.add('p-1', 'k', 5, 5)
-        server.throw_away('p-1')
-        self.assertTrue(until(lambda: not server._doomed))
-        server.throw_away('p-2')
+        server.erasing.throw_away('p-1')
+        self.assertTrue(until(lambda: not server.erasing._doomed))
+        server.erasing.throw_away('p-2')
         self.assertEqual(self.left(), (['p-2'], ['p-2']))
         self.assertEqual((self.activity.all_used(), self.activity.all_traffic('profiles')), ({}, {}))
         self.assertEqual(self.stored.scrub.call_count, 1)
@@ -124,29 +125,29 @@ class Rules(OwnFiles):
 
     def test_kept_in_time(self):
         self.profiles[0].pop('throwAway')
-        self.assertTrue(server.erase_throw_away('p-1'))
+        self.assertTrue(server.erasing.erase_throw_away('p-1'))
         self.assertEqual(self.left(), (['p-1', 'p-2'], ['p-1', 'p-2']))
 
     def test_one_that_is_open_again_stays_until_it_is_closed(self):
         server.running_processes['p-1'] = {'id': 'p-1'}
-        self.assertTrue(server.erase_throw_away('p-1'))
+        self.assertTrue(server.erasing.erase_throw_away('p-1'))
         self.assertEqual(self.left()[0], ['p-1', 'p-2'])
 
     def test_a_file_in_use_is_tried_again_and_the_person_hears_about_it(self):
-        with mock.patch.object(server, 'erase_browser_data', side_effect=PermissionError(13, 'Permission denied')):
-            self.assertFalse(server.erase_throw_away('p-1'))
-        self.assertGreater(server._doomed['p-1'], time.time())
+        with mock.patch.object(server.erasing, 'erase_browser_data', side_effect=PermissionError(13, 'Permission denied')):
+            self.assertFalse(server.erasing.erase_throw_away('p-1'))
+        self.assertGreater(server.erasing._doomed['p-1'], time.time())
         said = server.launch_errors['p-1']
         self.assertIn('Permission denied', said['text'])
         self.assertTrue(said['erase'])
         self.assertEqual(self.left()[0], ['p-1', 'p-2'], 'an entry whose data is still there stays visible')
-        with self.assertRaises(server.ApiError) as refused, mock.patch.object(server, 'get_chrome_executable', lambda: 'chrome'), mock.patch.object(server, '_repair_profiles'), \
+        with self.assertRaises(server.api.ApiError) as refused, mock.patch.object(server, 'get_chrome_executable', lambda: 'chrome'), mock.patch.object(server, '_repair_profiles'), \
                 mock.patch.object(server, '_host'), mock.patch.object(server.host_info, 'start_background'):
-            server.api_launch(None, {'id': 'p-1'})
+            server.api.api_launch(None, {'id': 'p-1'})
         self.assertIn('being erased', str(refused.exception))
         self.assertNotIn('p-1', server._launching)
-        self.assertTrue(server.erase_throw_away('p-1'))
-        self.assertEqual((self.left(), server.launch_errors, server._doomed), ((['p-2'], ['p-2']), {}, {}))
+        self.assertTrue(server.erasing.erase_throw_away('p-1'))
+        self.assertEqual((self.left(), server.launch_errors, server.erasing._doomed), ((['p-2'], ['p-2']), {}, {}))
 
     def test_at_the_start_only_those_that_were_opened(self):
         self.profiles.append(once('p-3'))
@@ -156,29 +157,29 @@ class Rules(OwnFiles):
         with mock.patch.object(server.cdp_client, 'read_runtime_marker', lambda folder: {'port': 1} if folder.endswith('p-4') else {}):       # open when the PC went off
             self.activity.opened('p-1')
             self.activity.opened('p-2')
-            server.erase_closed_throw_aways()
-            self.assertTrue(until(lambda: not server._doomed))
+            server.erasing.erase_closed_throw_aways()
+            self.assertTrue(until(lambda: not server.erasing._doomed))
         self.assertEqual(self.left(), (['p-2', 'p-3'], ['p-2', 'p-3']))
 
     def test_it_is_no_profile_to_take_along(self):
-        with self.assertRaises(server.ApiError) as refused:
-            server.api_pack(None, {'id': 'p-1'})
+        with self.assertRaises(server.api.ApiError) as refused:
+            server.api.api_pack(None, {'id': 'p-1'})
         self.assertIn('Keep this profile', str(refused.exception))
-        with self.assertRaises(server.ApiError) as refused:
-            server._profile_from_query(mock.Mock(query={'id': 'p-1'}))
+        with self.assertRaises(server.api.ApiError) as refused:
+            server.api._profile_from_query(mock.Mock(query={'id': 'p-1'}))
         self.assertIn('erases it afterwards', str(refused.exception))
-        self.assertNotIn('throwAway', server._MOVED_KEYS, 'one that is brought in is an ordinary profile')
+        self.assertNotIn('throwAway', server.moving._MOVED_KEYS, 'one that is brought in is an ordinary profile')
 
     def test_only_a_clear_yes_counts(self):
         for value in (1, 'true', 'yes', {}, None, False):
-            self.assertNotIn('throwAway', server._checked_profiles([dict(profile('p-9'), throwAway=value)])[0], value)
-        self.assertIs(server._checked_profiles([once('p-9')])[0]['throwAway'], True)
+            self.assertNotIn('throwAway', server.api_input._checked_profiles([dict(profile('p-9'), throwAway=value)])[0], value)
+        self.assertIs(server.api_input._checked_profiles([once('p-9')])[0]['throwAway'], True)
 
     def test_tidying_up_leaves_what_is_being_erased_right_now(self):
         for name in ('_erasing_old', '_erasing_mine'):
             os.makedirs(os.path.join(self.data, name))
-        with mock.patch.object(server, '_passing', {'_erasing_mine'}):
-            server.tidy_profiles_folder()
+        with mock.patch.object(server.erasing, '_passing', {'_erasing_mine'}):
+            server.erasing.tidy_profiles_folder()
         self.assertEqual(sorted(os.listdir(self.data)), ['_erasing_mine', 'p-1', 'p-2'])
 
 

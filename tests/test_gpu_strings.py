@@ -79,8 +79,8 @@ class CatalogShapeTests(unittest.TestCase):
 
     def test_no_legacy_gpu_string_left_in_shipped_code(self):
         legacy = re.compile(r'ANGLE \((NVIDIA|Intel|AMD), [^\n"\'`]+? Direct3D11 vs_5_0 ps_5_0\)')
-        skip = {'tools', 'tests'}   # the tests and tools talk about the old form on purpose
-        for fname in ('app.js', 'server.py', 'stealth_engine.py', os.path.join('ghostcore_extension', 'inject.js')):
+        # (the tests and tools talk about the old form on purpose)
+        for fname in ('app.js', 'server.py', 'launcher_bat.py', 'api.py', 'stealth_engine.py', os.path.join('ghostcore_extension', 'inject.js')):
             with open(os.path.join(ROOT, fname), encoding='utf-8') as f:
                 self.assertIsNone(legacy.search(f.read()), f'{fname} still contains an old-shape GPU string')
 

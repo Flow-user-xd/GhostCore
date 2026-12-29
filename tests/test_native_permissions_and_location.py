@@ -40,14 +40,14 @@ import server
 from unittest import mock
 out = []
 for case in json.loads(sys.stdin.read()):
-    with mock.patch.object(server, 'resolve_exit_geo', return_value=case.get('exit')), mock.patch.object(server, 'resolve_ip_geolocation', return_value=case.get('entry')), \
+    with mock.patch.object(server.places, 'resolve_exit_geo', return_value=case.get('exit')), mock.patch.object(server.places, 'resolve_ip_geolocation', return_value=case.get('entry')), \
             mock.patch.object(server, '_repair_profiles', lambda *a, **k: None), mock.patch.object(server, '_host', lambda *a, **k: None):
         if case['what'] == 'geo':
-            r = server.geolocation_for_launch(case['proxy'], **case.get('more', {}))
+            r = server.places.geolocation_for_launch(case['proxy'], **case.get('more', {}))
         elif case['what'] == 'launch':
-            r = list(server.geo_for_launch(case['proxy'], '', case['proxy'].get('acceptLanguage', '')))
+            r = list(server.places.geo_for_launch(case['proxy'], '', case['proxy'].get('acceptLanguage', '')))
         elif case['what'] == 'clean':
-            r = server.clean_accept_language(case['text'])
+            r = server.places.clean_accept_language(case['text'])
         elif case['what'] == 'save':
             server.save_profiles([{'id': 'p1', 'name': 'p1', 'os': 'Windows 11', 'proxy': case['proxy']}])
             r = server._profiles_store.read()[0]['proxy']
@@ -148,7 +148,7 @@ class WhatTheBrowserIsTold(unittest.TestCase):
             self.assertNotIn(word, code)
 
     def test_no_file_names_a_windows_account(self):
-        for name in ('app.js', 'server.py', 'stealth_engine.py', os.path.join('tests', 'chromium_modal_check.py')):
+        for name in ('app.js', 'server.py', 'places.py', 'launcher_bat.py', 'api.py', 'stealth_engine.py', os.path.join('tests', 'chromium_modal_check.py')):
             with open(os.path.join(ROOT, name), encoding='utf-8') as f:
                 found = set(re.findall(r'[Cc]:\\+Users\\+([A-Za-z0-9._-]+)', f.read())) - {'Username', 'Public'}
             self.assertEqual(found, set(), name)

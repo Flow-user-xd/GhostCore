@@ -16,6 +16,7 @@
     nav: 'profiles',
     activeRunningPids: {},          // profileId -> "Active", or "Port 9222" with the automation port switched on
     launching: [],                  // ids of profiles that are starting right now
+    encrypting: [],                 // ids of profiles with a password whose data is being encrypted after they were closed
     launchErrors: {},               // profileId -> { text, at }: why the last start failed
     notes: {},                      // profileId -> [sentences]: what is not right in an open browser
     activity: null,                 // traffic of profiles and proxies, and where each profile came out the last time
@@ -71,6 +72,10 @@
     proxyManualOpen: false,
     editStep: 'start'
   };
+  try {                                                                     // (another language was chosen: the page loaded once more, and goes on where it was)
+    if (sessionStorage.getItem('ghostcore-page') === 'settings') state.nav = 'settings';
+    sessionStorage.removeItem('ghostcore-page');
+  } catch (e) { /* it opens with the profiles, then */ }
   window.__GHOSTCORE_STATE__ = state;
 
   // Escapes text for HTML text and quoted-attribute positions. Everything that comes from a profile, a proxy, an imported
@@ -399,8 +404,49 @@
   // ---- Starting and stopping -----------------------------------------------------------------------------------------
   function gcIsRunning(p) { return !!state.activeRunningPids[p.id]; }
 
-  // `accept`: what the person said yes to after a start that waited for an answer (a list: 'country', 'killswitch').
-  async function launchRealChrome(profileId, accept) {
+  // The password of one profile, asked for when it is opened.  `wrong`: what the server said to the last one.  Returns '' after a no.
+  async function gcAskProfilePassword(id, wrong) {
+    const answer = await gcAsk({
+      title: `Password of "${gcNameOf(id)}"`,
+      body: `<label class="gc-ask-field">Password<input type="password" name="entered" class="input-field" autocomplete="off"></label>${wrong ? `<p class="gc-ask-error">${esc(wrong)}</p>` : ''}
+        <p class="gc-ask-hint">Its cookies and logins are encrypted while it is closed. GhostCore cannot open them without the password.</p>`,
+      buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Open it', kind: 'primary' }],
+      check: f => f.entered ? '' : 'Type the password.'
+    });
+    return answer ? answer.form.entered : '';
+  }
+  // Give a profile a password, another one, or none.
+  async function gcProfilePassword(id) {
+    const p = state.profiles.find(x => x.id === id);
+    if (!p) return;
+    for (let wrong = ''; ;) {
+      const old = p.locked === true, answer = await gcAsk({
+        title: old ? `The password of "${p.name}"` : `A password for "${p.name}"`,
+        body: `${old ? '<label class="gc-ask-field">The password now<input type="password" name="old" class="input-field" autocomplete="off"></label>'
+            : '<p>Everything this profile stores (cookies, logins, history, open tabs) is then encrypted whenever it is closed, and GhostCore asks for the password when you open it.</p>'}
+          <label class="gc-ask-field">${old ? 'New password' : 'Password'}<input type="password" name="new" class="input-field" autocomplete="new-password"></label>
+          <label class="gc-ask-field">The same again<input type="password" name="again" class="input-field" autocomplete="new-password"></label>
+          ${old ? '' : `<p><strong>Forgotten means lost:</strong> nobody can open the profile without its password, GhostCore neither.</p>
+          <p class="gc-ask-hint">While it is open, its data lies on the disk as in any browser. The timetable cannot open it, and pages it loaded are not kept for the next time.</p>`}
+          ${wrong ? `<p class="gc-ask-error">${esc(wrong)}</p>` : ''}`,
+        buttons: [{ value: 'cancel', label: 'Cancel' }, ...(old ? [{ value: 'remove', label: 'No password any more', kind: 'danger' }] : []), { value: 'ok', label: old ? 'Change it' : 'Set the password', kind: 'primary' }],
+        check: (f, value) => value === 'remove' ? (f.old ? '' : 'Type the password it has now.') : f.new.length < 8 ? 'Use at least 8 characters.' : f.new !== f.again ? 'The two passwords are not the same.' : ''
+      });
+      if (!answer) return;
+      const gone = answer.value === 'remove';
+      try {
+        const data = await gcApi('/api/profiles/password', { id, ...(old ? { old: answer.form.old } : {}), ...(gone ? {} : { new: answer.form.new }) });
+        if (data.locked) p.locked = true; else delete p.locked;
+        renderPage();
+        gcToast(gone ? `"${p.name}" has no password any more.` : old ? `"${p.name}" has another password now.` : `"${p.name}" has a password now.${gcIsRunning(p) ? ' It is encrypted when you close it.' : ''}`);
+        return;
+      } catch (e) { if (e.status !== 423) { gcToast(e.message, 'bad'); return; } wrong = e.message; }
+    }
+  }
+
+  // `accept`: what the person said yes to after a start that waited for an answer (a list: 'country', 'killswitch').  `password`: of a profile that has one.
+  // `typed`: the passwords that were typed for a whole selection, tried before anybody is asked again.
+  async function launchRealChrome(profileId, accept, password, typed) {
     if (!state.chromeAvailable) {
       openChromiumInstallerModal();
       return false;
@@ -409,10 +455,16 @@
     if (!state.launching.includes(profileId)) state.launching = state.launching.concat(profileId);
     renderPage();
     try {
-      await gcApi('/api/profiles/launch', { id: profileId, front: true, ...(accept ? { accept } : {}) });
+      await gcApi('/api/profiles/launch', { id: profileId, front: true, ...(accept ? { accept } : {}), ...(password ? { password } : {}) });
       return true;                                       // it is starting; the next look at the server says how it went
     } catch (e) {
       state.launching = state.launching.filter(id => id !== profileId);
+      if (e.data && e.data.ask === 'password') {
+        renderPage();
+        const known = typed && typed.untried.length, next = known ? typed.untried.shift() : await gcAskProfilePassword(profileId, e.data.wrong && (!typed || typed.asked) ? e.message : '');
+        if (typed && !known) { typed.asked = true; if (next && !typed.all.includes(next)) typed.all.push(next); }
+        return next ? launchRealChrome(profileId, accept, next, typed) : false;
+      }
       if (e.data && e.data.notInstalled) {
         openChromiumInstallerModal();
       } else {
@@ -430,13 +482,18 @@
     const todo = ids.filter(id => !state.activeRunningPids[id] && !state.launching.includes(id));
     if (!todo.length) { gcToast('The selected profiles are running already.', 'info'); return; }
     if (!state.chromeAvailable) { openChromiumInstallerModal(); return; }
+    const locked = todo.filter(id => (state.profiles.find(p => p.id === id) || {}).locked), free = todo.filter(id => !locked.includes(id)), passwords = [];
+    const started = async id => { for (let i = 0; i < 200 && state.launching.includes(id); i++) await new Promise(r => setTimeout(r, 300)); };
     const worker = async () => {
-      while (todo.length) {
-        const id = todo.shift();
-        if (!await launchRealChrome(id)) continue;
-        for (let i = 0; i < 200 && state.launching.includes(id); i++) await new Promise(r => setTimeout(r, 300));
+      while (free.length) {
+        const id = free.shift();
+        if (await launchRealChrome(id)) await started(id);
       }
     };
+    for (const id of locked) {                           // these first, one after the other: they may ask, and the same password often opens several
+      const typed = { all: passwords, untried: passwords.slice() };
+      if (await launchRealChrome(id, undefined, undefined, typed)) await started(id);
+    }
     await Promise.all([worker(), worker(), worker()]);
   }
 
@@ -456,7 +513,7 @@
   const gcOpenedAt = Math.floor(Date.now() / 1000);
   const gcSeenErrors = {}, gcSeenWarnings = {};          // which failed starts, and which warnings, have been announced
   let gcPollBusy = false, gcMisses = 0;
-  const gcLook = () => JSON.stringify([state.activeRunningPids, state.launching, state.notes, state.launchErrors, state.newer, state.noBackup, state.proxyTrouble]);
+  const gcLook = () => JSON.stringify([state.activeRunningPids, state.launching, state.encrypting, state.notes, state.launchErrors, state.newer, state.noBackup, state.proxyTrouble]);
 
   function gcConnectionLost(lost) {
     let bar = el('gc-offline');
@@ -482,6 +539,7 @@
       state.activeRunningPids = data.activePids || {};
       if (Object.keys(state.activeRunningPids).sort().join() !== wasOpen) setTimeout(pollActivity, 0);     // "last used" is different now
       state.launching = data.launching || [];
+      state.encrypting = data.encrypting || [];
       state.notes = data.notes || {};
       state.launchErrors = data.errors || {};
       state.newer = data.newer === true;
@@ -491,7 +549,7 @@
         const e = state.launchErrors[id];
         if (gcSeenErrors[id] === e.at) return;
         gcSeenErrors[id] = e.at;
-        if (e.at >= gcOpenedAt - 2) gcToast(e.erase ? `"${gcNameOf(id)}": ${e.text}` : e.ask ? `"${gcNameOf(id)}" waits for your yes. ${e.text}` : `"${gcNameOf(id)}" was not started: ${e.text}`, e.ask || e.erase ? 'warn' : 'bad');
+        if (e.at >= gcOpenedAt - 2) gcToast(e.erase || e.encrypt ? `"${gcNameOf(id)}": ${e.text}` : e.ask ? `"${gcNameOf(id)}" waits for your yes. ${e.text}` : `"${gcNameOf(id)}" was not started: ${e.text}`, e.ask || e.erase || e.encrypt ? 'warn' : 'bad');
       });
       Object.entries(data.warnings || {}).forEach(([id, w]) => {      // another country, an address two profiles share
         if (gcSeenWarnings[id] === w.at) return;
@@ -797,6 +855,7 @@
         <button class="gc-menu-item btn-memo-prof" role="menuitem" data-id="${id}">Group and note…</button>
         ${p.proxy && p.proxy.enabled ? `${(px => px && px.rotateUrl ? `<button class="gc-menu-item btn-rotate-of" role="menuitem" data-id="${esc(px.id)}" ${state.rotating.includes(px.id) ? 'disabled' : ''}>New address of its proxy</button>` : '')(gcPoolOf(p))}
         <button class="gc-menu-item btn-other-proxy" role="menuitem" data-id="${id}" title="Another working one, from the same country if there is one">Use another proxy…</button>` : ''}
+        ${once ? '' : `<button class="gc-menu-item btn-password-prof" role="menuitem" data-id="${id}" title="Its cookies and logins are encrypted whenever it is closed">${p.locked ? 'Its password…' : 'Set a password…'}</button>`}
         <button class="gc-menu-item btn-clone-prof" role="menuitem" data-id="${id}">Clone</button>
         <button class="gc-menu-item btn-template-of" role="menuitem" data-id="${id}" title="For new profiles that have the same start page, extensions, group and so on">Make a template of it…</button>
         ${once ? '' : `<button class="gc-menu-item btn-move-prof" role="menuitem" data-id="${id}" title="The whole profile in one encrypted file, with cookies and logins">Take to another PC…</button>`}
@@ -856,7 +915,7 @@
     });
     if (!clones.length) return;
     state.selectedProfileIds = [];
-    if (!await gcSaveProfiles(clones, { position: 'end' })) gcToast(`${many(clones.length, 'profile')} cloned: same settings and proxy, but no cookies and a canvas pattern of its own.`);
+    if (!await gcSaveProfiles(clones, { position: 'end' })) gcToast(`${many(clones.length, 'profile')} cloned: same settings and proxy, but no cookies${clones.some(gcNoise) ? ' and a canvas pattern of its own' : ''}.`);
   }
 
   async function gcDeleteProfiles(ids) {
@@ -996,7 +1055,7 @@
     const changed = ids.map(id => state.profiles.find(p => p.id === id)).filter(Boolean).map(p => {
       const c = copyOf(p), hw = gcRandomHardware();
       c.fingerprintSeed = 'fp_' + Array.from(crypto.getRandomValues(new Uint32Array(4))).map(n => n.toString(36)).join('');
-      c.hardware = Object.assign({}, c.hardware || {}, hw.hardware, { canvasNoise: 'Noise' });
+      c.hardware = Object.assign({}, c.hardware || {}, hw.hardware, { canvasNoise: gcNoise(c) ? 'Noise' : 'Real' });
       c.resolution = hw.resolution;
       c.os = hw.os;
       c.useragent = gcUserAgent();
@@ -2532,7 +2591,8 @@
     const port = (/^Port (\d+)$/.exec(state.activeRunningPids[p.id] || '') || [])[1];
     return isRunning ? `<span class="badge badge-active"${port ? ` title="Automation port for Puppeteer or Playwright: http://127.0.0.1:${esc(port)}"` : ''}><span class="pulse-dot"></span> Running</span>${port ? `<div class="gc-port">port ${esc(port)}</div>` : ''}`
       : isStarting ? '<span class="badge badge-starting"><span class="pulse-dot"></span> Starting…</span>'
-      : failed ? `<span class="badge ${failed.ask ? 'badge-starting' : 'badge-failed'}">${failed.ask ? 'Waiting for you' : failed.erase ? 'Not erased yet' : 'Not started'}</span>` : '<span class="badge badge-stopped">Stopped</span>';
+      : state.encrypting.includes(p.id) && !failed ? '<span class="badge badge-starting"><span class="pulse-dot"></span> Encrypting…</span>'
+      : failed ? `<span class="badge ${failed.ask ? 'badge-starting' : 'badge-failed'}">${failed.ask ? 'Waiting for you' : failed.erase ? 'Not erased yet' : failed.encrypt ? 'Not encrypted yet' : 'Not started'}</span>` : '<span class="badge badge-stopped">Stopped</span>';
   }
   // In words what is not right with this profile, on a line of its own under it: there is room for whole sentences.
   function gcNoteRow(p, isRunning, isStarting) {
@@ -2551,7 +2611,7 @@
     const list = shown.filter(p => gcGroupOf(p) === group), open = list.filter(gcIsRunning).length;
     return `<tr class="gc-group-row">
       <td style="text-align: center; padding-left: 12px; padding-right: 12px;"><input type="checkbox" class="group-checkbox" data-group="${esc(group)}" aria-label="Select all profiles ${group ? `of the group ${esc(group)}` : 'without a group'}" ${list.every(p => selected.has(p.id)) ? 'checked' : ''}></td>
-      <td colspan="5"><strong>${group ? esc(group) : 'Without a group'}</strong> <span>${many(list.length, 'profile')}${open ? `, ${open} open` : ''}</span></td>
+      <td colspan="5">${group ? `<strong translate="no">${esc(group)}</strong>` : '<strong>Without a group</strong>'} <span>${many(list.length, 'profile')}${open ? `, ${open} open` : ''}</span></td>
     </tr>`;
   }
 
@@ -2571,7 +2631,7 @@
             ${groups.length ? `
               <select id="list-group" class="select-field gc-list-select" aria-label="Show a group">
                 <option value="all" ${listGroup === 'all' ? 'selected' : ''}>All groups</option>
-                ${groups.map(([g, n]) => `<option value="${esc('g:' + g)}" ${listGroup === 'g:' + g ? 'selected' : ''}>${esc(g)} (${n})</option>`).join('')}
+                ${groups.map(([g, n]) => `<option value="${esc('g:' + g)}" translate="no" ${listGroup === 'g:' + g ? 'selected' : ''}>${esc(g)} (${n})</option>`).join('')}
                 <option value="none" ${listGroup === 'none' ? 'selected' : ''}>Without a group (${state.profiles.filter(p => !gcGroupOf(p)).length})</option>
               </select>` : ''}
             <select id="list-sort" class="select-field gc-list-select" aria-label="Order of the list">
@@ -2626,16 +2686,17 @@
                         <input type="checkbox" class="profile-checkbox" data-id="${esc(p.id)}" aria-label="Select ${esc(p.name)}" ${isChecked ? 'checked' : ''} style="cursor: pointer; width: 18px; height: 18px; accent-color: var(--primary);">
                       </td>
                       <td class="gc-col-name">
-                        <div style="font-weight: 700; font-size: 0.95rem; color: var(--text-strong);">${esc(p.name)}</div>
+                        <div translate="no" style="font-weight: 700; font-size: 0.95rem; color: var(--text-strong);">${esc(p.name)}</div>
                         <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 4px;">
                           <span class="gc-idchip" title="Profile ID: click to select it, then copy">${esc(p.id)}</span>
-                          ${gcGroupOf(p) && !byGroup ? `<button class="gc-chip gc-chip-group btn-show-group" data-group="${esc(gcGroupOf(p))}" title="Show this group alone">${gcIcon('folder', 12)}<span>${esc(gcGroupOf(p))}</span></button>` : ''}
+                          ${gcGroupOf(p) && !byGroup ? `<button class="gc-chip gc-chip-group btn-show-group" data-group="${esc(gcGroupOf(p))}" title="Show this group alone">${gcIcon('folder', 12)}<span translate="no">${esc(gcGroupOf(p))}</span></button>` : ''}
                           ${gcSaverWords(p.saver) ? `<span class="gc-chip" title="This profile leaves these out to save paid traffic. Change it in Edit.">Without ${esc(gcSaverWords(p.saver))}</span>` : ''}
+                          ${p.locked === true ? '<span class="gc-chip gc-chip-lock" title="This profile has a password. What it stored is encrypted while it is closed.">🔒 Password</span>' : ''}
                           ${p.throwAway === true ? `<span class="gc-chip gc-chip-once" title="Erased with everything in it when its browser is closed. To keep it: ⋯, Keep this profile.">Throw-away</span>` : ''}
-                          ${gcRowTags(p).map(t => `<span class="gc-chip">#${esc(t)}</span>`).join('')}
+                          ${gcRowTags(p).map(t => `<span class="gc-chip" translate="no">#${esc(t)}</span>`).join('')}
                           ${(() => { const rtc = gcWebrtcInfo(p); return `<span class="gc-chip gc-chip-rtc" data-webrtc="${esc(rtc.mode)}" title="${esc(rtc.title)}">WebRTC · ${esc(rtc.label)}</span>`; })()}
                         </div>
-                        ${p.notes ? `<button class="gc-memo btn-memo-prof" data-id="${esc(p.id)}" title="${esc(p.notes)}">${gcIcon('note', 13)}<span>${esc(p.notes)}</span></button>` : ''}
+                        ${p.notes ? `<button class="gc-memo btn-memo-prof" translate="no" data-id="${esc(p.id)}" title="${esc(p.notes)}">${gcIcon('note', 13)}<span>${esc(p.notes)}</span></button>` : ''}
                       </td>
                       <td>
                         <div style="font-size: 0.86rem; font-weight: 600; color: var(--text-strong); white-space: nowrap;">${esc(p.os)} <span style="color: var(--text-muted); font-weight: 500;">· ${esc(p.browser)}</span></div>
@@ -2837,7 +2898,7 @@
               ${Object.keys(GC_PROXY_SORTS).map(k => `<option value="${k}" ${state.proxySort === k ? 'selected' : ''}>${GC_PROXY_SORTS[k]}</option>`).join('')}
             </select>
             ${groups.length ? `<select id="proxy-group" class="select-field" aria-label="Show one group of proxies" style="height: 40px; width: auto; max-width: 220px;">
-              <option value="">All groups</option>${groups.map(([g, n]) => `<option value="g:${esc(g)}" ${group === 'g:' + g ? 'selected' : ''}>${esc(g)} (${n})</option>`).join('')}
+              <option value="">All groups</option>${groups.map(([g, n]) => `<option value="g:${esc(g)}" translate="no" ${group === 'g:' + g ? 'selected' : ''}>${esc(g)} (${n})</option>`).join('')}
               <option value="none" ${group === 'none' ? 'selected' : ''}>Without a group</option></select>` : ''}
             <div class="gc-seg" role="group" aria-label="Show proxies by status">
               ${segStatus('all', `All (${totalProxies})`)}
@@ -2896,8 +2957,8 @@
                           <strong style="font-family: var(--font-mono); color: var(--text-strong); font-size: 0.9rem;">${esc(px.ip)}</strong>
                           ${px.tlsOnly ? '<span class="gc-chip" style="white-space: nowrap;" title="GhostCore talks to this proxy encrypted or not at all">Encrypted only</span>' : ''}
                         </div>
-                        ${px.label || px.group ? `<div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 5px;">${px.label ? `<strong class="gc-px-label">${esc(px.label)}</strong>` : ''}${px.group
-                          ? `<button class="gc-chip gc-chip-group btn-show-px-group" data-group="${esc(px.group)}" title="Show this group alone">${gcIcon('folder', 12)}<span>${esc(px.group)}</span></button>` : ''}</div>` : ''}
+                        ${px.label || px.group ? `<div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 5px;">${px.label ? `<strong class="gc-px-label" translate="no">${esc(px.label)}</strong>` : ''}${px.group
+                          ? `<button class="gc-chip gc-chip-group btn-show-px-group" data-group="${esc(px.group)}" title="Show this group alone">${gcIcon('folder', 12)}<span translate="no">${esc(px.group)}</span></button>` : ''}</div>` : ''}
                       </td>
                       <td><span style="font-family: var(--font-mono); color: var(--text-muted); font-size: 0.88rem;">${esc(px.port)}</span></td>
                       <td><span style="font-size: 0.84rem; color: ${px.username ? 'var(--text-strong)' : 'var(--text-dim)'};">${px.username ? esc(px.username) : 'None'}</span></td>
@@ -3054,10 +3115,11 @@
           </section>`).join('')}
         ${renderScripts()}
         <section class="glass-panel" id="gc-look">
-          <h3>Look and keys</h3>
+          <h3>Look, language and keys</h3>
           <label class="gc-ask-field" style="max-width: 420px;">Look<select id="set-look" class="select-field">${[['light', 'Light'], ['dark', 'Dark'], ['system', 'As Windows is set']].map(([v, words]) => `<option value="${v}" ${window.GC_LOOK.chosen() === v ? 'selected' : ''}>${words}</option>`).join('')}</select></label>
+          <label class="gc-ask-field" style="max-width: 420px;">Language<select id="set-language" class="select-field">${[['en', 'English'], ['hi', 'हिन्दी (Hindi)']].map(([v, words]) => `<option value="${v}" ${window.GC_LANGUAGE.chosen() === v ? 'selected' : ''}>${words}</option>`).join('')}</select></label>
           <label class="gc-switch"><input type="checkbox" id="set-keys" ${gcKeysOn() ? 'checked' : ''}><span><strong>Keys for single letters</strong><br>N for a new profile, L launches the selected ones, and so on. <kbd>Ctrl+K</kbd>, which finds profiles and commands, works anyway.</span></label>
-          <div class="gc-settings-foot"><button class="btn-secondary" id="btn-keys">Show all keys</button><span>Both are remembered in this browser.</span></div>
+          <div class="gc-settings-foot"><button class="btn-secondary" id="btn-keys">Show all keys</button><span>These are remembered in this browser. In Hindi, some longer messages stay in English.</span></div>
         </section>
         <section class="glass-panel">
           <h3>Traffic</h3>
@@ -3088,6 +3150,11 @@
     });
     const look = el('set-look'), keys = el('set-keys');
     if (look) look.addEventListener('change', () => window.GC_LOOK.set(look.value));
+    const language = el('set-language');
+    if (language) language.addEventListener('change', () => {              // (the page loads once more: it is written anew in the other language)
+      try { sessionStorage.setItem('ghostcore-page', 'settings'); } catch (e) { /* it opens with the profiles, then */ }
+      if (!window.GC_LANGUAGE.set(language.value)) gcToast('This browser stores nothing for this page.', 'bad');
+    });
     if (keys) keys.addEventListener('change', () => { try { localStorage.setItem('ghostcore-keys', keys.checked ? 'on' : 'off'); } catch (e) { gcToast('This browser stores nothing for this page.', 'bad'); } });
     gcClick('btn-keys', gcShowKeys);
     gcClick('btn-auto-backup-set', gcSetAutoBackup);
@@ -3251,6 +3318,10 @@
     return `<span style="color: var(--success);">✓ One consistent machine: ${esc(line)}</span>${gcKinshipHtml(g)}`;
   }
 
+  // Canvas and sound: the profile's own noise (the rule), or this PC's own
+  const gcNoise = p => ((p || {}).hardware || {}).canvasNoise !== 'Real';
+  const gcNoiseSays = own => (own ? "this profile's own" : "this PC's own, without noise");
+
   // the hardware part of the open editor, read back from its controls
   function gcReadHardwareControls() {
     const val = id => { const el = document.getElementById(id); return el ? el.value : ''; };
@@ -3263,7 +3334,7 @@
       hardware: {
         cpuCores: parseInt(val('modal-cpu'), 10), memoryGb: parseInt(val('modal-ram'), 10),
         webGlVendor: gpu ? gpu.vendor : val('modal-webgl-vendor'), webGlRenderer: gpu ? gpu.renderer : val('modal-webgl-renderer'),
-        canvasNoise: 'Noise',
+        canvasNoise: val('modal-canvas') === 'Real' ? 'Real' : 'Noise',
         ...(gcBeyondOn() ? { beyondPc: true } : {})
       }
     };
@@ -3512,6 +3583,16 @@
               <div id="modal-coherence" style="font-size: 0.78rem; line-height: 1.45;">${gcCoherenceHtml(pv)}</div>
             </div>
 
+            <!-- Canvas and sound: the profile's own noise, or untouched -->
+            <div style="background: rgba(var(--ink), 0.04); border: 1px solid var(--border-color); padding: 16px; border-radius: 8px; display: flex; flex-direction: column; gap: 10px;">
+              <label for="modal-canvas" style="font-size: 0.85rem; font-weight: 700; color: var(--primary);">🎨 Canvas and sound</label>
+              <select id="modal-canvas" class="select-field">
+                <option value="Noise" ${gcNoise(p) ? 'selected' : ''}>This profile's own (recommended)</option>
+                <option value="Real" ${gcNoise(p) ? '' : 'selected'}>This PC's own, without noise</option>
+              </select>
+              <div style="font-size: 0.76rem; color: var(--text-muted); line-height: 1.45;">Websites draw a hidden picture and play a sound nobody hears to recognise a PC. <em>This profile's own</em> changes the last bit of a few pixels and samples, so no two profiles look alike; a page that searches closely can find that something was changed. <em>Without noise</em> there is nothing to find, but every profile set like this and your ordinary browser show the same picture, so a website can see that they belong to one PC.</div>
+            </div>
+
             <!-- User-Agent (derived) -->
             <div style="background: rgba(var(--ink), 0.04); border: 1px solid var(--border-color); padding: 16px; border-radius: 8px; display: flex; flex-direction: column; gap: 10px;">
               <label style="font-size: 0.8rem; font-weight: 700; color: var(--primary);">🌐 User-Agent (Chrome ${esc(window.detectedMajorVersion || '153')}, the installed browser; read-only)</label>
@@ -3645,7 +3726,7 @@
             <div style="display: flex; gap: 12px; flex-wrap: wrap; background: rgba(var(--blue), 0.03); border: 1px solid rgba(var(--blue), 0.15); padding: 12px 16px; border-radius: 8px;">
               <span style="font-size: 0.78rem; color: var(--primary); font-weight: 600;">🎙️ Microphone, speakers, webcam: <strong>this PC's own (not changed)</strong></span>
               <span style="font-size: 0.78rem; color: var(--primary); font-weight: 600; display: flex; align-items: center; gap: 6px;"><img src="assets/logo_emblem.png" style="width: 14px; height: 14px; border-radius: 2px;" alt="GhostCore Emblem"> Graphics card name: <strong>the one you chose; its limits stay this PC's</strong></span>
-              <span style="font-size: 0.78rem; color: var(--accent-purple); font-weight: 600;">🎨 Canvas 2D & WebAudio Noise: <strong>Per-Profile Unique</strong></span>
+              <span style="font-size: 0.78rem; color: var(--accent-purple); font-weight: 600;">🎨 Canvas and sound: <strong id="modal-canvas-says">${gcNoiseSays(gcNoise(p))}</strong></span>
             </div>
 
             </div>
@@ -4201,7 +4282,7 @@
     // should not have offered)
     const hw = gcReadHardwareControls();
     gcR().normalizeProfile(hw, gcHost());
-    const hardware = { cpuCores: hw.hardware.cpuCores, memoryGb: hw.hardware.memoryGb, webGlVendor: hw.hardware.webGlVendor, webGlRenderer: hw.hardware.webGlRenderer, canvasNoise: 'Noise' };
+    const hardware = { cpuCores: hw.hardware.cpuCores, memoryGb: hw.hardware.memoryGb, webGlVendor: hw.hardware.webGlVendor, webGlRenderer: hw.hardware.webGlRenderer, canvasNoise: hw.hardware.canvasNoise };
     if (hw.hardware.beyondPc === true) hardware.beyondPc = true;
 
     let proxy = gcDirect();
@@ -4355,6 +4436,7 @@
     gcEach('.btn-stop-prof', 'click', btn => { btn.disabled = true; stopRealChrome(btn.dataset.id); });
     gcEach('.btn-edit-prof', 'click', btn => { const p = state.profiles.find(x => x.id === btn.dataset.id); if (p) gcOpenEditor(p); });
     gcEach('.btn-memo-prof', 'click', btn => gcEditMemo(btn.dataset.id));
+    gcEach('.btn-password-prof', 'click', btn => gcProfilePassword(btn.dataset.id));
     gcEach('.btn-clone-prof', 'click', btn => gcCloneProfiles([btn.dataset.id]));
     gcEach('.btn-delete-prof', 'click', btn => gcDeleteProfiles([btn.dataset.id]));
     gcEach('.btn-sandbox-prof', 'click', btn => { state.showSandboxId = btn.dataset.id; renderPopup(); });
@@ -4623,7 +4705,6 @@
     if (beyondBox) {
       beyondBox.addEventListener('change', () => {
         // new limits: rebuild the machine list and every option list; values that are no longer allowed snap to the nearest one
-        const R = gcR();
         if (devicePresetSelect && devicePresetSelect.firstElementChild) devicePresetSelect.innerHTML = devicePresetSelect.firstElementChild.outerHTML + gcPresetOptionsHtml();
         const label = el('modal-preset-label');
         if (label) label.textContent = gcPresetLabel(beyondBox.checked ? 'selectable' : 'possible on this PC');
@@ -4671,6 +4752,8 @@
       });
       gcPaintGeoControls();
     }
+
+    if (el('modal-canvas')) el('modal-canvas').addEventListener('change', e => { el('modal-canvas-says').textContent = gcNoiseSays(e.target.value !== 'Real'); });
 
     // extensions: only their list is redrawn, everything else in the editor stays as it is
     const extensions = state.editingProfile.customExtensions || (state.editingProfile.customExtensions = []);
@@ -4725,7 +4808,7 @@
       const failed = await gcSaveProfiles([clone], { position: 'end', quiet: true });
       if (failed) { const box = el('modal-error'); if (box) { box.textContent = 'Not cloned: ' + failed; box.hidden = false; } return; }
       gcCloseEditor();
-      gcToast(`"${clone.name}" was created: same settings and proxy, but no cookies and a canvas pattern of its own.`);
+      gcToast(`"${clone.name}" was created: same settings and proxy, but no cookies${gcNoise(clone) ? ' and a canvas pattern of its own' : ''}.`);
     });
   }
 
@@ -4946,9 +5029,9 @@
         .map(p => ({ name: p.name, about: [gcIsRunning(p) ? 'open: show its window' : 'launch', gcGroupOf(p)].filter(Boolean).join(' · '), run: () => (gcIsRunning(p) ? gcWindows([p.id], 'front') : launchRealChrome(p.id)), edit: () => gcOpenEditor(p) }));
       const recent = words.length ? [] : state.profiles.filter(p => gcUsed(p.id)).sort((a, b) => gcUsed(b.id) - gcUsed(a.id)).slice(0, 5)
         .map(p => ({ name: p.name, about: gcIsRunning(p) ? 'open: show its window' : `launch · ${gcUsedText(p.id)}`, run: () => (gcIsRunning(p) ? gcWindows([p.id], 'front') : launchRealChrome(p.id)), edit: () => gcOpenEditor(p) }));
-      found = profiles.concat(recent, gcCommands().filter(c => fits(c.name)));
+      found = profiles.concat(recent, gcCommands().filter(c => fits(c.name) || fits(window.GC_LANGUAGE.say(c.name))));
       at = Math.min(at, Math.max(0, found.length - 1));
-      list.innerHTML = found.map((f, i) => `<li role="option" id="gc-find-${i}" aria-selected="${i === at}" data-i="${i}"><span>${esc(f.name)}</span><span class="gc-ask-hint">${esc(f.about)}</span></li>`).join('') || '<li class="gc-ask-hint">Nothing found.</li>';
+      list.innerHTML = found.map((f, i) => `<li role="option" id="gc-find-${i}" aria-selected="${i === at}" data-i="${i}"><span ${f.edit ? 'translate="no"' : ''}>${esc(f.name)}</span><span class="gc-ask-hint">${esc(f.about)}</span></li>`).join('') || '<li class="gc-ask-hint">Nothing found.</li>';
       if (found.length) input.setAttribute('aria-activedescendant', 'gc-find-' + at); else input.removeAttribute('aria-activedescendant');
       const now = list.children[at];
       if (now && now.scrollIntoView) now.scrollIntoView({ block: 'nearest' });

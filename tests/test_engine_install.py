@@ -1,6 +1,7 @@
 """Installing the browser engine: the right package or none, a broken download never installed, the old engine kept until the new one is complete and
 brought back on request.  A small web server plays GitHub.
 Run: python -m unittest tests.test_engine_install -v"""
+import contextlib
 import hashlib
 import http.server
 import io
@@ -227,6 +228,51 @@ class Install(unittest.TestCase):
             self.assertIsNone(self.install('158'))
         self.assertIn('not enough free space', self.seen['error'])
         self.assertEqual(GitHub.asked, [])
+
+
+class TheCommandLine(unittest.TestCase):
+    """Found 2026-12-29: there was no --help, and whoever asked for it got 200 MB downloaded and installed."""
+    def run_with(self, *argv, releases=(), folder=None):
+        seen, said = [], io.StringIO()
+        def install(**k):
+            seen.append(k)
+            return 'chrome.exe'
+        with mock.patch.multiple(setup, download_and_setup_portable_chromium=install, fetch_all_releases=lambda force_refresh=False: [setup._release(t) for t in releases], ENGINE_DIR=folder or '/nowhere'), \
+             contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            try:
+                code = setup.main(list(argv))
+            except SystemExit as e:
+                code = e.code
+        return code, seen, said.getvalue()
+
+    def test_what_it_does(self):
+        self.assertEqual(self.run_with()[:2], (0, [{'force_interactive': False, 'chosen_version': None}]))
+        self.assertEqual(self.run_with('--interactive')[:2], (0, [{'force_interactive': True, 'chosen_version': None}]))
+        for name in ('--version', '--series', '-c', '-v', '-s'):
+            self.assertEqual(self.run_with(name, '158')[:2], (0, [{'force_interactive': False, 'chosen_version': '158'}]), name)
+
+    def test_asking_for_help_or_a_typing_mistake_installs_nothing(self):
+        code, seen, said = self.run_with('--help')
+        self.assertEqual((code, seen), (0, []))
+        for word in ('--interactive', '--version', '--rollback', '--status', 'newest'):
+            self.assertIn(word, said)
+        for wrong in (['--verson', '158'], ['158'], ['--rollback', '--interactive'], ['--version']):
+            code, seen, _ = self.run_with(*wrong)
+            self.assertEqual((code, seen), (2, []), wrong)
+
+    def test_the_newest_one_and_the_status(self):
+        tags = ('157.0.1.200-1.1', '159.0.9000.10-1.1', '158.0.8127.107-1.1')
+        with mock.patch.object(setup, 'fetch_all_releases', lambda force_refresh=False: [setup._release(t) for t in tags]):
+            self.assertEqual(setup.choose_release('newest')['tag'], '159.0.9000.10-1.1')
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertIn('Installed: none. Newest: 159.0.9000.10.', self.run_with('--status', releases=tags, folder=folder)[2])
+            open(os.path.join(folder, 'chrome.exe'), 'w').close()
+            with mock.patch('stealth_engine._detect_installed_chromium_version', lambda path: ('158', '158.0.8127.107')):
+                code, seen, said = self.run_with('--status', releases=tags, folder=folder)
+        self.assertEqual((code, seen), (0, []))
+        self.assertIn('Installed: 158.0.8127.107.', said)
+        self.assertIn('Series 159 is newer', said)
+        self.assertNotIn('is newer', self.run_with('--status', releases=tags[2:])[2])
 
 
 class Addresses(unittest.TestCase):

@@ -4,17 +4,29 @@ on:
   push:
   pull_request:
 
+# What a run may do in this repository: read it.  (Every action below is named by the exact commit it stands for; Dependabot proposes newer ones.)
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   unit:
+    # The oldest Python GhostCore runs on, one in the middle, and the newest.
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python: ['3.10', '3.12']
+        python: ['3.10', '3.12', '3.14']
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
       - run: pip install -r requirements.txt
@@ -24,15 +36,37 @@ jobs:
         if: runner.os == 'Windows'
         run: python secure_store.py
 
-  fingerprint-audit:
-    # Measures what a website can detect, in a real Chromium. Informational: a new Chromium release can move the baseline.
+  style:
+    # Names nobody knows, values nobody uses, code nobody reaches.  Fixed versions: a new rule in a new one must not turn an old commit red.
     runs-on: ubuntu-latest
-    continue-on-error: true
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - run: pip install -r requirements.txt playwright
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - run: pip install ruff==0.16.9
+      - run: ruff check --output-format github .
+      - run: npx --yes eslint@10.17.0 -c tools/eslint.config.mjs .
+
+  fingerprint-audit:
+    # What a website can detect, in a real Chromium: always the same one (it comes with this version of Playwright), so a failure is a change in GhostCore.
+    # The newest browsers are tried once a week: weekly.yml.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - run: pip install playwright==1.63.0
       - run: python -m playwright install --with-deps chromium
       - run: python tests/fp_audit/run.py

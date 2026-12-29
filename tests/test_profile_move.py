@@ -296,7 +296,7 @@ class LongNames(InAFolder):
         folder = os.path.join(base, 'p-1_Shop')
         self.put(self.REL, base=folder)
         with mock.patch.object(server, 'PROFILES_BASE_DIR', base):
-            server.erase_browser_data(folder)
+            server.erasing.erase_browser_data(folder)
         self.assertEqual(os.listdir(base), [])
 
 

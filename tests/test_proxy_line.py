@@ -1,4 +1,4 @@
-"""src/data/proxyLine.js: one line with a proxy in it is read however its seller writes it.  The export (server.py) writes lines from which nothing is lost.
+"""src/data/proxyLine.js: one line with a proxy in it is read however its seller writes it.  The export (api.py) writes lines from which nothing is lost.
 Needs `node`; skipped without it.
 Run: python -m unittest tests.test_proxy_line -v"""
 import json
@@ -71,7 +71,7 @@ class ProxyLines(unittest.TestCase):
     def test_what_is_exported_is_read_back_unchanged(self):
         proxies = [dict(zip(('type', 'ip', 'port', 'username', 'password'), found)) for found in READ.values()]
         proxies += [{'type': kind, 'ip': '198.51.100.9', 'port': '1080', 'username': 'b:o@b/ü', 'password': word} for kind, word in (('SOCKS4', "!*'()-_.~"), ('HTTP', 'a b\tc%41#?&=+'), ('SOCKS5', '✓😀:@'))]
-        lines = [server._proxy_line(px) for px in proxies]
+        lines = [server.api._proxy_line(px) for px in proxies]
         for px, line, got in zip(proxies, lines, self.ask(lines)):
             self.assertEqual(got and got[:6], [*px.values(), False], line)
 

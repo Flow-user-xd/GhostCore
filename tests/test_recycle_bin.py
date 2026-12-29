@@ -114,9 +114,9 @@ class DeletingAndBringingBack(WithServer):
     def test_a_profile_from_another_pc_does_not_take_its_place(self):
         """Without a folder the id looks free."""
         self.delete('p-1')
-        with mock.patch.object(server, 'binned_ids', lambda: {'p-1'}), mock.patch.object(server, 'load_profiles', lambda: []):
+        with mock.patch.object(server.erasing, 'binned_ids', lambda: {'p-1'}), mock.patch.object(server, 'load_profiles', lambda: []):
             record = {'id': 'p-1', 'name': 'One'}
-            server._place_for(record)
+            server.moving._place_for(record)
         self.assertNotEqual(record['id'], 'p-1')
         self.assertEqual(record['fingerprintSeed'], 'p-1', 'it keeps its noise')
 
@@ -136,7 +136,7 @@ class DeletingAndBringingBack(WithServer):
     def test_the_password_is_not_in_the_file(self):
         """Sealed like the ones in the list; here, without Windows, that means: whatever protect_all makes of it."""
         self.delete('p-1')
-        with open(server.__file__, encoding='utf-8') as f:
+        with open(server.erasing.__file__, encoding='utf-8') as f:
             self.assertIn('_bin_store.write(secure_store.protect_all(fresh + kept)', f.read())
 
 
@@ -154,7 +154,7 @@ class AfterThirtyDays(unittest.TestCase):
             self.erased.append(path)
         for name, value in {'_bin_entries': lambda: list(self.entries), 'erase_browser_data': erase, 'get_profile_user_data_dir': lambda pid: pid, '_profile_ids': lambda: {'back'},
                             '_change_bin': lambda add=(), drop=(): self.dropped.extend(drop), 'forget_for_good': lambda ids: None}.items():
-            p = mock.patch.object(server, name, value)
+            p = h.patched(**{name: value})
             p.start()
             self.addCleanup(p.stop)
         p = mock.patch.object(server.time, 'time', lambda: self.now)
@@ -162,13 +162,13 @@ class AfterThirtyDays(unittest.TestCase):
         self.addCleanup(p.stop)
 
     def test_only_old_ones_are_erased(self):
-        server.empty_old_bin()
+        server.erasing.empty_old_bin()
         self.assertEqual(self.erased, ['old'])
         self.assertEqual(sorted(self.dropped), ['back', 'empty', 'old'], 'one that is open stays for the next try; one that is in the list again keeps its data')
 
     def test_a_wrong_clock_in_the_past_erases_nothing(self):
         self.now -= 4000 * DAY
-        server.empty_old_bin()
+        server.erasing.empty_old_bin()
         self.assertEqual((self.erased, self.dropped), ([], []))
 
 

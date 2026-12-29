@@ -319,13 +319,8 @@ def analyze(name, prof, ua, spoof, base):
             if not d:
                 continue
             bad = [f'{k}: want {want[k]!r} got {d.get(k)!r}' for k in want if d.get(k) != want[k]]
-            if ctx != 'service' and d.get('tz') is not None and d.get('tz') != get(V, 'time.intlTz'):
+            if d.get('tz') is not None and d.get('tz') != get(V, 'time.intlTz'):
                 bad.append(f"tz: want {get(V, 'time.intlTz')!r} got {d.get('tz')!r}")
-            if ctx == 'service' and bad:
-                # Known limit since fix 19: Chromium answers no DevTools command for a service worker before it runs, so its very first statement
-                # can win the race.  Everything a page asks the worker later is right ("context service agrees with main page" above).
-                print('  NOTE service worker: its first statement ran before the overrides landed', bad)
-                continue
             check(not bad, f'{ctx} worker is configured before its first statement runs', bad)
     for key in ('raceBlankSync', 'raceBlankLater', 'raceOpenSync'):
         r = spoof.get(key)

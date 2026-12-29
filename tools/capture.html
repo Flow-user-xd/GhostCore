@@ -27,7 +27,8 @@ anywhere: the page makes no network requests.</p>
 </div>
 <textarea id="out" readonly placeholder="The capture appears here"></textarea>
 <p class="note">Then, on the machine that runs GhostCore:
-<code>python tools/capture_to_preset.py capture.json</code> prints a ready-to-paste preset and the PCI id to add to <code>gpu_strings.py</code>.
+<code>python tools/capture_to_preset.py capture.json --cpu "Core i7-13700H" --ram 16 --add</code> puts it into the list of machines. A browser cannot tell the name
+of the CPU and the exact memory: both stand in the Task Manager (Ctrl+Shift+Esc, "Performance").
 The capture includes the graphics-card name and your screen size, which identify the machine: share it only if you are fine with that.</p>
 <script>
 (async function () {

@@ -1,6 +1,6 @@
 """The icon beside the clock (Windows).  GhostCore runs without a window of its own; this icon is how the person sees that it runs, and where it ends.
 
-No extra package: the few Windows functions are called through ctypes.  The part that decides what stands in the menu is in server.py ("the icon beside the clock").
+No extra package: the few Windows functions are called through ctypes.  The part that decides what stands in the menu is in tray_icon.py.
 
     icon = Tray('GhostCore', 'favicon.ico', menu=lambda: [Item('Open', do=...), LINE, Item('More', sub=[...])], main=open_dashboard)
     icon.run()                      # shows the icon; returns after stop()

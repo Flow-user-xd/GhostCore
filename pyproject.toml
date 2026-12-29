@@ -1,0 +1,12 @@
+# For the style check only (tests/test_style.py, and the run on GitHub): GhostCore is a program, not a package.
+#   pip install ruff
+#   ruff check .
+[tool.ruff]
+target-version = "py310"
+extend-exclude = ["browser_core*", "_pre_fix_backup", "_retired", "extension_library", "backups"]
+
+[tool.ruff.lint]
+# What is a mistake, or soon becomes one.  How long a line is, or how it is set, is not judged.
+select = ["E9", "F", "E402", "E711", "E712", "E713", "E714", "E721", "W605", "B", "PLE", "PLW0127", "PLW0129", "PLW0711"]
+# B007 a loop variable nobody uses; B008 a call as a default value; B023 a function made in a loop (all of ours are used up in the same round); B904, B905 matters of taste
+ignore = ["B007", "B008", "B023", "B904", "B905"]

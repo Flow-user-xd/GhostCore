@@ -116,7 +116,7 @@ class FakeKey:
 def fake_registry(tree):
     """winreg with this content: {'HKLM': {'SOFTWARE\\...': {'values': {...}, 'keys': [...]}}}"""
     def open_key(root, path, *_access):
-        where, path = (root.tree if isinstance(root, FakeKey) else (root, '')), path
+        where = root.tree if isinstance(root, FakeKey) else (root, '')
         full = (where[0], (where[1] + '\\' if where[1] else '') + path)
         if not any(p == full[1] or p.startswith(full[1] + '\\') for p in tree.get(full[0], {})):
             raise FileNotFoundError(2, 'not there')

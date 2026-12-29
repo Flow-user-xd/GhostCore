@@ -14,13 +14,12 @@ export / clean up menus) and that the branding (logo, GhostCore wordmark, Anti-D
     python tests/dashboard_buttons_check.py [--chromium /path/to/chrome]
 Exit code 0 = everything held.
 """
-import sys, os, json, tempfile, itertools, time
+import argparse, os, sys, tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT); sys.path.insert(0, os.path.join(ROOT, 'tests')); os.chdir(ROOT)
-import profile_editor_check as pec
-from playwright.sync_api import sync_playwright
+import profile_editor_check as pec  # noqa: E402
+from playwright.sync_api import sync_playwright  # noqa: E402
 
-import argparse
 ap = argparse.ArgumentParser()
 ap.add_argument('--chromium', default=os.environ.get('GHOSTCORE_TEST_CHROMIUM', '/opt/pw-browsers/chromium-1243/chrome-linux64/chrome'))
 CHROMIUM = ap.parse_args().chromium

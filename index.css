@@ -400,6 +400,7 @@ kbd { display: inline-block; min-width: 1.7em; padding: 1px 7px; border: 1px sol
 
 .gc-row-note { margin-top: 5px; max-width: 260px; font-size: 0.75rem; line-height: 1.4; color: var(--warning); display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
 .gc-row-note.bad { color: var(--danger); }
+.gc-chip-lock { cursor: help; font-weight: 700; }
 .gc-chip-once { color: var(--danger); background: rgba(var(--red), 0.09); font-weight: 700; cursor: help; }
 .gc-chip-group { display: inline-flex; align-items: center; gap: 4px; max-width: 220px; min-height: 0; border: 0; cursor: pointer; font: inherit; font-size: 0.72rem; font-weight: 700; color: rgb(var(--teal)); background: rgba(var(--teal), 0.1); }
 .gc-chip-group span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

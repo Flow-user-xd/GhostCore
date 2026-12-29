@@ -12,7 +12,6 @@ Starts the real server from a throw-away copy, opens the dashboard and checks, t
 Exit code 0 = everything held.
 """
 import argparse
-import json
 import os
 import shutil
 import sys

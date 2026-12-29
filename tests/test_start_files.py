@@ -10,10 +10,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'tools'))
 import check_requirements  # noqa: E402
+import pin_requirements  # noqa: E402
 
 FILES = ('start.bat', 'switch_engine.bat', 'test_fingerprint.bat', os.path.join('tools', 'find_python.bat'))
 
@@ -75,7 +77,7 @@ class Packages(unittest.TestCase):
             if name == 'gone':
                 raise check_requirements.metadata.PackageNotFoundError(name)
             return '3.0'
-        text = '# a comment\n\ngone>=1\nold>=4   # why\nfine>=3,<4\n'
+        text = '# a comment\n\n#   accepted: gone >=1\n# accepted: old >=4\n# accepted: fine >=3,<4\nfine==3.1 --hash=sha256:00\n'
         with open(os.devnull, 'w') as quiet:
             out, sys.stdout = sys.stdout, quiet
             try:
@@ -83,6 +85,33 @@ class Packages(unittest.TestCase):
             finally:
                 sys.stdout = out
         self.assertEqual(found, ['gone is missing', 'old 3.0 does not fit >=4'])
+        self.assertEqual(len(check_requirements.problems('websockets>=12\n', installed)), 1, 'a file without such a line: not everything is fine then')
+
+    def test_what_pip_installs_is_one_file_for_each_python(self):
+        with open(os.path.join(ROOT, 'requirements.txt'), encoding='utf-8') as f:
+            text = f.read()
+        pins = re.findall(r'^(\S+)==([\d.]+) ; python_version (>=|<) "3.11" \\\n((?:    --hash=sha256:[0-9a-f]{64}(?: \\)?\n)+)', text, re.M)
+        self.assertEqual([(p[0], p[2]) for p in pins], [('websockets', '>='), ('websockets', '<')])
+        self.assertFalse([l for l in text.splitlines() if l and not l.startswith(('#', 'websockets==', '    --hash='))], 'one line without a hash, and pip refuses the whole file')
+        for name, version, _, hashes in pins:
+            self.assertTrue(check_requirements.fits(version, dict(check_requirements.accepted(text))[name]), version)
+            self.assertGreaterEqual(hashes.count('sha256'), 4)
+
+    def test_writing_it_for_another_version(self):
+        names = ['cp310-cp310-win_amd64', 'cp311-cp311-win_amd64', 'cp314-cp314-win32', 'cp314-cp314t-win_amd64', 'cp311-cp311-macosx_11_0_arm64', 'cp312-cp312-manylinux1_x86_64.manylinux_2_28_x86_64', 'py3-none-any',
+                 'cp312-cp312-musllinux_1_2_x86_64']
+        files = [{'filename': f'websockets-17.9-{n}.whl', 'digests': {'sha256': f'{i:064x}'}} for i, n in enumerate(names)] + [{'filename': 'websockets-17.9.tar.gz', 'digests': {'sha256': 'f' * 64}}]
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(pin_requirements, 'FILE', os.path.join(folder, 'requirements.txt')), mock.patch('builtins.print'):
+            pin_requirements.main(['17.9'], lambda version: files)
+            with open(pin_requirements.FILE, encoding='utf-8') as f:
+                newer, older = f.read().split('websockets==')[1:]
+            self.assertEqual([int(h, 16) for h in re.findall(r'sha256:(\w+)', newer)], [1, 5, 2, 3, 6])
+            self.assertEqual([int(h, 16) for h in re.findall(r'sha256:(\w+)', older)], [0, 6])
+            for wrong in ([], ['newest'], ['1.0', '2.0', '3.0']):
+                with self.assertRaises(SystemExit):
+                    pin_requirements.main(wrong, lambda version: files)
+            with self.assertRaises(SystemExit):
+                pin_requirements.main(['17.9'], lambda version: files[4:])
 
     def test_this_installation_fits_its_own_file(self):
         run = subprocess.run([sys.executable, os.path.join(ROOT, 'tools', 'check_requirements.py')], capture_output=True, text=True)
@@ -120,7 +149,7 @@ class ReallyRun(unittest.TestCase):
         self.assertIn('check: the browser engine is missing', text)
         self.assertNotEqual(code, 0)
         with open(os.path.join(self.dir, 'requirements.txt'), 'a') as f:
-            f.write('a-package-that-does-not-exist>=1\n')
+            f.write('# accepted: a-package-that-does-not-exist >=1\n')
         code, text = self.check()
         self.assertIn('check: a package is missing', text)
         self.assertNotEqual(code, 0)

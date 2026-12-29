@@ -114,6 +114,44 @@ def _exclusive_listener(host, port, backlog, family):
         raise
 
 
+class RequestBody:
+    """Where the body of one plain request ends: what comes after it on the same connection is the next request."""
+
+    def __init__(self, head):
+        fields = {name.strip().lower(): value.strip().lower() for name, _, value in (line.partition(b":") for line in head.split(b"\r\n")[1:])}
+        self.endless = b"upgrade" in fields                      # something else than HTTP follows
+        self.chunked = fields.get(b"transfer-encoding", b"").endswith(b"chunked")
+        length = fields.get(b"content-length", b"")
+        self.left = int(length) if length.isdigit() and not self.chunked else 0
+        self.line, self.last, self.done = b"", False, False      # of a chunked body: the unfinished line, whether the last chunk was there, whether everything was
+
+    def take(self, data):
+        """(what still belongs to it, the rest)"""
+        if self.endless:
+            return data, b""
+        if not self.chunked:
+            n = min(self.left, len(data))
+            self.left -= n
+            return data[:n], data[n:]
+        at = 0
+        while at < len(data) and not self.done:
+            if self.left:                                        # inside a chunk, or the line end after it
+                n = min(self.left, len(data) - at)
+                self.left -= n
+                at += n
+                continue
+            end = data.find(b"\n", at) + 1 or len(data)
+            self.line, at = self.line + data[at:end], end
+            if self.line.endswith(b"\n"):
+                line, self.line = self.line.strip(), b""
+                if self.last:
+                    self.done = not line
+                else:
+                    size = int(line.split(b";")[0], 16)
+                    self.left, self.last = (size + 2, False) if size else (0, True)
+        return data[:at], data[at:]
+
+
 class ProxyBridge:
     """
     Local HTTP CONNECT proxy that authenticates with a remote
@@ -355,104 +393,80 @@ class ProxyBridge:
     # ── Client Handler ───────────────────────────────────────────
 
     def _handle_client(self, client):
-        """
-        Chrome sends an HTTP request to us.  Two cases:
-          • CONNECT host:port  →  HTTPS tunnel
-          • GET http://...     →  Plain HTTP request forwarding
-        """
+        """One connection of the browser to us.  CONNECT host:port asks for a tunnel (everything encrypted).  A page without https comes as "GET http://host/path", and the
+        browser sends one request after the other on the same connection, as it would to the website itself.  Each of them is looked at and rewritten, and the connection behind the
+        proxy stays open with it: so a website sees the connections and the header lines of a Chrome that talks to it directly."""
+        raw, remote, leads_to = b"", None, None
         try:
-            client.settimeout(15)                      # a silent local client must not hold a thread forever
-            raw = b""
-            while b"\r\n\r\n" not in raw:
-                chunk = client.recv(4096)
-                if not chunk:
-                    client.close()
+            while True:
+                client.settimeout(15)                      # a silent local client must not hold a thread forever
+                while b"\r\n\r\n" not in raw:
+                    chunk = client.recv(4096)
+                    if not chunk or len(raw) + len(chunk) > 65536:
+                        return
+                    raw += chunk
+
+                raw, presented = self._take_proxy_authorization(raw)
+                if self._is_origin_form(raw):
+                    self._handle_direct_request(client, raw)
                     return
-                raw += chunk
-                if len(raw) > 65536:
-                    client.close()
+                if self.auth_token and not self._credentials_ok(presented):
+                    self._wait_for_extension()
+                    self.stats["challenged"] += 1
+                    self._note_host(raw, 0)
+                    client.sendall(b"HTTP/1.1 407 Proxy Authentication Required\r\n"
+                                   b"Proxy-Authenticate: Basic realm=\"GhostCore\"\r\n"
+                                   b"Content-Length: 0\r\nConnection: close\r\n\r\n")
                     return
+                if self.auth_token:
+                    self.stats["authenticated"] += 1
+                    self._note_host(raw, 1)
+                client.settimeout(None)
 
-            raw, presented = self._take_proxy_authorization(raw)
-            body_start = raw.partition(b"\r\n\r\n")[2]
-            if self._is_origin_form(raw):
-                self._handle_direct_request(client, raw)
-                return
-            if self.auth_token and not self._credentials_ok(presented):
-                self._wait_for_extension()
-                self.stats["challenged"] += 1
-                self._note_host(raw, 0)
-                client.sendall(b"HTTP/1.1 407 Proxy Authentication Required\r\n"
-                               b"Proxy-Authenticate: Basic realm=\"GhostCore\"\r\n"
-                               b"Content-Length: 0\r\nConnection: close\r\n\r\n")
-                client.close()
-                return
-            if self.auth_token:
-                self.stats["authenticated"] += 1
-                self._note_host(raw, 1)
-            client.settimeout(None)
-
-            first_line = raw.split(b"\r\n")[0].decode("utf-8", errors="replace")
-            parts = first_line.split(" ")
-            method = parts[0].upper()
-
-            if self.refuse_local:
-                wanted = (self._parse_host_port(parts[1], 443) if method == "CONNECT" else self._parse_url(parts[1]))[0]
-                if is_local_address(wanted):
-                    self._refuse(client, raw, method, wanted)
+                head, _, rest = raw.partition(b"\r\n\r\n")
+                parts = head.split(b"\r\n", 1)[0].decode("latin-1").split(" ")
+                method, url = parts[0].upper(), parts[1] if len(parts) > 1 else "/"
+                tunnel = method == "CONNECT"
+                host, port, path = (*self._parse_host_port(url, 443), "") if tunnel else self._parse_url(url)
+                if self.refuse_local and is_local_address(host):
+                    self._refuse(client, raw, method, host)
                     return
 
-            if method == "CONNECT":
-                # HTTPS tunnel:  CONNECT host:port HTTP/1.1
-                target = parts[1]
-                host, port = self._parse_host_port(target, 443)
-                remote = self._connect_through_remote(host, port)
-                if remote is None:
-                    client.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
-                    client.close()
-                    return
-                client.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
-                remote, early = remote                                    # what the other side already said together with the proxy's answer
-                self._relay(client, remote, to_client=early, to_remote=body_start)
-            else:
-                # Plain HTTP request  (GET http://host/path HTTP/1.1)
-                # The bridge relays raw bytes, so one client connection can carry only ONE request: a second request
-                # on the same connection would go to the first request's server (SOCKS) or lack the upstream login
-                # (HTTP).  Ask for a fresh connection every time.
-                raw = self._force_close(raw)
-                if "SOCKS" in self.remote_type:
-                    # SOCKS5: full handshake (greeting, login, CONNECT) to the destination, then send the request
-                    url = parts[1] if len(parts) > 1 else "/"
-                    host, port, path = self._parse_url(url)
-                    remote = self._connect_through_remote(host, port)
+                to_website = tunnel or "SOCKS" in self.remote_type              # else the proxy itself gets the request, with the whole address in it
+                again, wanted = remote is not None, (host, port) if to_website else None
+                if again and (tunnel or leads_to != wanted):                    # (Chrome keeps a connection for one website, other programs may not)
+                    remote.close()
+                    again = False
+                if not again:
+                    remote = self._connect_through_remote(host, port) if to_website else self._connect_raw_remote()
                     if remote is None:
                         client.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
-                        client.close()
                         return
-                    remote = remote[0]
-                    # Rewrite the request line to use path-only
-                    new_first = f"{method} {path} HTTP/1.1\r\n".encode("utf-8")
-                    rest = raw.split(b"\r\n", 1)[1]
-                    self._say(remote, new_first + rest)
-                else:
-                    # HTTP proxy: forward the full request with the upstream login added
-                    remote = self._connect_raw_remote()
-                    if remote is None:
-                        client.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
-                        client.close()
-                        return
-                    if self.has_login:
-                        raw = self._inject_proxy_auth(raw)
-                    self._say(remote, raw)
-
-                self._relay(client, remote)
-
+                    remote, early = remote if to_website else (remote, b"")      # what the other side already said together with the proxy's answer
+                    leads_to = wanted
+                if tunnel:
+                    client.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    self._relay(client, remote, to_client=early, to_remote=rest)
+                    return
+                body = RequestBody(head)
+                rest, following = body.take(rest)
+                try:
+                    self._say(remote, self._request_head(head, method, path) + rest)
+                except OSError:
+                    if again:
+                        return                   # the website has closed the connection in the meantime: the browser sees that and sends the request once more, on a new one
+                    raise
+                raw = following or self._relay(client, remote, body=body)
+                if raw is None:
+                    return
         except Exception as e:
             print(f"[ProxyBridge] Client handler error: {e}")
-            try:
-                client.close()
-            except Exception:
-                pass
+        finally:
+            for s in (client, remote):
+                try:
+                    s.close()
+                except Exception:
+                    pass
 
     def _refuse(self, client, raw, method, host):
         """An address of this PC or network (see refuse_local).  A script gets what it would get from a closed port, nothing it could tell apart from that; a person who typed
@@ -465,7 +479,6 @@ class ProxyBridge:
                            b"Content-Length: " + str(len(page)).encode() + b"\r\n\r\n" + page)
         elif method == "CONNECT":
             client.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
-        client.close()
 
     # ── Remote Connection ────────────────────────────────────────
 
@@ -690,10 +703,11 @@ class ProxyBridge:
     HALF_CLOSED_WAIT = 20.0        # seconds without a byte after one side has finished sending
     RELAY_BUFFER = 512 * 1024      # per direction; a slow side only stops the side that fills it
 
-    def _relay(self, client, remote, to_client=b"", to_remote=b""):
-        """Copy both directions until both sides are done.  Each direction has its own buffer, so a slow upload does not hold up the
-        download on the same connection, and a side that has finished sending can still receive the rest."""
-        peer = {client: remote, remote: client}
+    def _relay(self, client, remote, to_client=b"", to_remote=b"", body=None):
+        """Copy both directions until both sides are done, and close them.  Each direction has its own buffer, so a slow upload does not hold up the
+        download on the same connection, and a side that has finished sending can still receive the rest.
+        `body`: the RequestBody the client is sending.  What comes after it is the client's next request: its beginning is returned, and both sides stay open."""
+        peer, following = {client: remote, remote: client}, None
         out = {client: bytearray(to_client), remote: bytearray(to_remote)}       # waiting to be written TO that socket
         finished, shut, watched = set(), set(), {}
         down = up = 0                          # counted here, told in larger pieces: a video stream passes this loop thousands of times
@@ -736,7 +750,7 @@ class ProxyBridge:
                     return
                 if finished and time.time() - last > self.HALF_CLOSED_WAIT:
                     return
-                for key, mask in sel.select(1.0 if finished else 5.0):
+                for key, mask in sel.select(1.0 if finished or down or up else 5.0):          # (what was not counted yet: soon, also while the connection rests)
                     s = key.fileobj
                     if mask & selectors.EVENT_WRITE and out[s]:
                         try:
@@ -754,6 +768,18 @@ class ProxyBridge:
                                 if not data:
                                     finished.add(s)
                                     break
+                                if s is client and body is not None:
+                                    data, rest = body.take(data)
+                                    if rest:
+                                        if remote in finished:
+                                            return None                      # too late: the website has closed it, and the browser asks again on a new connection
+                                        for side in (client, remote):
+                                            side.settimeout(30)
+                                        remote.sendall(bytes(out[remote]) + data)
+                                        client.sendall(out[client])
+                                        up += len(out[remote]) + len(data)
+                                        following = rest
+                                        return following
                                 out[peer[s]] += data
                                 if s is remote:
                                     down += len(data)
@@ -768,11 +794,12 @@ class ProxyBridge:
             if down or up:
                 self._tally(down, up)
             sel.close()
-            for s in (client, remote):
+            for s in (client, remote) if following is None else ():
                 try:
                     s.close()
                 except OSError:
                     pass
+        return following
 
     # ── Extension check-in (see READY_PATH) ──────────────────────
 
@@ -893,16 +920,18 @@ class ProxyBridge:
                 "traffic": list(self.traffic),
                 "hostsNeverAnswered": never}
 
-    @staticmethod
-    def _force_close(raw):
-        """Replace Connection / Proxy-Connection headers with 'Connection: close' (unless this is an Upgrade request)."""
-        head, sep, tail = raw.partition(b"\r\n\r\n")
+    def _request_head(self, head, method, path):
+        """The first lines of a plain request, as the other side has to get them.  A website behind a SOCKS proxy: only the path, and "Connection" where a browser that is told to
+        use a proxy writes "Proxy-Connection", in the same place.  An HTTP proxy: as the browser wrote it, with the proxy's login."""
         lines = head.split(b"\r\n")
-        if any(l.lower().startswith(b"upgrade:") for l in lines[1:]):
-            return raw
-        kept = [lines[0]] + [l for l in lines[1:] if not l.lower().startswith((b"connection:", b"proxy-connection:"))]
-        kept.append(b"Connection: close")
-        return b"\r\n".join(kept) + sep + tail
+        if "SOCKS" in self.remote_type:
+            lines[0] = f"{method} {path} HTTP/1.1".encode("latin-1")
+            own = any(line.lower().startswith(b"connection:") for line in lines)
+            lines = [line[6:] if line.lower().startswith(b"proxy-connection:") else line for line in lines if not (own and line.lower().startswith(b"proxy-connection:"))]
+        elif self.has_login:
+            at = next((i for i, line in enumerate(lines) if line.lower().startswith(b"proxy-connection:")), len(lines) - 1)
+            lines.insert(at + 1, b"Proxy-Authorization: Basic " + base64.b64encode(f"{self.username}:{self.password}".encode("utf-8")))
+        return b"\r\n".join(lines) + b"\r\n\r\n"
 
     @staticmethod
     def _take_proxy_authorization(raw):
@@ -930,14 +959,6 @@ class ProxyBridge:
             return False
         expected = b"ghostcore:" + self.auth_token.encode("utf-8")
         return hmac.compare_digest(supplied, expected)
-
-    def _inject_proxy_auth(self, raw_request):
-        """Inject Proxy-Authorization header into raw HTTP request."""
-        creds = base64.b64encode(f"{self.username}:{self.password}".encode("utf-8")).decode("utf-8")
-        header = f"Proxy-Authorization: Basic {creds}\r\n".encode("utf-8")
-        # Insert before the final \r\n\r\n
-        parts = raw_request.split(b"\r\n\r\n", 1)
-        return parts[0] + b"\r\n" + header + b"\r\n" + (parts[1] if len(parts) > 1 else b"")
 
     @staticmethod
     def _parse_host_port(target, default_port=443):

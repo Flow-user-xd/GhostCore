@@ -26,6 +26,7 @@ The profile's claimed 8 threads / 16 GB are capped by the PC (a 4-thread PC give
 `python tests\mismatch_probe\run_probe.py --beyond` runs the profile with the "allow choices this PC cannot really have" switch (24 threads, 32 GB) and
 reports what a website could catch: the claim must be the same in every context, the `Sec-CH-Device-Memory` header (real RAM) then differs from
 `navigator.deviceMemory` and parallel workers run fewer at a time than the claimed threads; both are INFO lines, everything else must still PASS.
+`python tests\mismatch_probe\run_probe.py --no-noise` runs a profile with "This PC's own, without noise": canvas, WebGL and sound then have to be exactly those of the untouched browser.
 Every run also prints a parallel-worker measurement (`parallel workers`, INFO) next to the claimed thread count.
 
 Service worker timing (fix 19): the page registers `/sw.js` and times register -> active -> first answer (`serviceStart` in the report). A profile's service worker must answer a

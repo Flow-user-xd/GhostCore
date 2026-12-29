@@ -68,7 +68,7 @@
       try { const oc = new OffscreenCanvas(200, 120), ox = oc.getContext('2d'); const g2 = ox.createLinearGradient(0, 0, 200, 0); g2.addColorStop(0, '#f60'); g2.addColorStop(1, '#09f'); ox.fillStyle = g2; ox.fillRect(0, 0, 200, 120); ox.font = '18px Arial'; ox.fillStyle = '#222'; ox.fillText('Cwm fjordbank glyphs vext quiz', 8, 40);
         r.canvasHash = Array.from(ox.getImageData(0, 0, 200, 120).data.slice(0, 4000)).reduce((a, b) => (a * 31 + b) >>> 0, 7);
         ox.font = '16px Arial'; r.mtWidth = ox.measureText('Cwm fjordbank glyphs vext quiz').width; r.mtOwnWidth = !!Object.getOwnPropertyDescriptor(ox.measureText('x'), 'width'); } catch (e) { r.canvasHash = 'ERR:' + e.message; }
-      try { const g = typeof navigator.gpu !== 'undefined'; r.hasGpu = g; if (g) { const a = self.__a = null; } } catch (e) {}
+      try { const g = typeof navigator.gpu !== 'undefined'; r.hasGpu = g; } catch (e) {}
       try { const c = new OffscreenCanvas(16, 16), gl = c.getContext('webgl'); const e = gl.getExtension('WEBGL_debug_renderer_info');
         r.glVendor = gl.getParameter(e.UNMASKED_VENDOR_WEBGL); r.glRenderer = gl.getParameter(e.UNMASKED_RENDERER_WEBGL);
         r.glMaxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE); r.glExt = (gl.getSupportedExtensions() || []).length; } catch (e) { r.gl = 'ERR:' + e.message; }
@@ -195,7 +195,7 @@
     h264: T(() => v.canPlayType('video/mp4; codecs="avc1.42E01E"')), aac: T(() => au.canPlayType('audio/mp4; codecs="mp4a.40.2"')), mp3: T(() => au.canPlayType('audio/mpeg')),
     vp9: T(() => v.canPlayType('video/webm; codecs="vp9"')), av1: T(() => v.canPlayType('video/mp4; codecs="av01.0.05M.08"')), hevc: T(() => v.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"')),
     msH264: T(() => MediaSource.isTypeSupported('video/mp4; codecs="avc1.42E01E"')),
-    widevine: await TA(async () => { try { const a = await navigator.requestMediaKeySystemAccess('com.widevine.alpha', [{ initDataTypes: ['cenc'], videoCapabilities: [{ contentType: 'video/mp4; codecs="avc1.42E01E"' }] }]); return 'yes'; } catch (e) { return 'no:' + (e.name || e.message); } }),
+    widevine: await TA(async () => { try { await navigator.requestMediaKeySystemAccess('com.widevine.alpha', [{ initDataTypes: ['cenc'], videoCapabilities: [{ contentType: 'video/mp4; codecs="avc1.42E01E"' }] }]); return 'yes'; } catch (e) { return 'no:' + (e.name || e.message); } }),
     mediaDevices: await TA(async () => { const d = await navigator.mediaDevices.enumerateDevices(); return d.map(x => x.kind).join(','); }),
   };
 
@@ -235,7 +235,7 @@
     // tiny read vs big read of the same pixels
     const big = x1.getImageData(0, 0, 200, 120).data; let d1 = 0, n1 = 0; for (let y = 0; y < 120; y += 3) for (let xx = 0; xx < 200; xx += 3) { const p = x1.getImageData(xx, y, 1, 1).data, b = (y * 200 + xx) * 4; n1++; if (p[0] !== big[b] || p[1] !== big[b + 1] || p[2] !== big[b + 2]) d1++; } ev.tinyVsBigDiff = d1; ev.tinyVsBigTotal = n1;
     const c3 = mk(200, 120); const x3 = scene(c3); const tmp = mk(10, 10); tmp.getContext('2d').drawImage(c3, 0, 0, 10, 10); ev.afterDrawImageHash = hash(x3.getImageData(0, 0, 200, 120).data); ev.drawImageTaintEqualsDetached = (ev.afterDrawImageHash === ev.detachedHash);
-    const c4 = mk(200, 120); const x4 = scene(c4); ev.firstReadVsDataUrlStable = (c4.toDataURL() === c4.toDataURL()); }
+    const c4 = mk(200, 120); scene(c4); const once = c4.toDataURL(); ev.firstReadVsDataUrlStable = once === c4.toDataURL(); }
   out.evasion = ev;
   // ---------- what a page knows must stay exact, a copy shows the same picture, colours are rounded the way this machine does it (a small and a large canvas: Chrome may draw them with different renderers) ----------
   at('canvas, pixel by pixel');
@@ -286,7 +286,7 @@
   out.nativeText = T(() => {
     const get = (P, k) => Object.getOwnPropertyDescriptor(P, k).get, msg = f => { try { f(); return ''; } catch (e) { return e.message; } };
     const fns = { getImageData: CanvasRenderingContext2D.prototype.getImageData, toDataURL: HTMLCanvasElement.prototype.toDataURL, fillText: CanvasRenderingContext2D.prototype.fillText, getParameter: WebGLRenderingContext.prototype.getParameter, getChannelData: AudioBuffer.prototype.getChannelData, width: get(Screen.prototype, 'width'), deviceMemory: get(Navigator.prototype, 'deviceMemory'), level: get(BatteryManager.prototype, 'level'), contentWindow: get(HTMLIFrameElement.prototype, 'contentWindow'), toString: Function.prototype.toString };
-    const r = {}; for (const k in fns) r[k] = [Function.prototype.toString.call(fns[k]), msg(() => Reflect.construct(String, [], fns[k])), msg(() => { class X extends fns[k] {} }), msg(() => structuredClone(fns[k]))].join(' | '); return r;
+    const r = {}; for (const k in fns) r[k] = [Function.prototype.toString.call(fns[k]), msg(() => Reflect.construct(String, [], fns[k])), msg(() => { (class extends fns[k] {}); }), msg(() => structuredClone(fns[k]))].join(' | '); return r;
   });
   out.madeUp = await TA(async () => { const r = {}; const f = document.createElement('iframe'); f.style.display = 'none'; document.body.appendChild(f); r.hiddenFrame = T(() => [f.contentWindow.innerWidth, f.contentWindow.innerHeight].join('x')); f.remove();
     r.connection = navigator.connection ? Object.getOwnPropertyNames(navigator.connection).length : 'none'; r.keyboard = navigator.keyboard ? await navigator.keyboard.getLayoutMap().then(m => Object.prototype.toString.call(m), e => e.name) : 'none';
@@ -345,6 +345,24 @@
     const m = c3.getContext('2d'); m.font = '16px Arial'; r.mtWidth = m.measureText('Cwm fjordbank glyphs vext quiz').width; r.mtOwnWidth = !!Object.getOwnPropertyDescriptor(m.measureText('x'), 'width');
     r.mtBoxMinusWidth = (() => { const t = m.measureText('Cwm fjordbank glyphs vext quiz'); return +(t.actualBoundingBoxRight + t.actualBoundingBoxLeft - t.width).toFixed(4); })();
     return r;
+  });
+
+  // ---------- a picture the graphics card calculates (slow and quick ramps), read into an array, into a buffer of the card (WebGL 2), and through toDataURL ----------
+  out.glPicture = await TA(async () => {
+    const c = document.createElement('canvas'), W = c.width = 96, H = c.height = 64, gl = c.getContext('webgl2', { preserveDrawingBuffer: true, antialias: false }), r = {};
+    if (!gl) return null;
+    const shader = (t, s) => { const x = gl.createShader(t); gl.shaderSource(x, s); gl.compileShader(x); return x; }, p = gl.createProgram(), P = gl.PIXEL_PACK_BUFFER;
+    gl.attachShader(p, shader(gl.VERTEX_SHADER, 'attribute vec2 a; varying vec2 v; void main() { v = a; gl_Position = vec4(a, 0., 1.); }'));
+    gl.attachShader(p, shader(gl.FRAGMENT_SHADER, 'precision highp float; varying vec2 v; void main() { gl_FragColor = vec4(sin(v.x * 3.1) * .5 + .5, v.y * .5 + .5, cos(v.x * v.y * 7.) * .5 + .5, 1.); }'));
+    gl.linkProgram(p); gl.useProgram(p); gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0); gl.drawArrays(gl.TRIANGLES, 0, 3);
+    const array = (x, y, w, h) => { const d = new Uint8Array(w * h * 4); gl.readPixels(x, y, w, h, gl.RGBA, gl.UNSIGNED_BYTE, d); return d; };
+    const buffer = (x, y, w, h) => { const d = new Uint8Array(w * h * 4); gl.bindBuffer(P, gl.createBuffer()); gl.bufferData(P, d.length, gl.STREAM_READ); gl.readPixels(x, y, w, h, gl.RGBA, gl.UNSIGNED_BYTE, 0); gl.getBufferSubData(P, 0, d); gl.bindBuffer(P, null); return d; };
+    const differ = (a, b) => { let n = 0; for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) n++; return n; }, whole = array(0, 0, W, H);
+    r.buffer = [differ(whole, buffer(0, 0, W, H)), differ(array(9, 5, 40, 30), buffer(9, 5, 40, 30))];
+    const c2 = document.createElement('canvas'); c2.width = W; c2.height = H; const x2 = c2.getContext('2d', { willReadFrequently: true }); x2.drawImage(await loaded(c.toDataURL()), 0, 0); const url = x2.getImageData(0, 0, W, H).data;
+    r.fromUrl = 0; for (let y = 0; y < H; y++) for (let i = 0; i < W * 4; i++) if (whole[(H - 1 - y) * W * 4 + i] !== url[y * W * 4 + i]) r.fromUrl++;
+    r.strange = gl.getError(); r.hash = hash(whole); return r;
   });
 
   // How many threads can this browser really run at once?  This is what a website measures with parallel workers and compares with

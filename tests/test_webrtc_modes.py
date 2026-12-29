@@ -176,12 +176,13 @@ class ConfigAndLauncherFile(unittest.TestCase):
         self.assertEqual(self._config_webrtc('nonsense'), 'Engine')
 
     def test_the_server_writes_the_same_switch_into_the_launcher_file(self):
-        src = _read('server.py')
+        src = _read('launcher_bat.py')
         self.assertIn('profile_rules.webrtc_args(px_webrtc, bool(has_proxy))', src)
         self.assertIn("px_webrtc = profile_rules.webrtc_mode(px_cfg.get('webrtc'))", src)
-        self.assertIn("webrtc_mode = profile_rules.webrtc_mode(proxy.get('webrtc'))", src)
-        self.assertNotIn(OLD_SWITCH, src)
-        self.assertNotIn("'Proxy IP'", src)
+        self.assertIn("webrtc_mode = profile_rules.webrtc_mode(proxy.get('webrtc'))", _read('server.py'))
+        for name in ('server.py', 'launcher_bat.py', 'api.py', 'api_input.py'):
+            self.assertNotIn(OLD_SWITCH, _read(name))
+            self.assertNotIn("'Proxy IP'", _read(name))
 
     def test_the_dashboard_builds_no_command_of_its_own_and_has_no_old_switch_or_label(self):
         """The text in the command line window comes from the server, the same place that makes the .bat file (tests below)."""
@@ -196,7 +197,7 @@ class ConfigAndLauncherFile(unittest.TestCase):
             self.assertIn(value, src)
 
     def test_no_file_still_passes_the_old_switch(self):
-        for name in ('stealth_engine.py', 'server.py', 'app.js', 'profile_rules.py', os.path.join('src', 'data', 'profileRules.js')):
+        for name in ('stealth_engine.py', 'server.py', 'launcher_bat.py', 'api.py', 'app.js', 'profile_rules.py', os.path.join('src', 'data', 'profileRules.js')):
             for line in _read(name).splitlines():
                 if OLD_SWITCH in line:
                     self.assertTrue(line.lstrip().startswith(('#', '//', '"""')) or 'until fix 14' in line or 'old switch' in line, '%s: %s' % (name, line.strip()[:120]))

@@ -30,6 +30,7 @@ import os
 import socket
 import threading
 import time
+from urllib.parse import urlsplit
 
 import cdp_client
 from cdp_pipe import PipeLine
@@ -46,6 +47,18 @@ AUTO_ATTACH = {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": Tr
 # between the two, which the first page wins on a slow PC: it then had this PC's voices alone for as long as it was open.  So it waits until the worker says that the browser
 # has them (background.js), usually less than a tenth of a second, and no longer than this (the bridge waits as long for the extension's login).
 VOICES_SECONDS = 10.0
+
+# How long no page of its website has been open before a service worker is let go (see _let_workers_sleep), and how often that is looked at.
+ALONE_SECONDS, LOOK_SECONDS = 20.0, 5.0
+
+
+def _site(url):
+    """The website of an address, roughly: the last two parts of the name.  (Frames of another part of the same website are not reported as targets of their own.)"""
+    try:
+        host = (urlsplit(url or "").hostname or "").rstrip(".")
+    except ValueError:
+        return ""
+    return host if ":" in host or host.replace(".", "").isdigit() else ".".join(host.split(".")[-2:])
 
 
 class WrongBrowser(Exception):
@@ -133,6 +146,8 @@ class CdpSupervisor:
         self._config_done = {}           # targetId -> Event set once its overrides are applied
         self._live = {}                  # targetId -> sessionId of the session that configured it (only while alive)
         self._sessions = {}              # sessionId -> (targetId, type) for every attached session
+        self._parents = {}               # sessionId -> the session it was attached from (None: the browser itself)
+        self._urls = {}                  # targetId -> its address now
         self.trace = [] if os.environ.get("GHOSTCORE_CDP_TRACE") else None
         self.state, self.reason = "connecting", ""          # connecting -> active -> ended; or failed (with a reason for the person)
         self._ws_path = None                                 # the browser's own id, known after the first connection
@@ -300,12 +315,10 @@ class CdpSupervisor:
         self._ws = ws
         self._pending = {}
         self._handled = set()
-        self._live.clear()
-        self._sessions.clear()
-        self._config_done.clear()
-        self._origins.clear()
+        for known in (self._live, self._sessions, self._config_done, self._origins, self._parents, self._urls):
+            known.clear()
         self._voices = asyncio.Event()
-        reader = asyncio.ensure_future(self._reader(ws))
+        reader, sleep = asyncio.ensure_future(self._reader(ws)), self._spawn(self._let_workers_sleep())
         try:
             if not await self._is_my_browser():
                 raise WrongBrowser()
@@ -322,6 +335,7 @@ class CdpSupervisor:
             await reader
         finally:
             reader.cancel()
+            sleep.cancel()
             for fut in self._pending.values():
                 if not fut.done():
                     fut.cancel()
@@ -405,9 +419,17 @@ class CdpSupervisor:
             elif msg.get("method") == "Fetch.requestPaused":
                 self._spawn(self._on_request_paused(msg.get("sessionId"), msg.get("params") or {}))
             elif msg.get("method") == "Target.attachedToTarget":
+                self._parents[msg["params"]["sessionId"]] = msg.get("sessionId")
                 self._spawn(self._on_attached(msg["params"]))
+            elif msg.get("method") == "Target.targetInfoChanged":
+                info = msg["params"]["targetInfo"]
+                self._urls[info["targetId"]] = info.get("url")
+            elif msg.get("method") == "Target.targetDestroyed":
+                self._urls.pop(msg["params"].get("targetId"), None)
             elif msg.get("method") == "Target.detachedFromTarget":
                 self._spawn(self._on_detached(msg["params"]))
+            elif msg.get("method") == "Inspector.targetReloadedAfterCrash":
+                self._spawn(self._on_started_again(msg.get("sessionId")))
             elif msg.get("method") == "Target.targetCreated":
                 info = msg["params"].get("targetInfo", {})
                 if info.get("type") == "page" and not info.get("attached"):
@@ -446,23 +468,19 @@ class CdpSupervisor:
         if self.trace is not None:
             self.trace.append((ttype, (info.get("url") or "")[-30:], bool(waiting), tid in self._live, (tid or "")[:8], sid[:8]))
         self._sessions[sid] = (tid, ttype)
-        # Fix 19: Chromium 158 HOLDS a service worker at start (waitingForDebugger is true) and, unlike a dedicated or shared worker, a held
-        # service worker answers no command at all until it is resumed: it has no JavaScript context yet.  Configuring first and resuming
-        # afterwards therefore stalled for the full wait below (about 8 s: the second session's timeout) and the worker started 8 s late;
-        # a page that asks a service worker something (the official CreepJS gives up after 4 s) saw a Chrome whose service worker does not answer.
-        # So a held service worker is resumed at once and configured right after (the same burst as before, shim first).
+        self._urls.setdefault(tid, info.get("url"))
+        # A held service worker carries out what it is sent, in that order, but its answers only come once it runs.  Waiting for an answer before the go-ahead made it start 8 s
+        # late (fix 19: a page that asks a service worker something, as CreepJS does, saw a Chrome whose service worker does not answer).  Letting it go first made the script of an
+        # installed one, which comes from the disk, quicker than its settings: its first lines read this PC's own values (round 6).  So: settings, go-ahead, and only then the answers.
         held_service_worker = bool(waiting) and ttype == "service_worker"
         if tid and tid in self._live:
             # A second session on a target we already configure: wait until that is finished, then just let it run
             # (resuming earlier would start the page / worker before the overrides are in place).
-            if held_service_worker:
-                await self._try(sid, "Runtime.runIfWaitingForDebugger")      # (a held service worker cannot be configured before it runs, see above)
-                waiting = False
             done = self._config_done.get(tid)
             if done is not None:
                 try:
                     # (a page that waits for every session's go-ahead may not have answered the first one yet, see _configure_page: do not make it wait for that)
-                    await asyncio.wait_for(done.wait(), 8 if is_worker else 1)
+                    await asyncio.wait_for(done.wait(), 2 if held_service_worker else 8 if is_worker else 1)
                 except Exception:
                     pass
             if waiting:
@@ -474,9 +492,6 @@ class CdpSupervisor:
             self._live[tid] = sid
             self._config_done[tid] = asyncio.Event()
         try:
-            if held_service_worker:
-                await self._try(sid, "Runtime.runIfWaitingForDebugger")
-                waiting = False
             if ttype == "service_worker" and self.s.get("extension_worker") and (info.get("url") or "").startswith("chrome-extension://") and info["url"].endswith("/" + self.s["extension_worker"]):
                 self._spawn(self._wait_for_voices(sid))
             if ttype in ("page", "iframe"):
@@ -488,7 +503,8 @@ class CdpSupervisor:
                 # so they skip this round trip and get configured immediately.
                 await self._try(sid, "Target.setAutoAttach", AUTO_ATTACH)
             if is_worker:
-                await self._worker_overrides(sid)
+                waiting = waiting and not held_service_worker
+                await self._worker_overrides(sid, held_service_worker)
                 self.stats["workers"] += 1
         finally:
             if waiting:
@@ -588,6 +604,7 @@ class CdpSupervisor:
 
     async def _on_detached(self, p):
         sid = p.get("sessionId")
+        self._parents.pop(sid, None)
         tid, ttype = self._sessions.pop(sid, (p.get("targetId"), None))
         if self.trace is not None:
             self.trace.append(("DETACH", ttype, (tid or "")[:8], sid[:8] if sid else None))
@@ -597,18 +614,50 @@ class CdpSupervisor:
             self._origins.pop(tid, None)
         self._types.pop(sid, None)
         # Chromium keeps timezone / locale overrides per renderer process and drops them when the session that
-        # owns them goes away (for example when the first tab is closed). Re-assert them on every live page.
+        # owns them goes away (for example when the first tab is closed). Re-assert them on every live page, and in the workers that outlive a page:
+        # at once, and again when it is quiet (the first time may have come before the browser dropped them).
         self._reapply_due = time.time() + 0.3
         if not getattr(self, "_reapplying", False):
             self._reapplying = True
             try:
+                await self._reassert_all()
                 while time.time() < self._reapply_due:
                     await asyncio.sleep(0.1)
-                for live_sid, (_t, ty) in list(self._sessions.items()):
-                    if ty in ("page", "iframe"):
-                        await self._reassert(live_sid)
+                await self._reassert_all()
             finally:
                 self._reapplying = False
+
+    async def _reassert_all(self):
+        jobs = []
+        for sid, (tid, ttype) in list(self._sessions.items()):
+            if ttype in ("page", "iframe"):
+                jobs.append(self._reassert(sid))
+            elif ttype in ("service_worker", "shared_worker"):
+                if self._live.setdefault(tid, sid) != sid:
+                    continue
+                if tid in self._config_done:
+                    jobs.append(self._reassert(sid))
+                else:                                    # the session that looked after it is gone (its page was closed): this one takes over
+                    self._config_done[tid] = asyncio.Event()
+                    self._config_done[tid].set()
+                    jobs.append(self._worker_overrides(sid))
+        await asyncio.gather(*jobs)
+
+    async def _let_workers_sleep(self):
+        """The browser stops a service worker half a minute after its last job, but never one a debugger is attached to.  So the service worker of every website that was ever visited
+        stayed in memory, with a process of its own, until the profile was closed.  The ones whose website is closed are let go: the browser then stops them as in any Chrome, and holds
+        and reports them when it starts them again.  (Extensions keep theirs: the proxy's login and the voices come from one.)"""
+        alone = {}                                       # targetId -> since when
+        while True:
+            await asyncio.sleep(LOOK_SECONDS)
+            now, sites = time.time(), {_site(self._urls.get(tid)) for tid, ttype in self._sessions.values() if ttype in ("page", "iframe")}
+            idle = {tid for tid, ttype in self._sessions.values() if ttype == "service_worker" and (self._urls.get(tid) or "").startswith("http") and _site(self._urls[tid]) not in sites}
+            alone = {tid: alone.get(tid, now) for tid in idle}
+            for tid in [tid for tid, since in alone.items() if now - since >= ALONE_SECONDS]:
+                del alone[tid]
+                self.stats["let_go"] = self.stats.get("let_go", 0) + 1
+                for sid in [s for s, (t, _) in self._sessions.items() if t == tid]:
+                    await self._try(self._parents.get(sid), "Target.detachFromTarget", {"sessionId": sid})
 
     async def _reassert(self, sid):
         s = self.s
@@ -656,13 +705,9 @@ class CdpSupervisor:
             }))
         return calls
 
-    async def _worker_overrides(self, sid):
-        """Apply everything to a worker in ONE burst (commands are queued back to back, not awaited one by one).
-
-        Dedicated and shared workers are held until we resume them, so their first line already sees the overrides.
-        A service worker cannot be configured while it is held (it answers nothing before it runs; see _on_attached, fix 19), so it is
-        resumed first and its script starts running while we configure it: the configuration has to land as fast as possible -
-        hence the burst, with the shim (the part scripts notice most) first."""
+    async def _worker_overrides(self, sid, go_on=False):
+        """Apply everything to a worker in ONE burst (commands are queued back to back, not awaited one by one), the shim first.
+        `go_on`: a held service worker, whose go-ahead belongs into the burst (see _on_attached).  Dedicated and shared workers answer while they are held and get theirs afterwards."""
         s = self.s
         jobs = []
         if s.get("worker_shim"):
@@ -676,10 +721,21 @@ class CdpSupervisor:
             jobs.append(self._try(sid, "Emulation.setTimezoneOverride", {"timezoneId": s["timezone"]}))
         if s.get("locale"):
             jobs.append(self._try(sid, "Emulation.setLocaleOverride", {"locale": s["locale"]}))
+        if go_on:
+            jobs.append(self._try(sid, "Runtime.runIfWaitingForDebugger"))
         if jobs:
             await asyncio.gather(*jobs)
         if s.get("worker_shim"):
             await self._verify_shim(sid)
+
+    async def _on_started_again(self, sid):
+        """A service worker that was stopped, or whose process is gone, keeps its session.  At its next start it is held like a new one, but not reported as one: without a go-ahead it,
+        and every page whose requests go through it, would wait for ever."""
+        tid, ttype = self._sessions.get(sid, (None, None))
+        if ttype == "service_worker" and self._live.get(tid) == sid:
+            self.stats["started_again"] = self.stats.get("started_again", 0) + 1
+            await self._worker_overrides(sid, True)
+            self._origins[tid] = await self._worker_origin(sid)
 
     async def _run_shim(self, sid):
         """Evaluate the worker shim (no Runtime.enable: that is the call sites use to spot DevTools)."""

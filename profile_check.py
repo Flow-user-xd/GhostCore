@@ -332,7 +332,7 @@ def expected(arguments, place, host, native):
     webgpu_vendor, webgpu_arch = gpu_strings.webgpu_adapter(renderer)
     cores, memory = int(arguments['cpu_cores']), profile_rules.device_memory(int(arguments['memory_gb']))
     languages, own_voices = stealth_engine.plain_language_list(place.get('accept_language') or '', place.get('locale') or ''), host_info.installed_voices()
-    return dict(chrome_major=stealth_engine.get_installed_chromium_version()[0], webrtc=profile_rules.webrtc_mode(arguments.get('webrtc')), beyond=beyond, proxied=bool(arguments.get('proxy_str')),
+    return dict(chrome_major=stealth_engine.get_installed_chromium_version()[0], webrtc=profile_rules.webrtc_mode(arguments.get('webrtc')), beyond=beyond, proxied=bool(arguments.get('proxy_str')), noise=arguments.get('noise') is not False,
                 tz=place.get('timezone_id') or real.get('tz'), langs=languages, pc_voices=own_voices, voices=voices.for_profile(languages[0] if languages else '', own_voices),
                 position=place.get('geolocation'), vendor=vendor, renderer=renderer, webgpu_vendor=webgpu_vendor, webgpu_arch=webgpu_arch, host=host,
                 cores=cores if beyond else min(cores, real.get('cores') or cores), mem=memory if beyond or real.get('mem') is None else real['mem'],
@@ -387,13 +387,15 @@ def _distance_km(a, b):
 
 def choices(profile, host, report, place, seen=None):
     """What a website can notice because the profile is set up that way, as sentences.  Nothing here is a fault.
-    `place`: for the launch; `seen`: where the proxy comes out (server.resolve_exit_geo), or None."""
+    `place`: for the launch; `seen`: where the proxy comes out (places.resolve_exit_geo), or None."""
     proxy, out = profile.get('proxy') or {}, []
     proxied, calls = bool(proxy.get('enabled')), profile_rules.webrtc_mode(proxy.get('webrtc'))
     if not proxied:
         out.append('There is no proxy, so websites see the real address of this PC, the same one in every profile without a proxy.')
         if calls != 'Disabled' and any(k.startswith('host/') and k != 'host/mdns' for k in (((report or {}).get('webrtc') or {}).get('kinds') or {})):
             out.append('A website can read the address this PC has in your home network (WebRTC). An ordinary Chrome hides it. "Public IP only" in the editor hides it here.')
+    if (profile.get('hardware') or {}).get('canvasNoise') == 'Real':
+        out.append('Canvas and sound are this PC\'s own, without noise. A website finds no trace of a change, but it gets the same picture from every profile that is set like this, and from your ordinary browser.')
     if calls == 'Disabled':
         out.append('WebRTC is switched off. Websites can tell, and hardly any ordinary Chrome is like that.')
     out += [f'You allowed more than this PC has. {text[0].upper() + text[1:]}.' if text[:9] != 'navigator' else f'You allowed more than this PC has: {text}.'

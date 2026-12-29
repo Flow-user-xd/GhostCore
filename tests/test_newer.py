@@ -78,10 +78,10 @@ class StartingAgain(unittest.TestCase):
     def ask(self, icon=True, **busy):
         """The program that would be started, or the sentence of the refusal."""
         patches = {'running_processes': {}, '_launching': {}, '_incoming': {}, **busy}
-        with mock.patch.dict(server._icon, {'tray': object() if icon else None}), mock.patch.multiple(server, **patches), mock.patch.object(server.subprocess, 'Popen') as start:
+        with mock.patch.dict(server.tray_icon._icon, {'tray': object() if icon else None}), h.patched(**patches), mock.patch.object(server.subprocess, 'Popen') as start:
             try:
-                self.assertEqual(server.api_restart(None, {}), {'success': True})
-            except server.ApiError as e:
+                self.assertEqual(server.api.api_restart(None, {}), {'success': True})
+            except server.api.ApiError as e:
                 self.assertEqual((e.status, start.called), (409, False))
                 return str(e)
             return start.call_args
@@ -117,7 +117,7 @@ class ForReal(unittest.TestCase):
             with open(os.path.join(s.app, 'server.py'), 'a', encoding='utf-8') as f:
                 f.write('\n')
             with open(os.path.join(s.app, 'believes.py'), 'w', encoding='utf-8') as f:
-                f.write("import sys, server\nserver._icon['tray'] = type('Icon', (), {'stop': lambda self: None})()\nsys.exit(server.main(['--no-browser']))\n")
+                f.write("import sys, server\nserver.tray_icon._icon['tray'] = type('Icon', (), {'stop': lambda self: None})()\nsys.exit(server.main(['--no-browser']))\n")
             with open(os.path.join(s.tmp, 'out.txt'), 'a', encoding='utf-8') as out:
                 old = subprocess.Popen([sys.executable, 'believes.py'], cwd=s.app, env=s.env, stdout=out, stderr=out)
             try:

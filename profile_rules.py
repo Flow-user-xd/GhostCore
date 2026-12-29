@@ -34,6 +34,7 @@ case the host-dependent rules are skipped.
 import re
 
 import gpu_strings
+import machines
 
 THREAD_CHOICES = (4, 6, 8, 12, 14, 16, 18, 20, 22, 24, 28, 32)
 RAM_CHOICES = (8, 16, 32, 64, 128)
@@ -421,9 +422,31 @@ def _machine_name(cpu, gpu, ram, panel):
     return '%s · %s · %d GB · %d×%d' % (cpu, _gpu_short(gpu), ram, panel[0], panel[1])
 
 
+CATEGORY_OF_KIND = {'laptop-igpu': 'Laptops & ultrabooks', 'laptop-dgpu': 'Gaming & creator laptops', 'desktop-dgpu': 'Desktops & workstations', 'desktop-igpu': 'Desktops & workstations'}
+
+
+def machine_problem(row):
+    """Why a machine cannot stand in the list, or ''.  The same shape as the rows above."""
+    pid, cat, cpu, thr, ram, gkey, panel = row
+    g = GPU_BY_KEY.get(gkey)
+    if g is None:
+        return f'"{gkey}" is not a graphics card of the catalog.'
+    if not re.fullmatch(r'[a-z0-9][a-z0-9-]{2,60}', str(pid)):
+        return f'"{pid}" is not an id: small letters, digits and hyphens.'
+    if cat != CATEGORY_OF_KIND[g.kind]:
+        return f'A {g.name} belongs under "{CATEGORY_OF_KIND[g.kind]}".'
+    if thr not in g.threads:
+        return f'A CPU with {thr} threads does not come with a {g.name} (known: {", ".join(map(str, g.threads))}).'
+    if ram not in g.ram:
+        return f'{ram} GB of memory is not known with a {g.name} (known: {", ".join(map(str, g.ram))}).'
+    if tuple(panel) not in [(w, h) for w, h, _scales in PANELS[g.kind]]:
+        return f'A screen of {panel[0]} x {panel[1]} is not known with this kind of PC ({KIND_LABEL[g.kind]}).'
+    return ''
+
+
 def _build_presets():
     out = []
-    for pid, cat, cpu, thr, ram, gkey, panel in _PRESET_ROWS + _PRESET_ROWS_FIX7:
+    for pid, cat, cpu, thr, ram, gkey, panel in _PRESET_ROWS + _PRESET_ROWS_FIX7 + machines.ROWS:
         out.append(Preset(id=pid, category=cat, cpu=cpu, threads=thr, ram=ram, gpu=gkey, panel=panel, name=_machine_name(cpu, GPU_BY_KEY[gkey], ram, panel)))
     return out
 
@@ -749,6 +772,8 @@ def normalize_profile(p, host=None):
         p['resolution'] = res
     if 'beyondPc' in hw:
         hw['beyondPc'] = hw.get('beyondPc') is True         # only a real true switches the limits off
+    if hw.get('canvasNoise') != 'Real':                     # 'Real': this PC's own canvas and sound; anything else: the profile's own noise
+        hw['canvasNoise'] = 'Noise'
     host = effective_host(p, host)
 
     # GPU: vendor is derived from the renderer

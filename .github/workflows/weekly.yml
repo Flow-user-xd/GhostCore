@@ -1,0 +1,77 @@
+name: newest browsers
+
+# Once a week, and whenever somebody presses "Run workflow": is GhostCore still good with a browser that came out yesterday?
+# GitHub sends a mail when it is not.
+on:
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  chromium:
+    name: newest Chromium (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - run: pip install --upgrade playwright
+      - run: python -m playwright install --with-deps chromium
+      - name: The browser, on a computer without a graphics card
+        run: |
+          chrome="$(python -c "from playwright.sync_api import sync_playwright as start; p = start().start(); print(p.chromium.executable_path); p.stop()")"
+          "$chrome" --version
+          printf '#!/bin/sh\nexec "%s" --no-sandbox --headless=new --use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader "$@"\n' "$chrome" > "$RUNNER_TEMP/chrome.sh"
+          chmod +x "$RUNNER_TEMP/chrome.sh"
+      - name: What a website can detect
+        run: python tests/fp_audit/run.py
+      - name: What gets past the proxy
+        if: always()
+        run: python tests/leak_audit/run.py --chromium "$RUNNER_TEMP/chrome.sh"
+      - name: Does a profile contradict itself
+        if: always()
+        run: python tests/mismatch_probe/run_probe.py --chromium "$RUNNER_TEMP/chrome.sh" --json probe-linux.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: probe-linux
+          path: probe-linux.json
+          if-no-files-found: ignore
+
+  engine:
+    name: newest engine (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - run: pip install -r requirements.txt
+      - name: Install the newest engine
+        run: python setup_portable_chromium.py --version newest
+      - name: Is it newer than the one GhostCore was tested with?
+        run: python setup_portable_chromium.py --status | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
+      - name: Would start.bat start?
+        shell: cmd
+        run: start.bat --check
+      - name: Does a profile contradict itself
+        # For information only: this computer has no graphics card and a small screen, which nobody's PC at home has.
+        continue-on-error: true
+        run: python tests\mismatch_probe\run_probe.py --json probe-windows.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: probe-windows
+          path: probe-windows.json
+          if-no-files-found: ignore

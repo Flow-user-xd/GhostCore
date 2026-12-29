@@ -4,7 +4,6 @@ import argparse
 import json
 import os
 import sys
-import tempfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 sys.path[:0] = [ROOT, os.path.join(ROOT, 'tests')]
@@ -56,16 +55,18 @@ def main():
     ap.add_argument('--pictures', default='')
     args = ap.parse_args()
     use = {k: v for k, v in proxy(1).items() if k not in ('id', 'latency')}
-    profiles = [h.profile('p-1', 'Alpha shop', dict(use, enabled=True, webrtc='Chrome'), group='Shops', notes='a note'), h.profile('p-2', 'Beta', throwAway=True), h.profile('p-3', 'Gamma mail', group='Mails', saver={'images': True}), h.profile('p-4', 'Delta', automationPort=True)]
+    profiles = [h.profile('p-1', 'Alpha shop', dict(use, enabled=True, webrtc='Chrome'), group='Shops', notes='a note'), h.profile('p-2', 'Beta', throwAway=True), h.profile('p-3', 'Gamma mail', group='Mails', saver={'images': True}), h.profile('p-4', 'Delta', automationPort=True), h.profile('p-5', 'Settings', notes='Launch', group='Proxies')]
     with sync_playwright() as pw, h.Server(profiles, [proxy(1, label='Home', group='Homes', rotateUrl='https://seller.example/x', tlsOnly=True), proxy(2, type='SOCKS5', networkKind='isp')], browser=True) as s:
         browser = pw.chromium.launch(executable_path=args.chromium, args=['--no-sandbox'])
+        before = next(x for x in s.call('GET', '/api/profiles')[1]['profiles'] if x['id'] == 'p-1')
         d = sc.Page(browser, s)
         p = d.page
         # one of everything that has a colour of its own
         p.route('**/api/profiles/active', lambda r: r.fulfill(json={'activePids': {'p-3': 'Active', 'p-4': 'Port 9222'}, 'launching': [], 'notes': {'p-3': ['Something to know.']}, 'revision': 0,
                                                                     'errors': {'p-1': {'text': 'The proxy does not answer.', 'at': 4000000000}, 'p-2': {'text': 'Another country.', 'at': 4000000000, 'ask': 'country'}}}))
         d.until(lambda: p.locator('.badge-failed').count() > 0)
-        p.add_style_tag(content='*, *::before, *::after { transition: none !important; animation: none !important; }')
+        still = lambda: p.add_style_tag(content='*, *::before, *::after { transition: none !important; animation: none !important; }')     # (gone after every load of the page)
+        still()
 
         def shot(name):
             if args.pictures:
@@ -128,6 +129,45 @@ def main():
         expect(d.until(lambda: p.evaluate('document.documentElement.dataset.theme') == 'dark'), 'and dark, without a reload')
         p.select_option('#set-look', 'light')
 
+        print('The language')
+        with p.expect_navigation():
+            p.select_option('#set-language', 'hi')
+        p.wait_for_selector('#set-language')
+        still()
+        nav = lambda: [t.split('\n')[0].strip() for t in p.locator('.nav-btn').all_inner_texts()]
+        expect(d.until(lambda: nav() == ['प्रोफ़ाइलें', 'प्रॉक्सी', 'सेटिंग']), f'Hindi, and still on the page of the settings: {nav()}')
+        expect(p.evaluate('document.documentElement.lang') == 'hi' and p.input_value('#set-language') == 'hi', 'the page says so itself (a screen reader needs it)')
+        expect(p.input_value('#set-look') == 'light' and p.locator('#set-look option').all_inner_texts() == ['हल्का', 'गहरा', 'जैसा Windows में है'], 'choices are translated, what they stand for is not')
+        for name in ('settings', 'proxies', 'profiles'):
+            p.click(f'.nav-btn[data-nav="{name}"]')
+            p.wait_for_timeout(300)
+            readable(f'hindi {name}')
+        texts = p.locator('table').first.inner_text()
+        expect(all(name in texts for name in ('Alpha shop', 'Gamma mail', 'Delta', 'Settings', 'Launch')), 'names stay as they were typed, also a profile called "Settings" with the note "Launch"')
+        expect('खोलें' in texts and 'चल रही है' in texts and 'Not started' not in texts, 'and the rest is Hindi')
+        left = p.evaluate("""() => { const out = [], walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+          for (let n; (n = walk.nextNode());) { const t = n.nodeValue.trim(), e = n.parentElement; if (/^[A-Z][a-z]+( [a-z]+)*…?$/.test(t) && !e.closest('[translate="no"], .gc-wordmark, script, style, code, #rabbit-companion')) out.push(t); }
+          return out; }""")
+        expect(not left, f'no short English text is left on the page of the profiles {left[:8]}')
+        p.click('#btn-more-menu')
+        expect('टेम्पलेट…' in p.locator('#gc-more-menu, .gc-menu').first.inner_text(), 'the menu too')
+        p.keyboard.press('Escape')
+        p.keyboard.press('Control+k')
+        p.keyboard.type('सेटिंग')
+        expect(d.until(lambda: 'सेटिंग पर जाएँ' in p.locator('.gc-ask-shade').last.inner_text()), 'a command is found by its Hindi name')
+        p.keyboard.press('Escape')
+        p.click('.btn-edit-prof[data-id="p-1"]')
+        expect(p.locator('#modal-os option').all_inner_texts()[0].startswith('Windows 11') and p.input_value('#modal-name') == 'Alpha shop', 'the editor opens')
+        p.click('text=प्रोफ़ाइल सेव करें')
+        expect(d.until(lambda: p.locator('#modal-name').count() == 0), 'and saves')
+        after = next(x for x in s.call('GET', '/api/profiles')[1]['profiles'] if x['id'] == 'p-1')
+        expect((after['name'], after['os'], after['group'], after['proxy']['type'], after['proxy']['webrtc']) == ('Alpha shop', before['os'], 'Shops', 'HTTPS', 'Chrome'), 'what is stored is what it was: no Hindi in it')
+        p.click('.nav-btn[data-nav="settings"]')
+        with p.expect_navigation():
+            p.select_option('#set-language', 'en')
+        p.wait_for_selector('#set-language')
+        expect(d.until(lambda: nav() == ['Profiles', 'Proxies', 'Settings']) and p.evaluate('document.documentElement.lang') == 'en', 'and back')
+
         print('Keys')
         press = p.keyboard.press
         p.evaluate('document.activeElement.blur()')
@@ -140,7 +180,7 @@ def main():
         p.fill('#search-input', '')
         p.evaluate('document.activeElement.blur()')
         press('a')
-        expect(p.evaluate('window.__GHOSTCORE_STATE__.selectedProfileIds.length') == 4, 'A: all of them')
+        expect(p.evaluate('window.__GHOSTCORE_STATE__.selectedProfileIds.length') == 5, 'A: all of them')
         press('Escape')
         expect(p.evaluate('window.__GHOSTCORE_STATE__.selectedProfileIds.length') == 0, 'Esc: none')
         press('n')
@@ -177,7 +217,7 @@ def main():
         press('Enter')
         expect(d.until(lambda: launched == ['p-1']), 'a closed one is launched; words are found in the group as well')
         press('Control+k')
-        p.keyboard.type('sett')
+        p.keyboard.type('go sett')
         press('Enter')
         expect(d.until(lambda: p.locator('#set-look').count() == 1), 'a command')
         press('Control+k')

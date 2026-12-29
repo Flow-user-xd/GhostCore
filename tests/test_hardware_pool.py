@@ -12,8 +12,8 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
-import gpu_strings
-import profile_rules as pr
+import gpu_strings  # noqa: E402
+import profile_rules as pr  # noqa: E402
 
 # key -> (PCI device id, name in the listing).  Independent copy of the numbers: editing a row by mistake breaks this test.
 LISTING = {

@@ -1,0 +1,11 @@
+# Newer versions of the actions the workflows use: one pull request a week with all of them together.
+# (GhostCore's one Python package is pinned by tools/pin_requirements.py: Python 3.10 needs an older version of it than the others.)
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ['*']

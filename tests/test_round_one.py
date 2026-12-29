@@ -57,7 +57,7 @@ class OwnFiles(unittest.TestCase):
         return 4711, kw['port'], self.bridge
 
     def open(self, number, where, **more):
-        with mock.patch.object(server, 'resolve_exit_geo', lambda proxy: where), mock.patch.object(server, 'resolve_ip_geolocation', lambda ip: {'known': False}):
+        with mock.patch.object(server.places, 'resolve_exit_geo', lambda proxy: where), mock.patch.object(server.places, 'resolve_ip_geolocation', lambda ip: {'known': False}):
             info = server.open_profile(self.profiles[number], 9000 + number, **more)
         server.running_processes[info['id']] = info
         return info
@@ -68,7 +68,7 @@ class Addresses(OwnFiles):
         self.assertEqual(self.open(0, BERLIN)['warnings'], [])
         info = self.open(0, PARIS)
         self.assertEqual(len(info['warnings']), 1)
-        self.assertIn('Paris, France (198.51.100.9)', server.notes_for(info)[0])
+        self.assertIn('Paris, France (198.51.100.9)', server.api.notes_for(info)[0])
         self.assertEqual(self.open(0, PARIS)['warnings'], [], 'said once, not at every start')
         self.settings.change({'warnExitChange': False})
         self.assertEqual(self.open(0, BERLIN)['warnings'], [])
@@ -91,7 +91,7 @@ class Addresses(OwnFiles):
         self.settings.change({'askCountryChange': True})
         self.open(0, BERLIN)
         server.running_processes.clear()
-        with mock.patch.object(server, 'resolve_exit_geo', lambda proxy: PARIS), mock.patch.object(server.cdp_client, 'release_port'), mock.patch.object(server, 'launch_errors', {}):
+        with mock.patch.object(server.places, 'resolve_exit_geo', lambda proxy: PARIS), mock.patch.object(server.cdp_client, 'release_port'), mock.patch.object(server, 'launch_errors', {}):
             server._launch_in_background(self.profiles[0], 9000)
             self.assertEqual((server.launch_errors['p-1']['ask'], 'p-1' in server.running_processes), ('country', False))
             server._launch_in_background(self.profiles[0], 9000, 'country')
@@ -99,19 +99,19 @@ class Addresses(OwnFiles):
 
     def test_two_profiles_at_one_address_both_say_so(self):
         first = self.open(0, BERLIN)
-        self.assertEqual(server.notes_for(first), [])
+        self.assertEqual(server.api.notes_for(first), [])
         second = self.open(1, BERLIN)
-        self.assertIn('"Shop" (open now)', server.notes_for(second)[0])
-        self.assertIn('"Second" (open now)', server.notes_for(first)[0])
+        self.assertIn('"Shop" (open now)', server.api.notes_for(second)[0])
+        self.assertIn('"Second" (open now)', server.api.notes_for(first)[0])
         server.running_processes.pop('p-2')
-        self.assertIn('"Second" (last start today at', server.notes_for(first)[0])
+        self.assertIn('"Second" (last start today at', server.api.notes_for(first)[0])
         self.profiles.pop(1)
-        self.assertEqual(server.notes_for(first), [], 'a deleted profile is no other profile')
+        self.assertEqual(server.api.notes_for(first), [], 'a deleted profile is no other profile')
 
     def test_the_shared_address_can_be_switched_off(self):
         first, _second = self.open(0, BERLIN), self.open(1, BERLIN)
         self.settings.change({'warnSharedExit': False})
-        self.assertEqual(server.notes_for(first), [])
+        self.assertEqual(server.api.notes_for(first), [])
 
     def test_a_profile_without_a_proxy_has_nothing_to_compare(self):
         info = self.open(2, BERLIN)
@@ -129,12 +129,12 @@ class Addresses(OwnFiles):
         self.open(0, BERLIN)
         self.open(0, PARIS)
         with mock.patch.object(server, 'sweep_closed_browsers'):
-            answer = server.api_profiles_active(self.VISITOR, {})
+            answer = server.api.api_profiles_active(self.VISITOR, {})
         self.assertIn('Paris', answer['warnings']['p-1']['text'])
         self.assertIn('Paris', ' '.join(answer['notes']['p-1']))
         server.running_processes['p-1']['started_at'] -= 3600
         with mock.patch.object(server, 'sweep_closed_browsers'):
-            self.assertEqual(server.api_profiles_active(self.VISITOR, {})['warnings'], {}, 'an old warning is not announced again to a page that is opened later')
+            self.assertEqual(server.api.api_profiles_active(self.VISITOR, {})['warnings'], {}, 'an old warning is not announced again to a page that is opened later')
 
 
 class Counting(OwnFiles):
@@ -148,12 +148,12 @@ class Counting(OwnFiles):
         self.assertEqual((self.activity.traffic('profiles', 'p-1')['total'], self.activity.traffic('proxies', key)['total']), ([1000, 50], [1007, 53]))
         pool = [dict(PROXY, id='px-1'), dict(PROXY, id='px-2', username='other')]
         with mock.patch.object(server._proxies_store, 'read', lambda default=None: pool):
-            answer = server.api_activity(None, {})
+            answer = server.api.api_activity(None, {})
             self.assertEqual((answer['traffic']['proxies'].keys(), answer['traffic']['proxies']['px-1']['total'], answer['traffic']['all']['month']), ({'px-1'}, [1007, 53], [1007, 53]))
             self.assertEqual(answer['exits']['p-1']['country'], 'Germany')
-            with self.assertRaises(server.ApiError):
-                server.api_activity_reset(None, {})
-            self.assertEqual(server.api_activity_reset(None, {'proxies': ['px-1']})['traffic']['proxies'], {})
+            with self.assertRaises(server.api.ApiError):
+                server.api.api_activity_reset(None, {})
+            self.assertEqual(server.api.api_activity_reset(None, {'proxies': ['px-1']})['traffic']['proxies'], {})
         self.assertEqual(self.activity.traffic('profiles', 'p-1')['total'], [1000, 50])
 
     def test_the_cache_is_kept_unless_the_profile_says_no(self):
@@ -175,9 +175,9 @@ class NewerEngine(OwnFiles):
     def news(self, installed, tags, ours=True):
         folder = setup.ENGINE_DIR if ours else self.folder
         with mock.patch.object(server, 'get_chrome_executable', lambda: os.path.join(folder, 'chrome.exe')), mock.patch.object(setup, 'fetch_all_releases', lambda force_refresh=False: [setup._release(t) for t in tags]), \
-                mock.patch.object(server.stealth_engine, 'get_installed_chromium_version', lambda: (installed.split('.')[0], installed)), mock.patch.dict(server._engine_news):
-            server.look_for_engine()
-            return server.engine_news()
+                mock.patch.object(server.stealth_engine, 'get_installed_chromium_version', lambda: (installed.split('.')[0], installed)), mock.patch.dict(server.engine_updates._engine_news):
+            server.engine_updates.look_for_engine()
+            return server.engine_updates.engine_news()
 
     def test_versions_are_compared_as_numbers(self):
         for installed, newest, newer in (('158.0.8127.88', '158.0.8127.107-1.1', True), ('158.0.8127.107', '158.0.8127.107-1.2', False), ('158.0.8127.107', '158.0.8127.88-1.1', False),
@@ -220,8 +220,8 @@ class NewerEngine(OwnFiles):
                 rounds[0] += 1
                 if rounds[0] > 2:
                     raise SystemExit
-            with mock.patch.object(server.time, 'sleep', tired), mock.patch.object(server, 'look_for_engine', lambda: calls.append(1)), mock.patch.object(server, 'PROXY_CHECK_SECONDS', 0), \
-                    mock.patch.object(server, 'ENGINE_CHECK_ENABLED', allowed), mock.patch.dict(server._dashboard, last_seen=time.time() if seen else 0.0), self.assertRaises(SystemExit):
+            with mock.patch.object(server.time, 'sleep', tired), mock.patch.object(server.engine_updates, 'look_for_engine', lambda: calls.append(1)), mock.patch.object(server.proxy_tests, 'PROXY_CHECK_SECONDS', 0), \
+                    mock.patch.object(server.engine_updates, 'ENGINE_CHECK_ENABLED', allowed), mock.patch.dict(server.proxy_tests._dashboard, last_seen=time.time() if seen else 0.0), self.assertRaises(SystemExit):
                 server.housekeeping_loop()
             for _ in range(20):
                 if calls or not asked:

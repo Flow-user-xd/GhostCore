@@ -202,14 +202,14 @@ proxy = json.loads(os.environ['SCN_PROXY'])
 what = os.environ['SCN_WHAT']
 out = {}
 if what == 'exit':
-    out['geo'] = server.resolve_exit_geo(proxy)
+    out['geo'] = server.places.resolve_exit_geo(proxy)
 elif what == 'exit_twice':
-    out['first'] = server.resolve_exit_geo(proxy)
-    out['second'] = server.resolve_exit_geo(proxy)
+    out['first'] = server.places.resolve_exit_geo(proxy)
+    out['second'] = server.places.resolve_exit_geo(proxy)
 elif what == 'launch':
-    with mock.patch.object(server, 'resolve_ip_geolocation',
+    with mock.patch.object(server.places, 'resolve_ip_geolocation',
                            return_value={'timezone': 'Asia/Tokyo', 'locale': 'ja-JP', 'acceptLanguage': 'ja-JP,ja;q=0.9'}) as entry:
-        out['launch'] = list(server.geo_for_launch(proxy, '', ''))
+        out['launch'] = list(server.places.geo_for_launch(proxy, '', ''))
         out['entry_lookups'] = entry.call_count
 print('RESULT=' + json.dumps(out))
 '''

@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 TOKEN = 'unit-test-token-0123456789abcdef0123456789'
@@ -25,6 +26,33 @@ SKIP = shutil.ignore_patterns('.git', '__pycache__', 'browser_core*', 'tests', '
 def need_browser():
     if sys.platform == 'win32' or not os.path.exists(CHROMIUM):
         raise unittest.SkipTest('no Chromium for this test')
+
+
+class patched:
+    """Like mock.patch.multiple, for names of server.py and its parts (server.PARTS): each is replaced in the file that defines it.
+        with patched(running_processes={}, icon_menu=lambda: []): ..."""
+    def __init__(self, **values):
+        import server
+        self.patches = []
+        for name, value in values.items():
+            homes = [m for m in (server, *server.PARTS) if name in vars(m)]
+            assert len(homes) == 1, f'{name} is in {[m.__name__ for m in homes]}'
+            self.patches.append(mock.patch.object(homes[0], name, value))
+
+    def start(self):
+        for p in self.patches:
+            p.start()
+
+    def stop(self):
+        for p in reversed(self.patches):
+            p.stop()
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, *_):
+        self.stop()
 
 
 def free_port():

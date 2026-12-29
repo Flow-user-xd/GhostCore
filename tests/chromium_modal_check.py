@@ -10,8 +10,8 @@ Exit code 0 = everything held.
 import sys, os, json, tempfile, argparse
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT); sys.path.insert(0, os.path.join(ROOT, 'tests')); os.chdir(ROOT)
-import profile_editor_check as pec
-from playwright.sync_api import sync_playwright
+import profile_editor_check as pec  # noqa: E402
+from playwright.sync_api import sync_playwright  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument('--chromium', default=os.environ.get('GHOSTCORE_TEST_CHROMIUM', '/opt/pw-browsers/chromium-1243/chrome-linux64/chrome'))

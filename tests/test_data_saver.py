@@ -26,9 +26,9 @@ class Choices(unittest.TestCase):
         for value, wanted in (({'images': True, 'video': False, 'ads': 'yes'}, {'images': True}), ({'all': True}, {}), (None, {}), ('images', {}), (['images'], {}), ({k: True for k in data_saver.KINDS}, dict.fromkeys(data_saver.KINDS, True))):
             self.assertEqual(data_saver.clean(value), wanted, value)
         p, q = h.profile('p-1', saver={'images': True, 'x': 1}), h.profile('p-2', saver={'images': 1})
-        server._checked_profiles([p, q])
+        server.api_input._checked_profiles([p, q])
         self.assertEqual((p['saver'], 'saver' in q), ({'images': True}, False))
-        self.assertEqual(server._checked_template({'name': 'T', 'saver': {'ads': True, 'z': True}})['saver'], {'ads': True})
+        self.assertEqual(server.api_input._checked_template({'name': 'T', 'saver': {'ads': True, 'z': True}})['saver'], {'ads': True})
         self.assertEqual(server.launch_arguments(p)[0]['saver'], {'images': True})
 
     def test_in_words(self):

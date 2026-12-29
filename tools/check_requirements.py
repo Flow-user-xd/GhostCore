@@ -1,5 +1,5 @@
-"""Are the packages in requirements.txt installed, in a version that fits?  Exit code 0 = yes, 1 = no.  start.bat runs pip only when it says no: pip on every
-start takes seconds and needs the internet."""
+"""Are the packages GhostCore needs installed, in a version that fits?  Exit code 0 = yes, 1 = no.  start.bat runs pip only when it says no: pip on every
+start takes seconds and needs the internet.  What fits stands in requirements.txt behind "accepted:"; what pip then installs is one exact version."""
 import os
 import re
 import sys
@@ -25,13 +25,14 @@ def fits(have, rules):
     return True
 
 
+def accepted(text):
+    """[(package, rules)] from the lines '# accepted: package rules'."""
+    return re.findall(r'^#\s*accepted:\s*([A-Za-z0-9._-]+)\s*(.*?)\s*$', text, re.M)
+
+
 def problems(text, installed=metadata.version):
-    out = []
-    for line in text.splitlines():
-        line = line.split('#')[0].strip()
-        if not line:
-            continue
-        name, rules = re.match(r'([A-Za-z0-9._-]+)\s*(.*)', line).groups()
+    out = [] if accepted(text) else ['requirements.txt does not say what is accepted']
+    for name, rules in accepted(text):
         try:
             have = installed(name)
         except metadata.PackageNotFoundError:

@@ -168,6 +168,7 @@
     if (!p.resolution || typeof p.resolution !== 'object') p.resolution = {};
     var hw = p.hardware, res = p.resolution;
     if ('beyondPc' in hw) hw.beyondPc = hw.beyondPc === true;
+    if (hw.canvasNoise !== 'Real') hw.canvasNoise = 'Noise';
     host = effectiveHost(p, host);
 
     var g = gpuSpec(hw.webGlVendor, hw.webGlRenderer);

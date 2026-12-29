@@ -470,9 +470,7 @@ class BridgeProtocolEdgeTests(unittest.TestCase):
         try:
             resp = talk(port, b'GET http://plain.test:8080/a?b=1 HTTP/1.1\r\nHost: plain.test:8080\r\nProxy-Connection: keep-alive\r\n\r\n', read_all=False)
             self.assertEqual(up.requests, [('plain.test', 8080)])
-            self.assertIn(b'socks-echo:GET /a?b=1 HTTP/1.1', resp)
-            self.assertIn(b'Connection: close', resp)
-            self.assertNotIn(b'Proxy-Connection', resp)
+            self.assertEqual(resp, b'socks-echo:GET /a?b=1 HTTP/1.1\r\nHost: plain.test:8080\r\nConnection: keep-alive\r\n\r\n', 'as a Chrome that talks to the website itself')
         finally:
             bridge.stop()
             up.close()
@@ -513,22 +511,16 @@ class BridgeProtocolEdgeTests(unittest.TestCase):
             bridge.stop()
             up.close()
 
-    def test_keep_alive_is_replaced_by_close_towards_an_http_proxy(self):
+    def test_an_http_proxy_gets_what_the_browser_wrote_and_its_login(self):
         up = FakeHttpUpstream()
         bridge = proxy_bridge.ProxyBridge('HTTP', '127.0.0.1', up.port, UP_USER, UP_PASS)
         port = bridge.start()
         try:
-            talk(port, b'GET http://plain.test/ HTTP/1.1\r\nHost: plain.test\r\nProxy-Connection: keep-alive\r\nConnection: keep-alive\r\n\r\n')
-            head = up.heads[-1].decode().lower()
-            self.assertIn('connection: close', head)
-            self.assertNotIn('keep-alive', head)
+            talk(port, b'GET http://plain.test/ HTTP/1.1\r\nHost: plain.test\r\nProxy-Connection: keep-alive\r\nAccept: */*\r\n\r\n')
+            self.assertEqual(up.heads[-1].decode(), f'GET http://plain.test/ HTTP/1.1\r\nHost: plain.test\r\nProxy-Connection: keep-alive\r\nProxy-Authorization: {basic(UP_USER, UP_PASS)}\r\nAccept: */*\r\n\r\n')
         finally:
             bridge.stop()
             up.close()
-
-    def test_upgrade_requests_keep_their_connection_header(self):
-        raw = b'GET http://a.test/ HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n'
-        self.assertEqual(proxy_bridge.ProxyBridge._force_close(raw), raw)
 
     def test_http_proxy_status_is_parsed_not_searched(self):
         # "200" appearing elsewhere in the status line must not count as success
@@ -560,6 +552,236 @@ class BridgeProtocolEdgeTests(unittest.TestCase):
         self.assertEqual(u('http://a.test:81'), ('a.test', 81, '/'))
         self.assertEqual(u('http://[::1]/x'), ('::1', 80, '/x'))
         self.assertEqual(u('http://[2001:db8::1]:8081/v6'), ('2001:db8::1', 8081, '/v6'))
+
+
+class Website:
+    """A website without https that keeps its connections open, behind a SOCKS5 proxy (socks=True) or an HTTP proxy that is played by the website itself."""
+
+    def __init__(self, socks=True, close_after=None):
+        self.socks, self.close_after, self.seen, self.asked, self.numbers = socks, close_after, [], [], 0         # seen: (number of the connection, head, body)
+        self.srv = socket.create_server(('127.0.0.1', 0))
+        self.port = self.srv.getsockname()[1]
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        while True:
+            try:
+                conn, _ = self.srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn):
+        exact = FakeSocks5Upstream._exact
+        try:
+            if self.socks:
+                exact(conn, exact(conn, 2)[1])
+                conn.sendall(b'\x05\x00')
+                exact(conn, 4)
+                host = exact(conn, exact(conn, 1)[0]).decode()
+                self.asked.append((host, struct.unpack('!H', exact(conn, 2))[0]))
+                conn.sendall(b'\x05\x00\x00\x01' + bytes(6))
+            self.numbers += 1
+            number, count, file = self.numbers, 0, conn.makefile('rb')
+            while True:
+                first = file.readline()
+                if not first.startswith((b'G', b'P')):                    # the end, or the bridge that asks what is spoken here
+                    return
+                head = first + b''.join(iter(file.readline, b'\r\n'))
+                body = file.read(int(head.lower().partition(b'content-length: ')[2].split(b'\r')[0] or 0))
+                while b'chunked' in head:
+                    size = file.readline()
+                    body += size + file.read(int(size.split(b';')[0], 16) + 2)
+                    if size == b'0\r\n':
+                        break
+                self.seen.append((number, head.decode('latin-1').strip(), body))
+                count += 1
+                answer = b'%d ' % len(self.seen) + b'x' * (700_000 if b'/big' in head.split(b'\r\n')[0] else 3)
+                conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n' % len(answer) + answer)
+                if count == self.close_after:
+                    return
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    def close(self):
+        self.srv.close()
+
+
+class OnePageAfterTheOther(unittest.TestCase):
+    """Pages without https: the browser sends many requests on one connection.  Until round 6 the bridge asked for a new one every time ("Connection: close", at the end of the
+    lines, where no Chrome writes it); a website that did not close got the second request as it was, with the bridge's own login in it."""
+
+    s = None
+
+    def begin(self, socks=True, close_after=None, **more):
+        self.site = Website(socks, close_after)
+        self.addCleanup(lambda: (self.s.close(), self.bridge.stop(), self.site.close()))
+        login = ('', '') if socks else (UP_USER, UP_PASS)
+        self.bridge = proxy_bridge.ProxyBridge('SOCKS5' if socks else 'HTTP', '127.0.0.1', self.site.port, *login, auth_token=SECRET, ready_wait=0, **{'private_network': True, **more})
+        self.port = self.bridge.start()
+        self.site.seen.clear()
+        self.connect()
+
+    def connect(self):
+        if self.s:
+            self.s.close()
+        self.s = socket.create_connection(('127.0.0.1', self.port), timeout=8)
+
+    def ask(self, url, method='GET', body=b'', lines=(), pieces=0):
+        host = url.split('/')[2]
+        head = '\r\n'.join([f'{method} {url} HTTP/1.1', f'Host: {host}', 'Proxy-Connection: keep-alive', 'Proxy-Authorization: ' + basic('ghostcore', SECRET), *lines, 'Accept: */*', '', '']).encode()
+        data = head + body
+        for at in range(0, len(data), pieces or len(data)):
+            self.s.sendall(data[at:at + (pieces or len(data))])
+            if pieces:
+                time.sleep(0.002)
+        return self.answer()
+
+    def answer(self):
+        got = b''
+        while b'\r\n\r\n' not in got:
+            chunk = self.s.recv(65536)
+            if not chunk:
+                return None
+            got += chunk
+        head, _, body = got.partition(b'\r\n\r\n')
+        want = int(head.lower().partition(b'content-length: ')[2].split(b'\r')[0] or 0)
+        while len(body) < want:
+            body += self.s.recv(65536)
+        return head.split(b'\r\n')[0], body
+
+    def test_a_website_sees_one_connection_and_the_lines_of_a_chrome_without_a_proxy(self):
+        self.begin()
+        for n, path in enumerate(('/', '/a?b=http://x/', '/c'), 1):
+            self.assertEqual(self.ask('http://plain.test' + path), (b'HTTP/1.1 200 OK', b'%d xxx' % n))
+            self.assertEqual(self.site.seen[-1], (1, f'GET {path} HTTP/1.1\r\nHost: plain.test\r\nConnection: keep-alive\r\nAccept: */*', b''))
+        self.assertEqual(self.site.asked, [('plain.test', 80)])
+
+    def test_the_bridges_login_never_leaves_this_pc(self):
+        for socks in (True, False):
+            self.begin(socks)
+            for _ in range(3):
+                self.ask('http://plain.test/')
+            self.assertEqual(len(self.site.seen), 3)
+            for _, head, _ in self.site.seen:
+                self.assertEqual(head.count('Proxy-Authorization'), 0 if socks else 1)
+                self.assertNotIn(basic('ghostcore', SECRET), head)
+                if not socks:
+                    self.assertIn(basic(UP_USER, UP_PASS), head, 'every request has the login of the proxy')
+            self.assertEqual({n for n, _, _ in self.site.seen}, {1} if socks else {self.site.seen[0][0]})
+            self.doCleanups()
+
+    def test_every_request_needs_the_login(self):
+        self.begin()
+        self.ask('http://plain.test/')
+        self.s.sendall(b'GET http://plain.test/two HTTP/1.1\r\nHost: plain.test\r\n\r\n')
+        self.assertEqual(self.answer(), (b'HTTP/1.1 407 Proxy Authentication Required', b''))
+        self.assertEqual(self.s.recv(10), b'')
+        self.assertEqual(len(self.site.seen), 1)
+
+    def test_another_website_gets_a_connection_of_its_own(self):
+        self.begin()
+        for host in ('one.test', 'two.test:8080', 'two.test:8080', 'one.test'):
+            self.assertEqual(self.ask(f'http://{host}/')[0], b'HTTP/1.1 200 OK')
+        self.assertEqual(self.site.asked, [('one.test', 80), ('two.test', 8080), ('one.test', 80)])
+        self.assertEqual([n for n, _, _ in self.site.seen], [1, 2, 2, 3])
+
+    def test_this_pcs_own_network_is_refused_at_every_request(self):
+        self.begin(private_network=False)
+        self.ask('http://plain.test/')
+        self.s.sendall(('GET http://192.168.1.1/ HTTP/1.1\r\nHost: 192.168.1.1\r\nProxy-Authorization: ' + basic('ghostcore', SECRET) + '\r\n\r\n').encode())
+        self.assertIsNone(self.answer())
+        self.assertEqual((len(self.site.seen), self.site.asked), (1, [('plain.test', 80)]))
+
+    def test_what_is_sent_along_arrives_exactly_and_ends_where_it_ends(self):
+        self.begin()
+        trap = b'GET http://evil.test/ HTTP/1.1\r\n\r\n'
+        for pieces in (0, 7):
+            self.assertEqual(self.ask('http://plain.test/post', 'POST', trap * 3, [f'Content-Length: {3 * len(trap)}'], pieces)[0], b'HTTP/1.1 200 OK')
+            self.assertEqual(self.site.seen[-1][2], trap * 3)
+            chunks = b''.join(b'%x;name=value\r\n' % len(c) + c + b'\r\n' for c in (trap, b'0\r\n\r\n', b'x' * 300)) + b'0\r\n\r\n'
+            self.assertEqual(self.ask('http://plain.test/chunks', 'POST', chunks, ['Transfer-Encoding: chunked'], pieces)[0], b'HTTP/1.1 200 OK')
+            self.assertEqual(self.site.seen[-1][2], chunks)
+            self.assertEqual(self.ask('http://plain.test/after')[0], b'HTTP/1.1 200 OK')
+        self.assertEqual([h.split()[1] for _, h, _ in self.site.seen], ['/post', '/chunks', '/after'] * 2)
+        self.assertEqual({n for n, _, _ in self.site.seen}, {1})
+
+    def test_big_answers_and_uploads(self):
+        self.begin()
+        for _ in range(3):
+            self.assertEqual(len(self.ask('http://plain.test/big')[1]), 700_002)
+            self.assertEqual(self.ask('http://plain.test/up', 'POST', b'y' * 900_000, ['Content-Length: 900000'])[0], b'HTTP/1.1 200 OK')
+            self.assertEqual(len(self.site.seen[-1][2]), 900_000)
+        end = time.time() + 12                                  # (what went over an open connection is counted within some seconds)
+        while time.time() < end and self.bridge.traffic[1] < 2_700_000:
+            time.sleep(0.1)
+        self.assertGreater(self.bridge.traffic[0], 2_100_000)
+        self.assertGreater(self.bridge.traffic[1], 2_700_000)
+
+    def test_a_website_that_closes_closes_the_browsers_connection_too(self):
+        """The browser then sends its next request on a new connection by itself."""
+        self.begin(close_after=2)
+        self.assertTrue(self.ask('http://plain.test/') and self.ask('http://plain.test/'))
+        self.s.settimeout(5)
+        self.assertEqual(self.s.recv(10), b'')
+        self.connect()
+        self.assertEqual(self.ask('http://plain.test/three')[0], b'HTTP/1.1 200 OK')
+        self.assertEqual([n for n, _, _ in self.site.seen], [1, 1, 2])
+
+    def test_several_requests_at_once_are_answered_in_order(self):
+        """(No browser does that any more, but nothing may get lost.)"""
+        self.begin()
+        one = ('GET http://plain.test/%d HTTP/1.1\r\nHost: plain.test\r\nProxy-Authorization: ' + basic('ghostcore', SECRET) + '\r\n\r\n')
+        self.s.sendall(''.join(one % n for n in range(5)).encode())
+        got = b''
+        while got.count(b'HTTP/1.1 200 OK') < 5 or not got.endswith(b'5 xxx'):
+            got += self.s.recv(65536)
+        self.assertEqual([h.split()[1] for _, h, _ in self.site.seen], ['/0', '/1', '/2', '/3', '/4'])
+
+    def test_no_thread_or_connection_is_left(self):
+        self.begin()
+        before = threading.active_count()
+        for _ in range(5):
+            self.ask('http://plain.test/')
+            self.connect()
+        self.s.close()
+        end = time.time() + 5
+        while time.time() < end and threading.active_count() > before:
+            time.sleep(0.05)
+        self.assertLessEqual(threading.active_count(), before)
+
+
+class WithARealBrowser(unittest.TestCase):
+    """The same page in the engine itself, once without a proxy and once through the bridge: the website cannot tell which is which."""
+
+    def visit(self, through_the_bridge):
+        from tests.page_script import launch, need_browser
+        site = Website(socks=through_the_bridge)
+        self.addCleanup(site.close)
+        args = ['--disable-features=HttpsUpgrades,HttpsFirstBalancedModeAutoEnable']
+        if through_the_bridge:
+            bridge = proxy_bridge.ProxyBridge('SOCKS5', '127.0.0.1', site.port, private_network=True)
+            args.append(f'--proxy-server=http://127.0.0.1:{bridge.start()}')
+            self.addCleanup(bridge.stop)
+        else:
+            args += [f'--host-resolver-rules=MAP plain.test 127.0.0.1:{site.port}', '--no-proxy-server']
+        with need_browser()() as pw:
+            browser = launch(pw, *args)
+            page = browser.new_page()
+            page.goto('http://plain.test/')
+            page.evaluate("""async () => { for (let i = 0; i < 6; i++) await (await fetch('/n' + i, i % 2 ? { method: 'POST', body: 'x'.repeat(i * 1000) } : {})).text(); }""")
+            browser.close()
+        return [s for s in site.seen if 'plain.test' in s[1]]
+
+    def test_the_website_sees_what_it_would_see_without_a_proxy(self):
+        direct, bridge = self.visit(False), self.visit(True)
+        asked = lambda seen: sorted((head, body) for _, head, body in seen if '/favicon' not in head)
+        self.assertEqual(len(asked(direct)), 7)
+        self.assertEqual(asked(bridge), asked(direct))
+        for seen in (direct, bridge):
+            self.assertLessEqual(len({n for n, _, _ in seen}), 4)                 # (one or two would do; the browser opens some ahead)
 
 
 class TakeAuthorizationTests(unittest.TestCase):

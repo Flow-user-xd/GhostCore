@@ -29,7 +29,7 @@ class Case(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix='gc_time_')
         self.addCleanup(shutil.rmtree, self.dir, True)
-        self.t = tt.Timetable(os.path.join(self.dir, 'timetable.json'), server.is_valid_profile_id)
+        self.t = tt.Timetable(os.path.join(self.dir, 'timetable.json'), server.api_input.is_valid_profile_id)
         self.profiles, self.open, self.did = [('a', 'Shops'), ('b', 'shops'), ('c', '')], set(), []
 
     def entry(self, now=None, **more):
@@ -77,7 +77,7 @@ class Clock(Case):
     def test_after_a_new_start_of_ghostcore(self):
         self.entry()
         self.tick('09:00')
-        again = tt.Timetable(os.path.join(self.dir, 'timetable.json'), server.is_valid_profile_id)
+        again = tt.Timetable(os.path.join(self.dir, 'timetable.json'), server.api_input.is_valid_profile_id)
         self.assertEqual((self.tick('10:00', t=again), self.tick('17:00', t=again)), ([], ['-a']), 'it knows what it has opened')
 
     def test_past_midnight(self):

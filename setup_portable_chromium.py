@@ -3,6 +3,7 @@
 The new engine is unpacked NEXT TO the old one and only takes its place when it is complete; the old one stays in browser_core_previous, so
 one click (or --rollback) brings it back.  Nothing is ever copied over a browser that is in use.
 """
+import argparse
 import hashlib
 import http.client
 import json
@@ -493,9 +494,11 @@ def rollback_engine():
 
 
 def choose_release(chosen_version):
-    """The release for what a person typed: a version, a tag, a series, or 1-3 for the entries of the short list.  Raises RuntimeError when there is
+    """The release for what a person typed: a version, a tag, a series, 'newest', or 1-3 for the entries of the short list.  Raises RuntimeError when there is
     none: it used to install the newest version instead, without a word."""
     text = str(chosen_version).strip()
+    if text.lower() == 'newest':
+        return newest_release(fetch_all_releases(force_refresh=True))
     if text in ('1', '2', '3'):
         versions = fetch_latest_releases(3)
         if int(text) <= len(versions):
@@ -569,18 +572,30 @@ def download_and_setup_portable_chromium(force_interactive=False, chosen_version
         return None
 
 
-if __name__ == '__main__':
-    if '--rollback' in sys.argv:
+def main(argv):
+    ap = argparse.ArgumentParser(description="Downloads, checks and installs GhostCore's browser engine (browser_core). Without an option: the newest one, if there is none yet.")
+    what = ap.add_mutually_exclusive_group()
+    what.add_argument('--interactive', '--choose', action='store_true', help='show a list and ask')
+    what.add_argument('--version', '--series', '--choice', '-c', '-v', '-s', metavar='X', help="a version (158.0.8127.88), the newest one of a series (158), or 'newest'")
+    what.add_argument('--rollback', action='store_true', help='go back to the engine that was installed before')
+    what.add_argument('--status', action='store_true', help='which one is installed, and is there a newer one')
+    args = ap.parse_args(argv)
+    if args.rollback:
         try:
             print(f"[Portable Engine] The earlier engine is back: {rollback_engine()}")
-            sys.exit(0)
+            return 0
         except RuntimeError as e:
             print(f"[Portable Engine Error] {e}")
-            sys.exit(1)
-    force = '--choose' in sys.argv or '--interactive' in sys.argv
-    chosen = None
-    for arg_idx, arg in enumerate(sys.argv):
-        if arg in ('--choice', '-c', '--version', '-v', '--series', '-s') and arg_idx + 1 < len(sys.argv):
-            chosen = sys.argv[arg_idx + 1]
-            break
-    sys.exit(0 if download_and_setup_portable_chromium(force_interactive=force, chosen_version=chosen) else 1)
+            return 1
+    if args.status:
+        import stealth_engine
+        here, newest = os.path.join(ENGINE_DIR, 'chrome.exe'), newest_release(fetch_all_releases(force_refresh=True))
+        print(f"Installed: {stealth_engine._detect_installed_chromium_version(here)[1] if os.path.exists(here) else 'none'}. Newest: {newest['version'] if newest else 'unknown'}. GhostCore was tested with series {TESTED_MAJOR}.")
+        if newest and version_key(newest['version'])[0] > TESTED_MAJOR:
+            print(f"Series {newest['major']} is newer than that: look at a profile with it first (Check this profile).")
+        return 0
+    return 0 if download_and_setup_portable_chromium(force_interactive=args.interactive, chosen_version=args.version) else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

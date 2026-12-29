@@ -28,9 +28,9 @@ class Names(unittest.TestCase):
 class TheMenu(unittest.TestCase):
     def menu(self, running=(), starting=(), used=None):
         profiles = [{'id': f'p-{n}', 'name': name} for n, name in enumerate(['Zebra', 'alpha', 'Mail & Co', ''])]
-        with mock.patch.multiple(server, running_processes={p: {'pid': 100 + n} for n, p in enumerate(running)}, _launching={p: None for p in starting}, load_profiles=lambda: profiles,
+        with h.patched(running_processes={p: {'pid': 100 + n} for n, p in enumerate(running)}, _launching={p: None for p in starting}, load_profiles=lambda: profiles,
                                  _last_used=lambda: used or {}, sweep_closed_browsers=lambda: None):
-            return server.icon_menu()
+            return server.tray_icon.icon_menu()
 
     def texts(self, items):
         return [None if i is tray.LINE else (i.text, self.texts(i.sub)) if i.sub is not None else i.text for i in items]
@@ -38,7 +38,7 @@ class TheMenu(unittest.TestCase):
     def test_nothing_open(self):
         items = self.menu(used={'p-2': 50, 'p-0': 40})
         self.assertEqual(self.texts(items), ['Open the dashboard', None, 'No profile is open', ('Start a profile', ['Mail & Co', 'Zebra', 'alpha', 'p-3']), None, 'Show the log', 'Exit GhostCore'])
-        self.assertTrue(items[0].main and items[0].do is server.open_dashboard)
+        self.assertTrue(items[0].main and items[0].do is server.tray_icon.open_dashboard)
         self.assertIsNone(items[2].do, 'it is only a text')
 
     def test_open_ones_with_what_can_be_done(self):
@@ -57,24 +57,24 @@ class TheMenu(unittest.TestCase):
         for count, answer, wanted in ((0, None, [True]), (1, 'yes', [True]), (2, 'no', [False]), (2, 'cancel', [])):
             ended, icon = [], mock.Mock()
             icon.ask.return_value = answer
-            with mock.patch.multiple(server, running_processes={str(n): {} for n in range(count)}, _icon={'tray': icon}, end_program=ended.append):
-                server._exit_from_icon()
+            with h.patched(running_processes={str(n): {} for n in range(count)}, _icon={'tray': icon}, end_program=ended.append):
+                server.tray_icon._exit_from_icon()
             self.assertEqual((ended, icon.ask.called), (wanted, count > 0), (count, answer))
 
     def test_a_start_that_fails_is_told_by_the_icon(self):
         for error, title, opened in (({'text': 'The proxy does not answer.'}, 'Shop: not started', 0), ({'text': 'Another country.', 'ask': 'country'}, 'Shop: waits for your yes', 1)):
             icon, pages = mock.Mock(), []
-            with mock.patch.multiple(server, _icon={'tray': icon}, launch_errors={'p-1': error}, _launching={}, api_launch=lambda req, data: {}, open_dashboard=lambda: pages.append(1)):
-                server._start_from_icon('p-1', 'Shop')
+            with h.patched(_icon={'tray': icon}, launch_errors={'p-1': error}, _launching={}, api_launch=lambda req, data: {}, open_dashboard=lambda: pages.append(1)):
+                server.tray_icon._start_from_icon('p-1', 'Shop')
             icon.say.assert_called_once_with(title, error['text'])
             self.assertEqual(len(pages), opened)
         icon = mock.Mock()
-        with mock.patch.multiple(server, _icon={'tray': icon}, api_launch=mock.Mock(side_effect=server.ApiError(500, 'No engine.'))):
-            server._start_from_icon('p-1', 'Shop')
+        with h.patched(_icon={'tray': icon}, api_launch=mock.Mock(side_effect=server.api.ApiError(500, 'No engine.'))):
+            server.tray_icon._start_from_icon('p-1', 'Shop')
         icon.say.assert_called_once_with('Shop: not started', 'No engine.')
         icon = mock.Mock()
-        with mock.patch.multiple(server, _icon={'tray': icon}, launch_errors={}, _launching={}, api_launch=lambda req, data: {}, running_processes={'p-1': {'warnings': ['Another address.']}}):
-            server._start_from_icon('p-1', 'Shop')
+        with h.patched(_icon={'tray': icon}, launch_errors={}, _launching={}, api_launch=lambda req, data: {}, running_processes={'p-1': {'warnings': ['Another address.']}}):
+            server.tray_icon._start_from_icon('p-1', 'Shop')
         icon.say.assert_called_once_with('Shop', 'Another address.')
 
 
@@ -127,7 +127,7 @@ class ASecondStart(unittest.TestCase):
             if path == '/api/session/login-code':
                 self.assertGreaterEqual(timeout, 15, 'one that is just starting on a slow PC answers late, and would be taken for an old one')
             return answers.get(path, (None, {}))
-        with mock.patch.multiple(server, _ask_local=ask, _wait_for_free_port=lambda seconds: free, _open_in_browser=opened.append, _listening_pids=lambda port: [4711], _process_image_name=lambda pid: 'other.exe'), \
+        with h.patched(_ask_local=ask, _wait_for_free_port=lambda seconds: free, _open_in_browser=opened.append, _listening_pids=lambda port: [4711], _process_image_name=lambda pid: 'other.exe'), \
                 mock.patch.object(server.cdp_client, 'kill_process_tree', side_effect=AssertionError('nothing is killed')), mock.patch('builtins.print', lambda *a, **k: said.append(' '.join(a))):
             with self.assertLogs(server.logger, 'ERROR') if not answers else mock.MagicMock():
                 return server.hand_over(), asked, opened, ' '.join(said)
@@ -199,7 +199,7 @@ class AfterLaunch(unittest.TestCase):
 
     def launch(self, front, **patches):
         profile, laid = {'id': 'prof-t', 'name': 'Shop'}, patches.pop('lay_on_top', mock.Mock(return_value=True))
-        with mock.patch.multiple(server, load_profiles=lambda: [profile], open_profile=lambda *a, **k: {'pid': 77, 'port': None, 'notes': [], 'warnings': []}, running_processes={}, launch_errors={}), \
+        with h.patched(load_profiles=lambda: [profile], open_profile=lambda *a, **k: {'pid': 77, 'port': None, 'notes': [], 'warnings': []}, running_processes={}, launch_errors={}), \
                 mock.patch.multiple(tray, AVAILABLE=patches.get('windows', True), lay_on_top=laid), mock.patch.object(server.time, 'sleep'):
             server._launch_in_background(profile, None, front=front)
             return laid, dict(server.launch_errors), sorted(server.running_processes)

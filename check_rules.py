@@ -370,19 +370,25 @@ def judge(native, ghost, exp):
     ck('every plugin holds MimeType objects only, and the MIME types are the untouched browser\'s', sg.get('pluginValuesOk') is True and sg.get('mimeTypes') == sn.get('mimeTypes'), (sg.get('pluginValuesOk'), sg.get('mimeTypes'), sn.get('mimeTypes')))
     ck('performance timeline shows no extension files', sg.get('resEntriesExt') == 0, sg.get('resEntriesExt'))
 
-    # ---- canvas: consistent inside, different from the real machine
+    # ---- canvas: consistent inside; different from the real machine, or (a profile without noise) exactly like it
     about('canvas')
+    noise = exp.get('noise', True)
+
+    def own(what, mine, plain):
+        name = what + (' is the profile\'s own, not this PC\'s' if noise else ' is this PC\'s own, untouched: this profile has no noise')
+        ck(name, mine is not None and (mine != plain) == noise, (mine, plain))
     cg, cn = ghost.get('canvas', {}), native.get('canvas', {})
     ev, co = ghost.get('evasion', {}), ghost.get('coherence', {})
     ck('a solid fill reads back exactly', cg.get('solidBadPixels') == 0, cg.get('solidBadPixels'))
     ck('hard-edged colour blocks come back exact through toDataURL (Pixelscan\'s canvas noise test)', cg.get('colourBlocksBad') == 0 and cg.get('colourBlocksSame') is True, (cg.get('colourBlocksBad'), cg.get('colourBlocksSame')))
-    ck('the canvas hash differs from the real machine (noise is active)', cg.get('mainHash') != cn.get('mainHash'), cg.get('mainHash'))
+    own('the picture on a canvas', cg.get('mainHash'), cn.get('mainHash'))
     ck('reading a region equals reading the whole canvas', cg.get('roiDiffPixels') == 0, cg.get('roiDiffPixels'))
     ck('reading twice gives the same bytes', cg.get('repeatDiffBytes') == 0, cg.get('repeatDiffBytes'))
     ck('toDataURL matches getImageData', cg.get('dataUrlVsGetImageDataBytes') == 0, cg.get('dataUrlVsGetImageDataBytes'))
     ck('toBlob equals toDataURL', cg.get('blobEqualsDataUrl') is True, cg.get('blobEqualsDataUrl'))
-    ck('an OffscreenCanvas draws the same noisy picture', cg.get('offscreenVsMainBytes') == 0, cg.get('offscreenVsMainBytes'))
-    ck('an attached canvas gets the same noise as a detached one', ev.get('connectedEqualsDetached') is True and ev.get('connectedHash') != native.get('evasion', {}).get('connectedHash'), (ev.get('connectedEqualsDetached'), ev.get('connectedHash')))
+    ck('an OffscreenCanvas draws the same picture', cg.get('offscreenVsMainBytes') == 0, cg.get('offscreenVsMainBytes'))
+    ck('a canvas in the page shows the same picture as one outside it', ev.get('connectedEqualsDetached') is True, ev.get('connectedEqualsDetached'))
+    own('the picture on a canvas in the page', ev.get('connectedHash'), native.get('evasion', {}).get('connectedHash'))
     ck('copying a canvas does not change it', ev.get('drawImageTaintEqualsDetached') is True, ev.get('drawImageTaintEqualsDetached'))
     ex, exn = (r.get('exact') if isinstance(r.get('exact'), dict) else {} for r in (ghost, native))
 
@@ -396,7 +402,7 @@ def judge(native, ghost, exp):
         ck('an even area next to text keeps its exact colour', ex.get('evenArea') == 0, ex.get('evenArea'))
         for size, what in (('small', 'small canvas'), ('large', 'large canvas')):
             g, n = ex.get(size) or {}, exn.get(size) or {}
-            ck(f'{what}: the picture is not the PC\'s own', g.get('hash') is not None and g.get('hash') != n.get('hash'), (g.get('hash'), n.get('hash')))
+            own(f'{what}: the picture', g.get('hash'), n.get('hash'))
             ck(f'{what}: a copy, an ImageBitmap and a canvas called "captcha" show the same picture', g.get('hash') == g.get('copyHash') == g.get('bitmapHash') == g.get('namedHash') is not None, (g.get('hash'), g.get('copyHash'), g.get('bitmapHash'), g.get('namedHash')))
             # Graphics card and processor round half-transparent colours differently, and Chrome changes from one to the other while a page reads: that much the untouched
             # browser differs too.
@@ -410,9 +416,9 @@ def judge(native, ghost, exp):
         ck('a hidden frame, the connection, the keyboard and silence answer as in the untouched browser', ghost.get('madeUp') == native.get('madeUp'), (ghost.get('madeUp'), native.get('madeUp')), of='traces')
     sg, sn = ghost.get('canvasSizes') or {}, native.get('canvasSizes') or {}
     for size in ('240x60', '21x120', '300x60'):
-        ck(f'a {size} canvas (classic tests such as BrowserLeaks draw at these sizes) carries the noise', sg.get(size) is not None and sg.get(size) != sn.get(size), (sg.get(size), sn.get(size)))
+        own(f'the picture on a {size} canvas (classic tests such as BrowserLeaks draw at these sizes)', sg.get(size), sn.get(size))
     sf, sfn = ghost.get('scriptlessFrame') or {}, native.get('scriptlessFrame') or {}
-    ck('a canvas drawn in a <iframe sandbox="allow-same-origin"> (BrowserLeaks) carries the noise', sf.get('canvasHash') is not None and sf.get('canvasHash') != sfn.get('canvasHash'), (sf.get('canvasHash'), sfn.get('canvasHash')))
+    own('a picture drawn in a <iframe sandbox="allow-same-origin"> (BrowserLeaks)', sf.get('canvasHash'), sfn.get('canvasHash'))
     ck('...and is the same picture the page itself gets for that drawing', sf.get('canvasHash') is not None and sf.get('canvasHash') == sf.get('mainCanvasHash'), (sf.get('canvasHash'), sf.get('mainCanvasHash')))
     ck('that frame reports the same GPU and core count as the page', sf.get('glRenderer') == sf.get('mainGlRenderer') and sf.get('cores') == sf.get('mainCores'), (sf.get('glRenderer'), sf.get('mainGlRenderer'), sf.get('cores'), sf.get('mainCores')), of='everywhere')
     cr, crn = ghost.get('canvasRules') or {}, native.get('canvasRules') or {}
@@ -425,8 +431,13 @@ def judge(native, ghost, exp):
     ck('WebGL readPixels equals toDataURL of the same canvas', co.get('glReadVsUrlDiffPixels') == 0, co.get('glReadVsUrlDiffPixels'))
     ck('WebGL readPixels twice gives the same bytes', co.get('glRepeatDiffBytes') == 0, co.get('glRepeatDiffBytes'))
     ck('a flat WebGL clear colour reads back exactly', cg.get('glSolidDistinct') == 1 and cg.get('glSolidSample') == cn.get('glSolidSample'), (cg.get('glSolidDistinct'), cg.get('glSolidSample')))
+    gp, gpn = ({} if not isinstance(r.get('glPicture'), dict) else r['glPicture'] for r in (ghost, native))
+    if gpn.get('hash'):                               # wave 5, round 6; not without WebGL 2
+        own('a picture the graphics card calculates (WebGL 2)', gp.get('hash'), gpn['hash'])
+        ck('it is the same picture when it is read into a buffer of the graphics card, whole and in part', gp.get('buffer') == [0, 0], (gp.get('buffer'), gpn.get('buffer')))
+        alike('it is the same picture through toDataURL', gp, gpn, 'fromUrl')
     wk = ctx.get('worker') if isinstance(ctx.get('worker'), dict) else {}
-    ck('a worker draws the same noisy picture as the page', wk.get('canvasHash') == cg.get('mainHash'), (wk.get('canvasHash'), cg.get('mainHash')))
+    ck('a worker draws the same picture as the page', wk.get('canvasHash') == cg.get('mainHash'), (wk.get('canvasHash'), cg.get('mainHash')))
     ck('reads of 1x1 to 7x7 pixels equal the same pixels of a whole read', ev.get('tinyVsBigDiff') == 0, '%s of %s' % (ev.get('tinyVsBigDiff'), ev.get('tinyVsBigTotal')))
     ck('a part of a WebGL picture equals the same pixels of a whole read', co.get('glSubVsWholeDiffPixels') == 0, co.get('glSubVsWholeDiffPixels'))
 
@@ -436,7 +447,7 @@ def judge(native, ghost, exp):
         ck('audio: reading the same buffer repeatedly is stable', au.get('stableReads') is True, au)
         ck('audio: copyFromChannel equals getChannelData', au.get('copyVsGetDiff') == 0 and au.get('copyFirstThenGetDiff') == 0, au)
         nau = native['audio'] if isinstance(native.get('audio'), dict) else {}
-        ck('audio: the sum differs from the real machine (noise is active)', au.get('sum1') != nau.get('sum1'), au.get('sum1'))
+        own('audio: a rendered sound', au.get('sum1'), nau.get('sum1'))
         ck('audio: the silent start of a rendered signal stays exactly zero, as in the untouched browser', au.get('zeroHead') == nau.get('zeroHead'), (au.get('zeroHead'), nau.get('zeroHead')))
         ck('audio: samples the page wrote itself read back exactly', au.get('trapDiff') == 0, au.get('trapDiff'))
     else:

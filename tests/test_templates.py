@@ -17,16 +17,16 @@ PLAIN = {'machine': '', 'proxy': 'none', 'country': '', 'languages': '', 'webrtc
 
 class WhatGetsIn(unittest.TestCase):
     def test_everything_that_is_known(self):
-        t = server._checked_template(FULL)
+        t = server.api_input._checked_template(FULL)
         self.assertRegex(t.pop('id'), r'^tpl-[0-9a-f]{12}$')
         self.assertEqual(t, dict(FULL, languages='de-DE,de;q=0.9'))
 
     def test_only_a_name_is_needed(self):
-        t = server._checked_template({'name': '  Every \t day\x00 '})
+        t = server.api_input._checked_template({'name': '  Every \t day\x00 '})
         self.assertEqual({k: v for k, v in t.items() if k != 'id'}, dict(PLAIN, name='Every day'))
 
     def test_nothing_else_gets_in(self):
-        t = server._checked_template({'name': 'x', 'proxy': 'socks5://a:b@c', 'country': 'DE', 'machine': 'Mac', 'webrtc': 5, 'throwAway': 'yes', 'keepCache': None, 'password': 'p', 'id': '../../x', 'automationPort': True})
+        t = server.api_input._checked_template({'name': 'x', 'proxy': 'socks5://a:b@c', 'country': 'DE', 'machine': 'Mac', 'webrtc': 5, 'throwAway': 'yes', 'keepCache': None, 'password': 'p', 'id': '../../x', 'automationPort': True})
         self.assertRegex(t.pop('id'), r'^tpl-')
         self.assertEqual(t, dict(PLAIN, name='x'), 'a country belongs to a proxy, an open door to nothing here')
 
@@ -34,8 +34,8 @@ class WhatGetsIn(unittest.TestCase):
         for more, part in (({'name': ' '}, 'needs a name'), ({'startUrl': 'example.com'}, 'full address'), ({'startUrl': 'javascript:alert(1)'}, 'full address'), ({'startUrl': 'file:///C:/'}, 'full address'),
                            ({'languages': 'German'}, 'list of languages'), ({'languages': 'de,,en'}, 'list of languages'), ({'extensions': 'C:\\x'}, 'damaged'), ({'extensions': [1]}, 'damaged'),
                            ({'extensions': ['C:\\a,b']}, 'comma'), ({'extensions': [f'C:\\{n}' for n in range(51)]}, '50 extensions')):
-            with self.assertRaises(server.ApiError) as wrong:
-                server._checked_template(dict({'name': 'x'}, **more))
+            with self.assertRaises(server.api.ApiError) as wrong:
+                server.api_input._checked_template(dict({'name': 'x'}, **more))
             self.assertIn(part, str(wrong.exception), more)
 
 

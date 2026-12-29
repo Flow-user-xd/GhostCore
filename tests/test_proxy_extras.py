@@ -75,13 +75,13 @@ class Sealed(unittest.TestCase):
         self.assertTrue(server.has_foreign_login(px))
         self.assertEqual({k: server.without_foreign_login(px)[k] for k in ('username', 'password', 'ip')}, {'username': '', 'password': '', 'ip': '203.0.113.5'})
         self.assertFalse(server.has_foreign_login(PX))
-        self.assertEqual(server.test_single_proxy(px)['error'], server.FOREIGN_LOGIN)
-        self.assertEqual(server._proxy_line(px), 'socks5://203.0.113.5:1080')
+        self.assertEqual(server.proxy_tests.test_single_proxy(px)['error'], server.FOREIGN_LOGIN)
+        self.assertEqual(server.api._proxy_line(px), 'socks5://203.0.113.5:1080')
         arguments, notes = server.launch_arguments(h.profile('p-1', proxy=dict(px, enabled=True)))
         self.assertEqual((arguments['proxy_user'], arguments['proxy_pass'], arguments['proxy_str']), ('', '', 'socks5://203.0.113.5:1080'))
         self.assertIn('another Windows user', ' '.join(notes))
-        with mock.patch.multiple(server, load_profiles=lambda: [h.profile('p-1', proxy=dict(px, enabled=True))], load_proxies=lambda: [dict(px, rotateUrl=foreign['password'])], load_templates=lambda: []):
-            text = json.dumps(server.backup_content(True))
+        with h.patched(load_profiles=lambda: [h.profile('p-1', proxy=dict(px, enabled=True))], load_proxies=lambda: [dict(px, rotateUrl=foreign['password'])], load_templates=lambda: []):
+            text = json.dumps(server.api.backup_content(True))
         self.assertNotIn(secure_store.PREFIX, text)
         self.assertEqual(secure_store.protect_all([px]), [px], 'saving the list again keeps it for the one who can open it')
 
@@ -112,7 +112,7 @@ class EncryptedOnly(up.Base):
     def test_only_for_https(self):
         self.assertFalse(pb.ProxyBridge('SOCKS5', '127.0.0.1', 1, tls_only=True).tls_only)
         for px, left in (({'type': 'HTTPS', 'tlsOnly': True}, True), ({'type': 'HTTPS', 'tlsOnly': 'yes'}, None), ({'type': 'HTTP', 'tlsOnly': True}, None), ({'type': 'https', 'tlsOnly': True}, True)):
-            server._only_real_https(px)
+            server.api_input._only_real_https(px)
             self.assertEqual(px.get('tlsOnly'), left, px)
 
 
@@ -183,17 +183,17 @@ class NewAddress(unittest.TestCase):
         self.addCleanup(patch.stop)
 
     def test_opening_the_link(self):
-        self.assertEqual(server._open_link(self.base + '/ok?key=1'), '{"status": "ok"}')
-        self.assertEqual(server._open_link(self.base + '/html'), 'New IP in 10 s')
-        self.assertEqual(server._open_link(self.base + '/there'), '{"status": "ok"}')
+        self.assertEqual(server.proxy_tests._open_link(self.base + '/ok?key=1'), '{"status": "ok"}')
+        self.assertEqual(server.proxy_tests._open_link(self.base + '/html'), 'New IP in 10 s')
+        self.assertEqual(server.proxy_tests._open_link(self.base + '/there'), '{"status": "ok"}')
         self.assertEqual([p for p, _agent in Seller.asked], ['/ok?key=1', '/html', '/there', '/ok?again'])
         self.assertNotIn('Python', Seller.asked[0][1])
         for path, words in (('/soon', 'HTTP 429): Please wait 120 seconds'), ('/file', 'HTTP 302')):
-            with self.assertRaises(server.ApiError) as e:
-                server._open_link(self.base + path)
+            with self.assertRaises(server.api.ApiError) as e:
+                server.proxy_tests._open_link(self.base + path)
             self.assertIn(words, str(e.exception))
-        with self.assertRaises(server.ApiError) as e:
-            server._open_link('http://127.0.0.1:1/')
+        with self.assertRaises(server.api.ApiError) as e:
+            server.proxy_tests._open_link('http://127.0.0.1:1/')
         self.assertIn('could not be opened', str(e.exception))
 
     def rotate(self, addresses, link='/ok', lookups=True):
@@ -202,19 +202,19 @@ class NewAddress(unittest.TestCase):
         look = lambda px, fresh=False: (lambda ip: {'exitIp': ip} if ip else None)(looks.pop(0) if len(looks) > 1 else looks[0])
         found = {'ip': PX['ip'], 'port': PX['port'], 'status': 'online', 'error': None, 'location': 'Berlin, Germany', 'network': 'x', 'networkKind': 'isp', 'latency': 5, 'detectedType': 'SOCKS5'}
         clock = mock.Mock(time=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s))
-        with mock.patch.multiple(server, resolve_exit_geo=look, test_single_proxy=lambda px: found, _remember_test_results=lambda r: None, _health_of=lambda px, r: None, GEO_LOOKUP_ENABLED=lookups), \
-                mock.patch.object(server, 'time', clock):
-            return server.new_address(dict(PX, rotateUrl=self.base + link)), now[0] - 1000
+        with h.patched(resolve_exit_geo=look, test_single_proxy=lambda px: found, _remember_test_results=lambda r: None, _health_of=lambda px, r: None, GEO_LOOKUP_ENABLED=lookups), \
+                mock.patch.object(server.proxy_tests, 'time', clock):
+            return server.proxy_tests.new_address(dict(PX, rotateUrl=self.base + link)), now[0] - 1000
 
     def test_it_waits_until_the_address_is_another_one(self):
         got, took = self.rotate(['198.51.100.1', '198.51.100.1', None, None, '198.51.100.9'])
         self.assertEqual((got['before'], got['after'], got['changed'], got['location'], got['said']), ('198.51.100.1', '198.51.100.9', True, 'Berlin, Germany', '{"status": "ok"}'))
-        self.assertEqual(took, 3 * server.ROTATE_PAUSE)
+        self.assertEqual(took, 3 * server.proxy_tests.ROTATE_PAUSE)
 
     def test_nothing_changes(self):
         got, took = self.rotate(['198.51.100.1'])
         self.assertEqual((got['after'], got['changed']), ('198.51.100.1', False))
-        self.assertGreaterEqual(took, server.ROTATE_WAIT)
+        self.assertGreaterEqual(took, server.proxy_tests.ROTATE_WAIT)
         got, _took = self.rotate(['198.51.100.1', None])
         self.assertEqual((got['after'], got['changed']), ('', False), 'it has not come back')
 
@@ -243,7 +243,7 @@ class NewAddress(unittest.TestCase):
 
     def test_a_profile_gets_the_proxy_and_not_the_notes_about_it(self):
         p = h.profile('p-1', proxy=dict(PX, enabled=True, label='x', group='y', rotateUrl='https://z.example/', tlsOnly=True))
-        server._checked_profiles([p])
+        server.api_input._checked_profiles([p])
         self.assertEqual({k for k in p['proxy'] if k in ('label', 'group', 'rotateUrl', 'tlsOnly')}, set())
 
 

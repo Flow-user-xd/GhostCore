@@ -20,7 +20,7 @@ HOME = {'network': 'Deutsche Telekom AG', 'networkKind': 'isp'}
 
 
 def read(connection):
-    return server._sanitize_geo(server._geo_from_ipwho(dict(ANSWER, connection=connection)))
+    return server.places._sanitize_geo(server.places._geo_from_ipwho(dict(ANSWER, connection=connection)))
 
 
 class TheAnswer(unittest.TestCase):
@@ -41,7 +41,7 @@ class TheAnswer(unittest.TestCase):
         self.assertEqual(len(read({'isp': 'x' * 500})['network']), 80)
 
     def test_the_second_service_only_knows_the_name(self):
-        geo = server._sanitize_geo(server._geo_from_ipinfo({'country': 'DE', 'city': 'Berlin', 'loc': '52.5,13.4', 'timezone': 'Europe/Berlin', 'org': 'AS3320 Deutsche Telekom AG'}))
+        geo = server.places._sanitize_geo(server.places._geo_from_ipinfo({'country': 'DE', 'city': 'Berlin', 'loc': '52.5,13.4', 'timezone': 'Europe/Berlin', 'org': 'AS3320 Deutsche Telekom AG'}))
         self.assertEqual((geo['network'], geo['networkKind']), ('Deutsche Telekom AG', ''))
 
     def test_in_words(self):
@@ -55,8 +55,8 @@ class ATest(unittest.TestCase):
 
     def result(self, exit_geo, entry=None):
         with mock.patch.object(server.geo_lookup, 'check_proxy', lambda *a, **more: {'online': True, 'type': 'SOCKS5', 'latency': 90, 'notice': ''}), \
-                mock.patch.object(server, 'resolve_exit_geo', lambda px: exit_geo), mock.patch.object(server, 'resolve_ip_geolocation', lambda ip: dict(entry or {'known': False})):
-            return server.test_single_proxy(dict(PROXY, id='px-1'))
+                mock.patch.object(server.places, 'resolve_exit_geo', lambda px: exit_geo), mock.patch.object(server.places, 'resolve_ip_geolocation', lambda ip: dict(entry or {'known': False})):
+            return server.proxy_tests.test_single_proxy(dict(PROXY, id='px-1'))
 
     def test_the_exit_counts_not_the_entry(self):
         r = self.result(dict(BERLIN, **HOME), HOSTING)
@@ -68,10 +68,10 @@ class ATest(unittest.TestCase):
         saved = [dict(PROXY, id='px-1', location='old')]
         written = []
         with mock.patch.object(server, 'load_proxies', lambda: [dict(p) for p in saved]), mock.patch.object(server, 'save_proxies', written.append):
-            server._remember_test_results([self.result(dict(BERLIN, **HOSTING))])
+            server.proxy_tests._remember_test_results([self.result(dict(BERLIN, **HOSTING))])
             self.assertEqual((written[0][0]['network'], written[0][0]['networkKind'], written[0][0]['exitIp']), ('Example Hosting GmbH', 'hosting', BERLIN['exitIp']))
             saved[0] = written[0][0]
-            server._remember_test_results([self.result(None)])
+            server.proxy_tests._remember_test_results([self.result(None)])
         self.assertEqual(len(written), 1, 'a lookup that failed changes nothing')
 
 
@@ -125,8 +125,8 @@ class ACheck(unittest.TestCase):
 
     def test_the_line_about_the_real_proxy(self):
         def lines(seen):
-            with mock.patch.object(server, 'test_single_proxy', lambda px: {'status': 'online', 'latency': 90}), mock.patch.object(server, 'settings', {'killSwitch': False}):
-                return {f.name: f.detail for f in server._real_proxy(profile('p1', proxy=dict(PROXY)), seen, [])}
+            with mock.patch.object(server.proxy_tests, 'test_single_proxy', lambda px: {'status': 'online', 'latency': 90}), mock.patch.object(server, 'settings', {'killSwitch': False}):
+                return {f.name: f.detail for f in server.check_run._real_proxy(profile('p1', proxy=dict(PROXY)), seen, [])}
         self.assertEqual(lines(dict(BERLIN, **HOSTING))['its address belongs to'], 'a hosting company (Example Hosting GmbH)')
         self.assertEqual(lines(dict(BERLIN, network='Only A Name', networkKind=''))['its address belongs to'], 'Only A Name')
         self.assertNotIn('its address belongs to', lines(BERLIN))

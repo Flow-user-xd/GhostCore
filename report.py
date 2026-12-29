@@ -165,7 +165,7 @@ def _check_lines(check, mask):
 
 
 def text(facts, mask, check=None, warnings=(), now=None):
-    """The whole report.  `facts`: [(what, value)]; `check`: the last check of a profile (server.py) or None; `warnings`: entries of the log."""
+    """The whole report.  `facts`: [(what, value)]; `check`: the last check of a profile (check_run.py) or None; `warnings`: entries of the log."""
     out = ['GhostCore report, ' + time.strftime('%d %b %Y, %H:%M', time.localtime(now or time.time())), '']
     out += [f'{name}: {mask(value)}' for name, value in facts]
     if check:

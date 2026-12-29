@@ -151,24 +151,37 @@
         });
       }
       if (!N) continue;
+      const bind = method(P, 'bindBuffer'), about = method(P, 'getBufferParameter'), load = method(P, 'getBufferSubData'), store = method(P, 'bufferSubData');
       // Only the picture on the canvas itself: a program that draws into a buffer of its own reads numbers from it (object picking, calculations), and so does one that
       // reads a handful of pixels.
       hook(P, 'readPixels', (original, self, args) => {
         for (let i = 0; i < 4 && i < args.length; i++) args[i] = plain(args[i]);
         const answer = apply(original, self, args);
         try {
-          const x = args[0] | 0, y = args[1] | 0, w = args[2] | 0, h = args[3] | 0, into = args[6], kind = into && tag(into);
-          if (w < 1 || h < 1 || w * h < 64 || +args[4] !== 6408 || +args[5] !== 5121 || (kind !== 'Uint8Array' && kind !== 'Uint8ClampedArray')) return answer;
+          const x = args[0] | 0, y = args[1] | 0, w = args[2] | 0, h = args[3] | 0, into = args[6], kind = into && tag(into), packed = isTwo && typeof into === 'number';
+          if (w < 1 || h < 1 || w * h < 64 || +args[4] !== 6408 || +args[5] !== 5121 || (kind !== 'Uint8Array' && kind !== 'Uint8ClampedArray' && !packed)) return answer;
           if (apply(getParameter, self, [isTwo ? 0x8CAA : 0x8CA6]) !== null) return answer;                                   // READ_FRAMEBUFFER_BINDING, FRAMEBUFFER_BINDING
           if (isTwo && (apply(getParameter, self, [0x0D02]) || apply(getParameter, self, [0x0D03]) || apply(getParameter, self, [0x0D04]))) return answer;   // rows laid out in
           if (w % 2 && apply(getParameter, self, [0x0D05]) === 8) return answer;                                                                            // a way of its own
           const W = apply(bufferWidth, self, []), H = apply(bufferHeight, self, []);
-          const view = new Uint8Array(into.buffer, into.byteOffset + (args.length > 7 ? args[7] >>> 0 : 0), w * h * 4);
-          if (x === 0 && y === 0 && w === W && h === H) { alter(view, w, h, 0, 0, 0, H, 0, true); return answer; }
-          const wide = w + 2 * RIM, high = h + 2 * RIM, around = new Uint8Array(wide * high * 4);
-          apply(readPixels, self, [x - RIM, y - RIM, wide, high, 6408, 5121, around]);
-          const hits = alter(around, wide, high, x - RIM, y - RIM, RIM, H, 0, true);
-          for (let i = 0; i < hits.length; i++) { const o = hits[i], t = inner(o, wide, w); for (let c = 0; c < 3; c++) view[t + c] = around[o + c]; }
+          const change = view => {
+            if (x === 0 && y === 0 && w === W && h === H) return alter(view, w, h, 0, 0, 0, H, 0, true);
+            const wide = w + 2 * RIM, high = h + 2 * RIM, around = new Uint8Array(wide * high * 4);
+            apply(readPixels, self, [x - RIM, y - RIM, wide, high, 6408, 5121, around]);
+            const hits = alter(around, wide, high, x - RIM, y - RIM, RIM, H, 0, true);
+            for (let i = 0; i < hits.length; i++) { const o = hits[i], t = inner(o, wide, w); for (let c = 0; c < 3; c++) view[t + c] = around[o + c]; }
+            return hits;
+          };
+          if (!packed) { change(new Uint8Array(into.buffer, into.byteOffset + (args.length > 7 ? args[7] >>> 0 : 0), w * h * 4)); return answer; }
+          // WebGL 2 can also read into a buffer of the graphics card (PIXEL_PACK_BUFFER), which the page looks at later.  The picture is taken out, gets its noise and goes
+          // back, so both ways show the same.  Nothing is done where the browser has refused.
+          const buffer = apply(getParameter, self, [0x88ED]), start = into - into % 1, view = new Uint8Array(w * h * 4);
+          if (!buffer || !(start >= 0) || start + view.length > apply(about, self, [0x88EB, 0x8764])) return answer;
+          apply(load, self, [0x88EB, start, view]);
+          let hits;
+          apply(bind, self, [0x88EB, null]);
+          try { hits = change(view); } finally { apply(bind, self, [0x88EB, buffer]); }
+          if (hits.length) apply(store, self, [0x88EB, start, view]);
         } catch (e) { fail(e); }
         return answer;
       });

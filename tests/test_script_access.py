@@ -94,9 +94,9 @@ class InTheServer(unittest.TestCase):
 
     def test_everything_else_is_closed(self):
         """Every address there is, also one that is added later."""
-        allowed = {('GET', p) for p in server.LIMITED_ROUTES['GET']} | {('POST', p) for p in server.LIMITED_ROUTES['POST']}
+        allowed = {('GET', p) for p in server.api.LIMITED_ROUTES['GET']} | {('POST', p) for p in server.api.LIMITED_ROUTES['POST']}
         self.assertEqual(allowed, {('GET', '/api/version'), ('GET', '/api/profiles'), ('GET', '/api/profiles/active'), ('POST', '/api/profiles/launch'), ('POST', '/api/profiles/stop')})
-        for method, routes in (('GET', server.GET_ROUTES), ('POST', server.POST_ROUTES), ('POST', server.RAW_ROUTES)):
+        for method, routes in (('GET', server.api.GET_ROUTES), ('POST', server.api.POST_ROUTES), ('POST', server.api.RAW_ROUTES)):
             for path in routes:
                 if (method, path) not in allowed:
                     status, answer = self.ask('drive', method, path, None if method == 'GET' else {})
@@ -114,10 +114,10 @@ class InTheServer(unittest.TestCase):
         def launch(req, data):
             opened.append(data)
             return {'success': True, 'pid': 'Port 9222', 'port': 9222, 'wsEndpoint': 'http://127.0.0.1:9222', 'userDataDir': 'C:/Users/me'}
-        with mock.patch.object(server, 'api_launch', launch):
-            got = {right: server.limited_launch(mock.Mock(limited=right), {'id': 'p-2', 'automation': right == 'drive', 'accept': ['killswitch'], 'front': True}) for right in ('run', 'drive')}
+        with mock.patch.object(server.api, 'api_launch', launch):
+            got = {right: server.api.limited_launch(mock.Mock(limited=right), {'id': 'p-2', 'automation': right == 'drive', 'accept': ['killswitch'], 'front': True}) for right in ('run', 'drive')}
         self.assertEqual(got, {'run': {'success': True}, 'drive': {'success': True, 'port': 9222, 'wsEndpoint': 'http://127.0.0.1:9222'}})
-        self.assertEqual(opened, [{'id': 'p-2', 'automation': False}, {'id': 'p-2', 'automation': True}], 'a yes comes from the person, never from such a script')
+        self.assertEqual(opened, [{'id': 'p-2', 'automation': False, 'password': None}, {'id': 'p-2', 'automation': True, 'password': None}], 'a yes comes from the person, never from such a script')
 
     def test_making_and_taking_back(self):
         status, answer = self.s.call('POST', '/api/scripts/add', {'name': '  a\nb ', 'right': 'run'})
