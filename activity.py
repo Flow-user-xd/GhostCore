@@ -85,7 +85,8 @@ class Activity:
         for name, e in (raw.get('exits') if isinstance(raw.get('exits'), dict) else {}).items():
             if isinstance(e, dict) and e.get('ip'):
                 data['exits'][name] = {'ip': _text(e['ip'], 45), 'countryCode': _text(e.get('countryCode'), 2), 'country': _text(e.get('country')), 'city': _text(e.get('city')),
-                                       'proxy': _text(e.get('proxy'), 300), 'at': _number(e.get('at')), 'moves': _number(e.get('moves')), 'jumps': _number(e.get('jumps'))}
+                                       'network': _text(e.get('network')), 'networkKind': e.get('networkKind') if e.get('networkKind') in tuple(NETWORKS) else '',
+                                       'proxy': _text(e.get('proxy'), 300), 'at': _number(e.get('at')), **{k: _number(e.get(k)) for k in ('moves', 'jumps', 'turns')}}
         for name, e in (raw.get('used') if isinstance(raw.get('used'), dict) else {}).items():
             if isinstance(e, dict) and _number(e.get('opened')):
                 data['used'][name] = {k: _number(e.get(k)) for k in ('opened', 'closed', 'times')}
@@ -153,9 +154,9 @@ class Activity:
             return dict(e) if e else None
 
     def all_exits(self):
-        """{profile id: {'ip', 'countryCode', 'country', 'city', 'at'}}"""
+        """{profile id: {'ip', 'countryCode', 'country', 'city', 'network', 'networkKind', 'at'}}"""
         with self._lock:
-            return {name: {k: e[k] for k in ('ip', 'countryCode', 'country', 'city', 'at')} for name, e in self._loaded()['exits'].items()}
+            return {name: {k: e[k] for k in ('ip', 'countryCode', 'country', 'city', 'network', 'networkKind', 'at')} for name, e in self._loaded()['exits'].items()}
 
     def forget_exits(self):
         with self._lock:
@@ -164,12 +165,14 @@ class Activity:
         self.save()
 
     def came_out(self, profile_id, place):
-        """The profile was started and comes out there: {'ip', 'countryCode', 'country', 'city', 'proxy'}."""
+        """The profile was started and comes out there: {'ip', 'countryCode', 'country', 'city', 'network', 'networkKind', 'proxy'}."""
         with self._lock:
             before, data = self.last_exit(profile_id) or {}, self._loaded()
             kind = exit_change(before, place)[0] if before else ''
-            data['exits'][profile_id] = {**{k: _text(place.get(k), 300) for k in ('ip', 'countryCode', 'country', 'city', 'proxy')}, 'at': int(time.time()),
-                                         'moves': before.get('moves', 0) + 1 if kind else 0, 'jumps': before.get('jumps', 0) + 1 if kind == 'country' else 0}
+            other = before.get('networkKind') and place.get('networkKind') and before['networkKind'] != place['networkKind']
+            data['exits'][profile_id] = {**{k: _text(place.get(k), 300) for k in ('ip', 'countryCode', 'country', 'city', 'network', 'networkKind', 'proxy')}, 'at': int(time.time()),
+                                         'moves': before.get('moves', 0) + 1 if kind else 0, 'jumps': before.get('jumps', 0) + 1 if kind == 'country' else 0,
+                                         'turns': before.get('turns', 0) + 1 if other else 0}
             self._changed = True
         self.save()
 
@@ -247,14 +250,27 @@ def where(place, with_address=True):
     return f"{name} ({place['ip']})" if with_address else name
 
 
+# Whose address it is, in the words of the lookup service.  Websites look it up in lists like that one.
+NETWORKS = {'hosting': 'a hosting company', 'isp': 'an internet provider', 'business': 'a company', 'education': 'a school or university', 'government': 'a public authority'}
+
+
+def whose(place):
+    """'a hosting company (M247 Europe SRL)', or '' when the lookup service did not say."""
+    kind = NETWORKS.get(place.get('networkKind'))
+    return f"{kind} ({place['network']})" if kind and place.get('network') else kind or ''
+
+
 def exit_change(before, now):
-    """What is different from the last start: ('country' | 'address' | '', a sentence for the person)."""
+    """What is different from the last start: ('country' | 'network' | 'address' | '', a sentence for the person)."""
     if not before or not now or not now.get('ip') or _network(before.get('ip')) == _network(now['ip']):
         return '', ''                    # (the same address stays the same address, also when another lookup service places it in another country)
     new_proxy = before.get('proxy') != now.get('proxy')
     if before.get('countryCode') and now.get('countryCode') and before['countryCode'] != now['countryCode']:
         return 'country', (f"This profile now comes out in {where(now)}{', with its new proxy' if new_proxy else ''}. At its last start {when(before.get('at', 0))} it was "
                            f"{where(before)}. A website where it is logged in may ask for a security check.")
+    if before.get('networkKind') == 'isp' and now.get('networkKind') == 'hosting':
+        return 'network', (f"This profile now comes out at an address of {whose(now)}{', with its new proxy' if new_proxy else ''}. At its last start {when(before.get('at', 0))} it was one of "
+                           f"{whose(before)}. Many websites are stricter with addresses of hosting companies.")
     if not new_proxy:
         return 'address', f"The proxy gave this profile another address in the same country: {now['ip']}. At its last start {when(before.get('at', 0))} it was {before['ip']}."
     return '', ''
@@ -262,7 +278,7 @@ def exit_change(before, now):
 
 def changes_all_the_time(before, kind):
     """A rotating proxy: the address (or even the country) was another one at the last start too.  Saying it at every start would only teach people not to look."""
-    return bool(before) and (before.get('jumps', 0) >= 2 if kind == 'country' else before.get('moves', 0) >= 1)
+    return bool(before) and {'country': before.get('jumps', 0) >= 2, 'network': before.get('turns', 0) >= 2}.get(kind, before.get('moves', 0) >= 1)
 
 
 def shared_exit(ip, others):

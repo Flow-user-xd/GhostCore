@@ -80,8 +80,8 @@ class FunctionsPrintAsNative(unittest.TestCase):
 
     def test_every_replaced_function_has_a_literal_of_its_own_name(self):
         js = read('ghostcore_extension', 'inject.js')
-        methods = re.findall(r'^    (\w+): f => \(\{ (\w+)/\*far\*/\(\.\.\.args\) \{ return f\(this, args\); \} \}\)\.(\w+),?(?: +// without DevTools)?$', js, re.M)
-        getters = re.findall(r"^    (\w+): f => getterIn\(\{ get (\w+)/\*far\*/\(\) \{ return f\(this\); \} \}, '(\w+)'\),?(?: +// without DevTools)?$", js, re.M)
+        methods = re.findall(r'^    (\w+): f => \(\{ (\w+)/\*far\*/\(\.\.\.args\) \{ return f\(this, args\); \} \}\)\.(\w+),?(?: +// (?:without DevTools|for voices))?$', js, re.M)
+        getters = re.findall(r"^    (\w+): f => getterIn\(\{ get (\w+)/\*far\*/\(\) \{ return f\(this\); \} \}, '(\w+)'\),?(?: +// (?:without DevTools|for voices))?$", js, re.M)
         self.assertEqual(len(methods) + len(getters), len(re.findall(r'\w/\*far\*/\(', js)))
         for name, literal, taken in methods + getters:
             self.assertEqual((name, name), (literal, taken))

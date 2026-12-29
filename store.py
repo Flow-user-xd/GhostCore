@@ -1,6 +1,6 @@
 """GhostCore JSON store: one lock, atomic writes, rotating backups, recovery from a damaged file.
 
-Used for profiles.json, proxies.json, settings.json and activity.json (that one without backups). The file format is unchanged
+Used for profiles.json, proxies.json, templates.json, settings.json and activity.json (that one without backups). The file format is unchanged
 (a plain JSON document), so older tools and the secret scanner keep working.
 
 Guarantees
@@ -16,6 +16,7 @@ Guarantees
     the last good content is used; the file is never moved away for that.
   * A main file that has disappeared while its backup is still there is restored from it.
   * The first change of a day puts a copy of the state before it into backups/<name>-<date>.json (the newest 14 are kept).
+  * scrub() takes something out of all these copies: for what the person was promised to be erased for good.
 """
 import copy
 import datetime
@@ -139,10 +140,11 @@ class JsonStore:
         except OSError:
             pass
 
-    def _swap_in(self, payload, before_replace=None):
-        """Temporary file, flush to disk, then replace: the main file is always either the old or the new content.
+    def _swap_in(self, payload, before_replace=None, path=None):
+        """Temporary file, flush to disk, then replace: the main file (or the copy at `path`) is always either the old or the new content.
         `before_replace` runs once the new content is safely on the disk (a full disk has failed by then)."""
-        tmp = f"{self.path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        path = path or self.path
+        tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
         try:
             with open(tmp, 'wb') as f:
                 f.write(payload)
@@ -150,7 +152,7 @@ class JsonStore:
                 os.fsync(f.fileno())
             if before_replace:
                 before_replace()
-            self._replace(tmp, self.path)
+            self._replace(tmp, path)
         finally:
             try:
                 if os.path.exists(tmp):
@@ -180,6 +182,28 @@ class JsonStore:
             new_data = data if result is None else result
             self.write(new_data)
             return new_data
+
+    def scrub(self, fn):
+        """Take something out of the backups and the daily copies too: fn(data) returns the document without it, or None when it is not in there.  The main file is left alone.
+        Returns the names of the copies that could not be changed."""
+        folder, stem = os.path.join(os.path.dirname(self.path) or '.', DAILY_FOLDER), os.path.splitext(os.path.basename(self.path))[0]
+        failed = []
+        with self.lock:
+            try:
+                daily = [os.path.join(folder, n) for n in sorted(os.listdir(folder)) if n.startswith(stem + '-') and n.endswith('.json')]
+            except OSError:
+                daily = []
+            for path in self._backup_paths() + daily:
+                try:
+                    data = fn(self._parse_patiently(path))
+                    if data is not None:
+                        self._swap_in(json.dumps(data, indent=2).encode('utf-8'), path=path)
+                except (FileNotFoundError, ValueError):          # not there, or damaged (nobody can read anything out of it with GhostCore)
+                    continue
+                except OSError as exc:
+                    self._log('warning', f"{os.path.basename(path)} could not be changed: {exc}")
+                    failed.append(os.path.basename(path))
+        return failed
 
     @staticmethod
     def _replace(src, dst, attempts=6):

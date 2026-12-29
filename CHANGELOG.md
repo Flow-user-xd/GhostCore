@@ -1,5 +1,54 @@
 # Changelog
 
+## Wave 5, after round 5 - windows that open in the background (29 Dec 2026)
+
+Found by the user: "Check this profile" ended with "did not finish the test page" every time, while its window lay behind the dashboard.
+
+### Fixed
+
+- **The check works behind other windows.** Windows puts the window of a program nobody works with behind the others. Chromium stops drawing in a window that is completely covered and tells its page that it is hidden; the test page then waited
+  for a picture that never came. It does not need a visible window any more, and during a check (only there) a covered window counts as visible.
+- **"Launch" shows the window of the profile.** It could open behind the dashboard, with nothing but a blinking button in the taskbar. Now it is laid over the other windows. The keyboard stays where it was, so click into it before you type.
+  Scripts are not affected; they can ask for it with `front: true`.
+- When a test page does not come to its end, the message says where it stopped, and whether its window was hidden.
+
+### Tests
+
+- A test page that nobody can see comes to its end (real browser); a whole check while another program's window covers the screen, with and without a proxy; two real windows on Windows, of which the lower one is laid on top.
+
+## Wave 5, round 5 - throw-away profiles, templates, whose address it is, Chrome's voices (29 Dec 2026)
+
+No. 11, 26, 31 and 37 of the improvement list.
+
+### New
+
+- **Throw-away profiles.** "Throw-away profile..." (the three dots at the top) makes a random PC and opens it. When its browser is closed, GhostCore erases the profile with everything in it: cookies, logins, history, cache, its entry in the
+  list, its counters, and its place in the backup copies of the list. It does not matter who closes it, or whether GhostCore was running at that moment. "Keep this profile" in its menu makes it an ordinary one.
+- **Templates for new profiles** (the three dots at the top, "Templates..."). Kind of machine, a free proxy (of a certain country, if you like), start page, languages, WebRTC mode, extensions, group, cache, throw-away: typed once, used in
+  the editor, in "Create many" and for throw-away profiles. "Make a template of it..." at a profile takes over what that one has. Every profile still becomes a PC of its own. Templates are part of the backup file.
+- **Whose address does a proxy come out at?** A test of a proxy, the Proxies page and the summary of a profile say whether the address belongs to a hosting company, an internet provider, a company, a school or an authority, and its name.
+  Websites look that up, and many are stricter with addresses of hosting companies. The address watch says so when an address of an internet provider has become one of a hosting company. "Check this profile" lists a hosting address under
+  "Chosen by you". No new request is made for it: the service that is asked for the place says it in the same answer.
+- **The voices for reading aloud are those of Chrome.** An ordinary Chrome on Windows offers 19 network voices of Google besides the ones of Windows; the portable engine has only the latter. That told a website that this
+  is not Google's own Chrome, and it showed the English voices of this PC in a German profile. GhostCore's extension adds the 19, and the Windows voices of the profile's language where this PC has others. They are the browser's own voice objects; what is read
+  with them is spoken by a voice of this PC, and nothing is sent to Google.
+- "Check this profile" and the probe look at the voices as well (5 more checks, about 140 in all).
+- API: `GET /api/templates`, `POST /api/templates/save`, `POST /api/templates/delete`; `network` and `networkKind` in the answers to proxy tests and in `GET /api/activity`; `throwAway` in a profile.
+
+### Different from before
+
+- The first page of a start waits until the browser has the extension's voices, usually less than a tenth of a second. Without that it could see a shorter list than every later page, on a slow PC always.
+- A profile that was to have a proxy never goes without one because nobody looked: where a template asks for a free proxy and none is left, "Create many" and the throw-away window refuse, and the editor asks before it saves.
+- The extension has two more permissions, `tts` and `ttsEngine`, both only for reading aloud.
+
+### Tests
+
+- New: `test_throw_away` (with a real browser that is closed, killed, or still open when GhostCore ends), `test_templates`, `test_whose_address`, `test_voices` (names, languages, the registry of Windows, speaking, the look of the two replaced
+  functions, the first page of a start whose service worker is late), and `templates_and_visits_check.py` in a real dashboard.
+- Also on Windows Python with the Windows engine: throw-away profiles that are closed, stopped, open when GhostCore ends, or have a file that another program still reads; the voices of an English and a German profile, from the first page on.
+- A test page that refuses a report reads it to its end first, as the dashboard server does since round 4: a busy Windows took the answer away.
+- All 999 unit tests, both audits, the eleven checks of the dashboard and the probe (160 of 160) pass; the unit tests also on Windows Python (the ones that need no browser).
+
 ## Wave 5, after round 4 - what a very slow Windows machine showed (28 Dec 2026)
 
 The run of round 4 on GitHub was red on both Windows machines, which took two to three times as long as the hour before. That brought out faults that depend on the moment.

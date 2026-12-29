@@ -4,13 +4,16 @@ The last class opens real browsers: a profile without and one with a proxy have 
 import http.client
 import json
 import os
+import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
 import urllib.parse
+import urllib.request
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -64,10 +67,19 @@ class TheTestPage(unittest.TestCase):
         good = json.dumps({'main': {'cores': 4}})
         self.assertEqual(self.ask('POST', '/report', good)[0], 404)
         self.assertEqual(self.ask('POST', '/report?key=guess', good)[0], 404)
+        self.assertEqual(self.ask('POST', '/report?key=guess', 'x' * 600000)[0], 404)          # (read to its end, or Windows takes the answer away)
         self.assertFalse(self.site.arrived.is_set())
         self.assertEqual(self.ask('POST', f'/report?key={self.site.key}', good)[0], 200)
         self.assertTrue(self.site.arrived.wait(2))
         self.assertEqual(self.site.report, {'main': {'cores': 4}})
+
+    def test_it_says_where_it_is(self):
+        self.assertEqual(self.ask('GET', '/at?key=guess&part=canvas&seen=visible')[0], 204)
+        self.assertIsNone(self.site.at)
+        self.ask('GET', f'/at?key={self.site.key}&part=canvas%2C+pixel+by+pixel&seen=hidden')
+        self.assertEqual(self.site.at, ('canvas, pixel by pixel', 'hidden'))
+        self.ask('GET', f'/at?key={self.site.key}&part={"x" * 900}&seen=visible')
+        self.assertEqual(len(self.site.at[0]), 60)
 
     def test_the_address_carries_the_key_and_the_questions(self):
         asked = urllib.parse.parse_qs(urllib.parse.urlsplit(self.site.address(tz='Asia/Kolkata', place=1)).query)
@@ -84,6 +96,64 @@ class Waiting(unittest.TestCase):
         stop.set()
         with self.assertRaises(pc.Stopped):
             pc._wait(never, 30, stop)
+
+
+class ACoveredWindow(unittest.TestCase):
+    """Windows opens the windows of a check where it likes, often behind the dashboard.  Chromium stops drawing in a window that is completely covered, and tells its page that it is hidden."""
+
+    def test_both_browsers_are_told_to_go_on(self):
+        with mock.patch.object(pc.subprocess, 'Popen', side_effect=OSError(2, 'gone')) as start, self.assertRaises(pc.CheckError):
+            pc.open_untouched(sys.executable)
+        self.assertIn(pc.IN_VIEW, start.call_args.args[0])
+        for proxy in ('', 'socks5://203.0.113.9:1080'):
+            with mock.patch.object(pc.stealth_engine, 'launch_stealth_profile', side_effect=pc.stealth_engine.LaunchError('no')) as launch, self.assertRaises(pc.CheckError):
+                pc.open_profile(dict(ARGUMENTS, proxy_str=proxy), PLACE, sys.executable)
+            self.assertIn(pc.IN_VIEW, launch.call_args.kwargs['more_switches'], proxy)
+
+    def test_the_pages_wait_for_nothing_that_only_a_visible_window_gets(self):
+        for name in ('probe.js', 'tab.html', 'outside.html', 'sw.js'):
+            with open(os.path.join(pc.PAGES, name), encoding='utf-8') as f:
+                code = re.sub(r'^\s*//.*$', '', f.read(), flags=re.M)
+            for word in ('.decode(', 'requestAnimationFrame', 'requestVideoFrameCallback', 'requestIdleCallback', 'IntersectionObserver', 'ResizeObserver', 'startViewTransition'):
+                self.assertNotIn(word, code, name)
+
+    def test_an_end_that_does_not_come_is_explained(self):
+        for at, part in ((None, 'did not open the test page'), (('canvas', 'hidden'), 'minimised or covered (it stopped at "canvas")'), (('sound', 'visible'), f'within {pc.PAGE_SECONDS} seconds (it was at "sound")')):
+            self.assertIn(part, pc._unfinished('The browser', mock.Mock(at=at)))
+
+    def test_a_page_nobody_sees_comes_to_its_end(self):
+        harness.need_browser()
+        folder, start = tempfile.mkdtemp(prefix='gc_test_'), subprocess.Popen
+        self.addCleanup(shutil.rmtree, folder, True)
+        engine = os.path.join(folder, 'chrome.sh')
+        with open(engine, 'w', encoding='utf-8') as f:
+            f.write(f'#!/bin/sh\nexec "{harness.CHROMIUM}" --no-sandbox --headless=new --use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader --remote-debugging-port=0 "$@"\n')
+        os.chmod(engine, 0o755)
+        seen = []
+
+        def cover(data):
+            """Another tab in front of the test page, as soon as that is there."""
+            end = time.time() + 30
+            while time.time() < end:
+                try:
+                    with open(os.path.join(data, 'DevToolsActivePort'), encoding='utf-8') as f:
+                        port = f.readline().strip()
+                    ask = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+                    if '127.0.0.1' in ask(f'http://127.0.0.1:{port}/json/list', timeout=5).read().decode():
+                        return seen.append(ask(urllib.request.Request(f'http://127.0.0.1:{port}/json/new?about:blank', method='PUT'), timeout=5).status)
+                except (OSError, ValueError):
+                    pass
+                time.sleep(0.05)
+
+        def opened(arguments, **more):
+            data = next(a for a in arguments if a.startswith('--user-data-dir=')).partition('=')[2]
+            threading.Thread(target=cover, args=(data,), daemon=True).start()
+            return start(arguments, **more)
+        with mock.patch.object(pc.subprocess, 'Popen', opened), mock.patch.object(pc.Site, 'close', autospec=True, side_effect=pc.Site.close) as closed:
+            report = pc.open_untouched(engine)
+        self.assertEqual(seen, [200])
+        self.assertEqual(closed.call_args.args[0].at[1], 'hidden', 'the page was visible, so this test says nothing')
+        self.assertIn('coherence', report)
 
 
 class ThePcsOwnBrowser(unittest.TestCase):

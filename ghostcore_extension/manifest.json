@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "GhostCore Privacy & Security Shield",
   "version": "2.1.0",
-  "description": "Shows pages the profile instead of this PC, answers GhostCore's own proxy bridge, and searches for words typed into the address bar.",
+  "description": "Shows pages the profile instead of this PC, answers GhostCore's own proxy bridge, searches for words typed into the address bar, and reads aloud for the voices of the profile.",
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",
@@ -20,6 +20,8 @@
     "default_popup": "popup.html"
   },
   "permissions": [
+    "tts",
+    "ttsEngine",
     "webNavigation",
     "webRequest",
     "webRequestAuthProvider"

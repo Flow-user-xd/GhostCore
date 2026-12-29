@@ -20,6 +20,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler
 
+import activity
 import cdp_client
 import check_proxy
 import check_rules
@@ -27,6 +28,7 @@ import gpu_strings
 import host_info
 import profile_rules
 import stealth_engine
+import voices
 
 PAGES = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'check_page')
 FOLDER = 'gc_check_'                    # what the temporary folders are called
@@ -34,6 +36,9 @@ PAGE_SECONDS = 75                       # how long the test page may take (about
 OUTSIDE_SECONDS = 40                    # ... and the page behind the stand-in proxy
 KEEP_SECONDS = 600                      # how long the answers of the PC's own browser are good for
 REPORT_LIMIT = 4 << 20
+# A window that lies completely behind another one stops drawing, and its page is told that it is hidden: Chromium's way to save power.  The windows of the check open wherever
+# Windows puts them, often behind the dashboard, so there (and only there) they are treated as if they could be seen.
+IN_VIEW = '--disable-backgrounding-occluded-windows'
 ACCEPT_CH = ('Sec-CH-UA-Full-Version-List, Sec-CH-UA-Platform-Version, Sec-CH-UA-Arch, Sec-CH-UA-Bitness, Sec-CH-UA-Model, Sec-CH-UA-WoW64, Sec-CH-UA-Full-Version, '
              'Sec-CH-Device-Memory')
 
@@ -62,6 +67,11 @@ class _Pages(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split('?')[0]
+        if path == '/at':                                                   # where the page is just now
+            asked = {k: v[0][:60] for k, v in urllib.parse.parse_qs(self.path.partition('?')[2]).items()}
+            if asked.get('key') == self.server.site.key:
+                self.server.site.at = (asked.get('part', ''), asked.get('seen', ''))
+            return self._send(204, b'', 'text/plain')
         if path == '/echo':                                                 # what the browser sent, in the order it was sent
             return self._send(200, json.dumps({k.lower(): v for k, v in self.headers.items()}).encode(), 'application/json', Accept_CH=ACCEPT_CH)
         if path not in self.FILES:
@@ -74,9 +84,10 @@ class _Pages(BaseHTTPRequestHandler):
     def do_POST(self):
         site, asked = self.server.site, urllib.parse.urlsplit(self.path)
         length = int(self.headers.get('Content-Length', 0) or 0)
+        body = self.rfile.read(max(0, min(length, REPORT_LIMIT)))       # (also when it is refused: Windows resets a connection that is closed with something unread, and the answer is lost)
         if asked.path != '/report' or urllib.parse.parse_qs(asked.query).get('key') != [site.key] or not 0 < length <= REPORT_LIMIT:
             return self._send(404, b'', 'text/plain')
-        report = json.loads(self.rfile.read(length))
+        report = json.loads(body)
         self._send(200, b'ok', 'text/plain')
         if isinstance(report, dict):
             site.report = report
@@ -84,9 +95,10 @@ class _Pages(BaseHTTPRequestHandler):
 
 
 class Site:
-    """Serves the test page on 127.0.0.1 until it is closed.  `report`: what the page found out, `arrived` is set when it is there."""
+    """Serves the test page on 127.0.0.1 until it is closed.  `report`: what the page found out, `arrived` is set when it is there.  `at`: (the part it is at, 'visible' or 'hidden')."""
 
     def __init__(self):
+        self.at = None
         self.key, self.report, self.arrived = secrets.token_urlsafe(12), None, threading.Event()       # (nobody else on this PC can hand in a report)
         self._server = host_info.PageServer(('127.0.0.1', 0), _Pages)
         self._server.site = self
@@ -101,6 +113,15 @@ class Site:
 
 
 # ---------------------------------------------------------------------------------------------- opening the browsers
+def _unfinished(who, site):
+    """The sentence for a test page that did not come to its end."""
+    if site.at is None:
+        return f'{who} did not open the test page. Close other programs that keep the PC busy and try again.'
+    if site.at[1] == 'hidden':
+        return f'{who} did not finish the test page: its window was minimised or covered (it stopped at "{site.at[0]}"). Leave the windows of the check open and try again.'
+    return f'{who} did not finish the test page within {PAGE_SECONDS} seconds (it was at "{site.at[0]}"). Close other programs that keep the PC busy and try again.'
+
+
 def _wait(event, seconds, stopped, gone=None):
     """True as soon as `event` is set; False when the time is over or the browser is gone."""
     end = time.time() + seconds
@@ -158,12 +179,12 @@ def open_untouched(engine, stopped=None, **asked):
         _allow(data)
         try:
             process = subprocess.Popen([engine, '--user-data-dir=' + data, '--no-first-run', '--no-default-browser-check', '--disable-sync', '--disable-background-networking',
-                                        '--window-size=1280,900', site.address(close=1, **asked)], env=stealth_engine.browser_environment(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                        '--window-size=1280,900', IN_VIEW, site.address(close=1, **asked)], env=stealth_engine.browser_environment(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except OSError as e:
             raise CheckError(f'The browser could not be started ({e.strerror or e}).') from e
         if not _wait(site.arrived, PAGE_SECONDS, stopped, gone):
             raise CheckError('A window of the check was closed before it was finished. Start the check again and leave its windows alone.' if ended
-                             else "This PC's own browser did not finish the test page. Close other programs that keep the PC busy and try again.")
+                             else _unfinished("This PC's own browser", site))
         return site.report
     finally:
         site.close()
@@ -184,7 +205,7 @@ def open_profile(arguments, place, engine, stopped=None, **asked):
     stopped = stopped or threading.Event()
     folder, site, details = tempfile.mkdtemp(prefix=FOLDER), Site(), {}
     stand_in = ear = watch = bridge = pid = None
-    given, log, switches = dict(arguments, custom_extensions=[], **place), os.path.join(folder, 'network.json'), []
+    given, log, switches = dict(arguments, custom_extensions=[], **place), os.path.join(folder, 'network.json'), [IN_VIEW]
     if place.get('timezone_id'):
         asked['tz'] = place['timezone_id']
     if place.get('geolocation'):
@@ -195,7 +216,7 @@ def open_profile(arguments, place, engine, stopped=None, **asked):
             ear = check_proxy.Ear(own=True)
             stand_in = check_proxy.StandIn('socks5' if stealth_engine.bridge_type_of(arguments['proxy_str']).upper().startswith('SOCKS') else 'http', ear.port)
             given.update(proxy_str=stand_in.address, proxy_user=check_proxy.USER, proxy_pass=check_proxy.PASSWORD, private_network=False)
-            switches, first = ['--log-net-log=' + log], 'http://leak.test/page'
+            switches, first = [IN_VIEW, '--log-net-log=' + log], 'http://leak.test/page'
             watch = check_proxy.Connections(lambda: details.get('pid')).start()             # from the browser's first moment on
         _allow(stealth_engine.resolve_user_data_dir(folder, given['profile_id'], given['name']), *(['geolocation'] if place.get('geolocation') else []))
         try:
@@ -212,7 +233,7 @@ def open_profile(arguments, place, engine, stopped=None, **asked):
                 stealth_engine.open_tab(where, test_page)
         if not _wait(site.arrived, PAGE_SECONDS, stopped, gone):
             raise CheckError('A window of the check was closed before it was finished. Start the check again and leave its windows alone.' if gone()
-                             else 'The profile started, but the test page did not finish in it. Close other programs that keep the PC busy and try again.')
+                             else _unfinished('The profile started, but it', site))
         report = dict(site.report, notes=details.get('notes') or [])
         if stand_in is not None:
             said = bridge.diagnostics()
@@ -309,8 +330,9 @@ def expected(arguments, place, host, native):
     vendor, renderer, _note = gpu_strings.normalize(arguments['webgl_vendor'], arguments['webgl_renderer'], arguments.get('useragent') or '')
     webgpu_vendor, webgpu_arch = gpu_strings.webgpu_adapter(renderer)
     cores, memory = int(arguments['cpu_cores']), profile_rules.device_memory(int(arguments['memory_gb']))
+    languages, own_voices = stealth_engine.plain_language_list(place.get('accept_language') or '', place.get('locale') or ''), host_info.installed_voices()
     return dict(chrome_major=stealth_engine.get_installed_chromium_version()[0], webrtc=profile_rules.webrtc_mode(arguments.get('webrtc')), beyond=beyond, proxied=bool(arguments.get('proxy_str')),
-                tz=place.get('timezone_id') or real.get('tz'), langs=stealth_engine.plain_language_list(place.get('accept_language') or '', place.get('locale') or ''),
+                tz=place.get('timezone_id') or real.get('tz'), langs=languages, pc_voices=own_voices, voices=voices.for_profile(languages[0] if languages else '', own_voices),
                 position=place.get('geolocation'), vendor=vendor, renderer=renderer, webgpu_vendor=webgpu_vendor, webgpu_arch=webgpu_arch, host=host,
                 cores=cores if beyond else min(cores, real.get('cores') or cores), mem=memory if beyond or real.get('mem') is None else real['mem'],
                 css_screen=profile_rules.css_screen({'resolution': {'width': arguments['width'], 'height': arguments['height']}}, host))
@@ -386,6 +408,8 @@ def choices(profile, host, report, place, seen=None):
         out.append('The automation port is open while this profile runs: any program on this PC can use it to control the browser and read its cookies.')
     if proxied and proxy.get('privateNetwork') is True:
         out.append('Pages may open private addresses (localhost, 192.168.x.x ...) through this proxy.')
+    if proxied and (seen or {}).get('networkKind') == 'hosting':
+        out.append(f"The proxy comes out at an address of {activity.whose(seen)}. Websites can look that up, and many are stricter with such addresses than with those of an internet provider.")
     if proxied and seen:
         spoken = {l.split('-')[0].lower() for l in stealth_engine.plain_language_list(place.get('accept_language') or '', place.get('locale') or '')[:1]}
         usual = {l.split('-')[0].lower() for l in stealth_engine.plain_language_list(seen.get('acceptLanguage') or '', seen.get('locale') or '')}

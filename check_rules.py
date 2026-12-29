@@ -16,6 +16,7 @@ import re
 
 import client_hints
 import profile_rules
+import voices
 
 # What the person reads: the heading, what a website does with it, and what it means when something in the group is wrong.
 GROUPS = collections.OrderedDict((
@@ -485,7 +486,8 @@ def judge(native, ghost, exp):
     if own_hands['touchEvt']:
         info('this PC has a touch screen, and websites see that in every profile', own_hands)
     ck('fonts are the real machine\'s (identical to the untouched browser)', ghost.get('fonts') == native.get('fonts'), (ghost.get('fonts'), native.get('fonts')), of='canvas')
-    info('codecs / DRM / voices are the real browser\'s (not faked): h264, widevine, voices', '%s | %s | %s' % ((ghost.get('media') or {}).get('h264'), (ghost.get('media') or {}).get('widevine'), (ghost.get('media') or {}).get('voices')))
+    info('codecs / DRM are the real browser\'s (not faked): h264, widevine', '%s | %s' % ((ghost.get('media') or {}).get('h264'), (ghost.get('media') or {}).get('widevine')))
+    _voices(ghost.get('voices'), native.get('voices'), exp, ck, info)
     # ---- battery (fix 21): the browser's own BatteryManager, in a state that fits the claimed machine
     gb, nb = ghost.get('battery'), native.get('battery')
     if isinstance(gb, dict) and gb.get('present') and isinstance(nb, dict) and nb.get('present'):
@@ -503,8 +505,28 @@ def judge(native, ghost, exp):
     return out
 
 
+def _voices(seen, plain, exp, ck, info):
+    """The voices for reading aloud: this PC's own or the ones Windows has for the profile's language, then Chrome's network voices (voices.py)."""
+    told = [isinstance(r, dict) and isinstance(r.get('list'), list) for r in (seen, plain)]
+    if told != [True, True]:
+        return ck('the voices for reading aloud can be read', False, seen, of='browser') if told[1] else info('the voices for reading aloud were not compared', '%s / %s' % (seen, plain), of='browser')
+    offered, shown = exp.get('voices') or ([], None)
+    names, own = [v[0] for v in seen['list']], [v[0] for v in plain['list']]
+    network = [] if seen.get('online') is False else [name for name, _language_of_it in voices.GOOGLE]                # (Chrome leaves them out while the PC is offline)
+    here = shown if shown is not None else own + [name for name, _language_of_it, is_network in offered if not is_network]
+    ck('the voices for reading aloud are the ones of Windows, then Chrome\'s %d network voices' % len(network), names == here + network, (names[:6], len(names), here), of='browser')
+    ck('the first of these voices is the default one, and no other', [v[3] for v in seen['list']] == [True] + [False] * (len(names) - 1), [v[0] for v in seen['list'] if v[3]], of='browser')
+    ck('they are the browser\'s own objects, and a frame has the same list', bool(seen.get('real')) and bool(seen.get('frame')), (seen.get('real'), seen.get('frame')), of='traces')
+    languages, known = exp.get('langs') or [''], exp.get('pc_voices')
+    if here and names and voices.windows_voices(languages[0]):
+        ck('the default voice speaks the profile\'s language', _language(seen['list'][0][1]) == _language(languages[0]), (seen['list'][0][:2], languages), of='place')
+    if known and own:
+        ck('GhostCore knows this PC\'s voices as the browser lists them', sorted(own) == sorted(name for name, _language_of_it in known) and own[0] == known[0][0], (own, known), of='hardware')
+
+
 # What to do about a check that failed.  The first text that fits the name counts; everything else is a fault of GhostCore or of this version of the engine, and says so.
 _ADVICE = (
+    ('knows this PC\'s voices', 'GhostCore reads the voices from the registry of Windows. Were voices added or removed in the Windows settings a moment ago? Then check once more.'),
     ('your proxy answers', 'Test this proxy on the Proxies page. If it stays silent there too, ask its seller or give the profile another one. The other checks were done without it.'),
     ('time zone belongs to the place', 'Websites see a clock that does not fit the address. Test the proxy on the Proxies page and check once more.'),
     ('kill switch is in place', 'The first box on the Settings page says what is wrong with it and how to put it right.'),

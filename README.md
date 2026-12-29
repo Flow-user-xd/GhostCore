@@ -24,21 +24,25 @@ Separate browser profiles with their own fingerprint, proxy, cookies and storage
 - **Profiles.** Each profile is its own Chromium user-data folder with its own fingerprint, hardware preset, screen, language, time zone, proxy, cookies and local
   storage. Quick-random, bulk create (1 to 50), clone, start page, and a delete that can also erase what the browser stored.
 - **Groups, notes, "last used".** Put profiles into groups, write a note to each, search in both, show one group alone, and sort the list by name, group or last use.
+- **Throw-away profiles** (the three dots at the top). For one visit: such a profile opens at once, as a PC of its own, and is erased with everything in it when its browser is closed. See [Throw-away profiles](#throw-away-profiles).
+- **Templates** (the three dots at the top, or "Make a template of it" at a profile). What a group of new profiles has in common, typed once: kind of machine, proxy, start page, languages, extensions, group and more. "New profile",
+  "Create many" and "Throw-away profile" can start from one. See [Templates](#templates).
 - **Fingerprint control.** User agent and Client Hints, CPU cores, device memory, screen, languages, time zone and locale, WebGL / WebGPU names, canvas and audio noise,
-  battery, location, and a WebRTC mode (engine default / public IP only: WebRTC works through the public address and no local address is shown / off: the whole WebRTC
+  battery, location, the voices for reading aloud, and a WebRTC mode (engine default / public IP only: WebRTC works through the public address and no local address is shown / off: the whole WebRTC
   API is removed, names included). A proxied profile never lets WebRTC go around the proxy.
 - **Proxy pool.** HTTP, HTTPS, SOCKS5 and SOCKS4. Paste them in any common notation (`ip:port:user:pass`, `user:pass@host:port`, `socks5://...`, IPv6 in brackets). A test logs in,
-  opens a connection through the proxy, finds the real type and shows the address websites see. When a proxy does not work the dashboard says why (wrong login, expired plan, not reachable ...).
+  opens a connection through the proxy, finds the real type and shows the address websites see, and whose it is: a hosting company, an internet provider, a company ... Many websites are stricter with addresses of hosting
+  companies. When a proxy does not work the dashboard says why (wrong login, expired plan, not reachable ...).
   All proxies run through a local bridge, so the browser never gets the login.
 - **Traffic counter.** What goes through each profile and each proxy is counted, per month and in all (many proxies are paid by the gigabyte). The browser cache is kept between starts, which saves
   traffic; a switch in the profile empties it at every start instead.
-- **Address watch.** GhostCore remembers where each profile came out the last time and says so when the country or a formerly steady address is another one, or when two profiles come out at the same
-  address. If you want, a start in another country waits for your yes (Settings).
+- **Address watch.** GhostCore remembers where each profile came out the last time and says so when the country or a formerly steady address is another one, when an address of an internet provider has become one of a hosting
+  company, or when two profiles come out at the same address. If you want, a start in another country waits for your yes (Settings).
 - **Kill switch** (Settings). A rule in the Windows Firewall that lets GhostCore's browser talk to this PC only: a profile with a proxy reaches the internet through GhostCore and its proxy or not at
   all, and Windows itself sees to that. GhostCore tries it out, and says so when the rule is missing or has no effect. Profiles without a proxy keep working.
 - **No open door on this PC.** GhostCore talks to its browsers over a private line, so other programs cannot read the cookies of an open profile through a DevTools port. A profile that Playwright or
   Puppeteer is to drive gets an "automation port" on request. Websites in a profile cannot get at programs on this PC or devices in your network.
-- **Check this profile** (the three dots at a profile, or its summary). GhostCore opens the profile once and compares it with an ordinary browser on this PC: about 130 checks (145 with a proxy) in plain words, what is
+- **Check this profile** (the three dots at a profile, or its summary). GhostCore opens the profile once and compares it with an ordinary browser on this PC: about 140 checks (150 with a proxy) in plain words, what is
   wrong first, with what to do about it. The profile starts in an empty folder, so its cookies, logins and tabs are not touched, and no website is opened.
 - **Copy a report** for whoever helps you: versions, this PC, the last check, the last warnings. Proxy logins, addresses, names and codes are taken out, and you see the text before you copy it.
 - **Cookies.** Import and export (JSON or cookies.txt) through the browser itself. A stopped profile is read by a hidden browser that has no way to the network.
@@ -57,7 +61,7 @@ Separate browser profiles with their own fingerprint, proxy, cookies and storage
 | Layer | What it does | Why it matters |
 | --- | --- | --- |
 | **1. Native DevTools layer** (`cdp_supervisor.py`) | Keeps one DevTools connection per running profile, over a private line without an open port (`cdp_pipe.py`), and sets user agent + Client Hints, languages, time zone, locale, location, CPU cores and screen **natively** in every tab, cross-process iframe and worker *before its first script runs*. It only ever talks to the browser it was started for (process id and the browser's own random id are checked). | Values come from the browser itself, so `Date`, `Intl`, CSS media queries, workers and HTTP headers agree and there is no JavaScript patch to detect. It never calls `Runtime.enable`. |
-| **2. Extension layer** (`ghostcore_extension/`) | What DevTools cannot set: canvas and audio noise, WebGL / WebGPU names, battery state, device memory, WebRTC mode, available screen area. The replaced functions look native because the engine itself prints them that way (see `METHOD` in `inject.js`), in `toString`, in other frames and in error messages; names, lengths, flags, own keys and errors are compared with an untouched browser by a test. Wherever the browser already reports the right value natively, **no function is replaced at all**. | Fewer replaced functions means fewer traces. Workers run the same lines as pages, so the two cannot drift apart. |
+| **2. Extension layer** (`ghostcore_extension/`) | What DevTools cannot set: canvas and audio noise, WebGL / WebGPU names, battery state, device memory, WebRTC mode, available screen area, voices for reading aloud. The replaced functions look native because the engine itself prints them that way (see `METHOD` in `inject.js`), in `toString`, in other frames and in error messages; names, lengths, flags, own keys and errors are compared with an untouched browser by a test. Wherever the browser already reports the right value natively, **no function is replaced at all**. | Fewer replaced functions means fewer traces. Workers run the same lines as pages, so the two cannot drift apart. |
 | **3. Network layer** (`proxy_bridge.py`) | One local bridge per profile that speaks to the real proxy. It logs in there, needs a login itself, and never connects to a website directly: when the proxy fails, the request fails. Names are looked up by the proxy only, never by this PC. The kill switch (`firewall.py`) puts a rule of Windows on top. | The IP, `Accept-Language`, time zone and WebRTC story is consistent, and nothing goes out from your own address. |
 
 With `GHOSTCORE_CDP_SUPERVISOR=0` only layer 2 runs. That is a **weaker fallback**: `Date` strings and workers loaded from a URL then show the machine's real time zone / hardware. The same goes for a
@@ -117,11 +121,16 @@ What GhostCore **cannot** do (and what it does not claim):
   free, but a sophisticated detector can find traces that a C++ patch would not leave. No parity with Multilogin / AdsPower is claimed.
 - **Windows only, and most of the machine is real.** GhostCore changes what can be changed natively (user agent and client hints, time zone,
   language, screen) and adds seeded noise only where noise is safe (canvas, audio, WebGL readback). Everything else is the *real* machine's, in
-  every context: GPU limits, extension lists and shader precision, installed fonts and text metrics, scrollbar width, speech voices, media codecs
+  every context: GPU limits, extension lists and shader precision, installed fonts and text metrics, scrollbar width, media codecs
   and DRM. Two consequences: **all profiles on one PC share the same fonts** (a site can tell they run on similar hardware, even though the
   canvas / audio / user-agent differ), and a claimed GPU that differs a lot from your real one (an RTX 4090 on a laptop with Intel graphics)
   can be exposed through WebGL limits or WebGPU limits. Random profiles therefore keep to cards of the same family as your real one (see [Hardware choices](#hardware-choices-in-the-profile-editor)).
   Profiles saved by older versions with a macOS / Linux / mobile claim are converted to Windows 11 when they load (logged once).
+- **Voices for reading aloud are listed as Chrome lists them, but spoken by this PC.** An ordinary Chrome on Windows offers websites the voices Windows came with and after them 19 network voices of Google. The portable engine has only
+  the first part, and that part is your PC's: "Microsoft David - English (United States)" in a profile that is German in every other way. GhostCore's extension adds Chrome's 19, and, where this PC's voices do not fit the profile's
+  language, the ones Windows has for that language instead of yours. Pages get the browser's own voice objects, not things made by a script. When a page reads a text aloud with one of the added voices, a voice of this PC speaks it, and
+  nothing is sent to Google. So the text may have the wrong accent, and a page that follows such a voice step by step sees the text end at once, before it is heard. Profiles in English keep American voices in every country: they are
+  common wherever English is spoken. In a language Windows has no voice for, a profile shows the English ones, as such a Windows does.
 - **Canvas / audio noise is deterministic per profile.** That stops linking profiles by hash, but a site that compares a canvas against a server-side reference render can still notice
   noise. The noise is as small as it can be: the last bit of some pixels on soft edges (text, curves), decided only by the pixel's position. So the same pixel is changed the same way by
   `getImageData` (any part), `toDataURL`, `toBlob`, `drawImage` onto another canvas, WebGL `readPixels`, in frames and in workers, and reading, writing back and reading again gives the
@@ -150,13 +159,13 @@ The audits run on a test machine with test profiles. **"Check this profile"** (t
 4. The answers are compared, in nine groups. What is wrong is looked at a second time, because a busy PC is not the profile's fault. A list "Chosen by you" names what a website can notice because the profile is set up that way
    (no proxy, WebRTC off, more threads than the PC has, a typed language that is unusual for the proxy's country ...).
 
-It takes about half a minute (twice as long when something is wrong, because it looks again), and browser windows open and close by themselves meanwhile. All pages come from this PC. The check cannot tell how a website judges the address of a proxy, or what you do there.
+It takes about half a minute (twice as long when something is wrong, because it looks again), and browser windows open and close by themselves meanwhile. They may open behind other windows, that does no harm. All pages come from this PC. The check cannot tell how a website judges the address of a proxy, or what you do there.
 
 ### The mismatch probe
 
 `tests/mismatch_probe/run_probe.py` is the same comparison for the command line, with a profile of its own, and asks a different question from the audit above: *does the profile contradict itself, or the real
 machine's browser, anywhere a website can look?* It opens one page in an untouched browser and in a GhostCore profile (Berlin, German, claimed
-RTX 4070) and judges about 150 things: identity in iframes, popups, new tabs, workers, shared and service workers; `Sec-CH-UA` header versus
+RTX 4070) and judges about 160 things: identity in iframes, popups, new tabs, workers, shared and service workers; `Sec-CH-UA` header versus
 `navigator.userAgentData`, order of the request headers; canvas, audio and WebGL read back consistently while still differing from the real machine; known pixels staying exact; GPU limits, text metrics,
 scrollbars and fonts staying real; WebGL and WebGPU naming the same GPU; how fast a new tab and a service worker start; whether the second start of a profile is as good as the first; and, with a small proxy of its own, what of a profile reaches that proxy and that nothing gets around it or touches this PC. **Run it on your Windows PC — only there do the real GPU, fonts and
 scrollbars exist:**
@@ -261,9 +270,9 @@ curl -H "X-GhostCore-Token: %TOKEN%" -d "{\"id\": \"prof-1\"}" http://127.0.0.1:
 | --- | --- |
 | `GET /api/profiles` | All profiles with their state, the engine's path, the revision number. |
 | `GET /api/profiles/active` | What is running or starting (`"Active"`, or `"Port 9222"` with an automation port), why the last start failed (`ask`: it waits for a yes, `"country"` or `"killswitch"`; send `accept` back as it is), notes about a new or shared address, missing protection or proxy problems. |
-| `POST /api/profiles/launch` `{id, accept, automation}` | Starts a profile in the background. `automation: true` opens a DevTools port for this start and answers with its address (`wsEndpoint`) for Puppeteer / Playwright; without it `port` and `wsEndpoint` are `null`. `accept: ["country"]` is the yes. |
+| `POST /api/profiles/launch` `{id, accept, automation, front}` | Starts a profile in the background. `front: true` lays its window over the others when it is there (the dashboard asks for that). `automation: true` opens a DevTools port for this start and answers with its address (`wsEndpoint`) for Puppeteer / Playwright; without it `port` and `wsEndpoint` are `null`. `accept: ["country"]` is the yes. |
 | `POST /api/profiles/stop` `{id}` | Asks the browser to close (cookies are written), ends it after 10 s. |
-| `POST /api/profiles/update` `{upsert, remove}` | Changes some profiles and leaves the others as they are. |
+| `POST /api/profiles/update` `{upsert, remove}` | Changes some profiles and leaves the others as they are. A profile with `throwAway: true` is erased when its browser is closed. |
 | `POST /api/profiles/save` `{profiles, baseRevision}` | Replaces the whole list; refused (409) when somebody else changed it since `baseRevision`. |
 | `POST /api/profiles/delete` `{ids, erase}` | Closes and removes profiles; `erase` also deletes what their browsers stored. |
 | `POST /api/profiles/pack` `{id, close}` | One whole profile as a stream, **not encrypted**: cookies, website data, proxy login. The dashboard encrypts it. `close: true` closes an open browser first (409 otherwise). |
@@ -274,10 +283,11 @@ curl -H "X-GhostCore-Token: %TOKEN%" -d "{\"id\": \"prof-1\"}" http://127.0.0.1:
 | `GET /api/profiles/diagnostics` | Whether the extension, the DevTools layer and the proxy bridge of each open browser are at work. |
 | `GET /api/profile/prepare-cli?id=`, `GET /api/profile/download-launcher?id=` | The command line and the `.bat` file of a profile. |
 | `GET /api/profile/resolve-proxy-geo?ip=` | Place, time zone and languages for an address. |
+| `GET /api/templates`, `POST /api/templates/save` `{template}`, `POST /api/templates/delete` `{id}` | What new profiles can start from. The profiles themselves are made by the dashboard. |
 | `GET /api/proxies`, `POST /api/proxies/update` `{upsert, remove}`, `POST /api/proxies/save` `{proxies}` | The proxy pool. |
-| `POST /api/proxy/test` `{type, ip, port, username, password}`, `POST /api/proxies/test-all` `{proxies}` | Does it work, what is it really, where does it come out. |
+| `POST /api/proxy/test` `{type, ip, port, username, password}`, `POST /api/proxies/test-all` `{proxies}` | Does it work, what is it really, where does it come out, and whose address is that (`network`, `networkKind`: `hosting`, `isp`, `business`, `education`, `government` or nothing). |
 | `GET /api/proxies/health` | Results of the background check. |
-| `GET /api/activity` | Traffic of profiles and proxies in bytes (`[from the proxy, to the proxy]`, this month and in all), the last address of every profile, and when it was used the last time. |
+| `GET /api/activity` | Traffic of profiles and proxies in bytes (`[from the proxy, to the proxy]`, this month and in all), the last address of every profile and whose it is, and when it was used the last time. |
 | `POST /api/activity/reset` `{profiles}`, `{proxies}`, `{all: true}` or `{exits: true}` | Sets counters to zero, or forgets the addresses. |
 | `GET /api/settings`, `POST /api/settings` `{engineCheck, warnExitChange, askCountryChange, warnSharedExit, strictGpu}` | The switches of the Settings page; send only the ones to change. |
 | `GET /api/system/kill-switch`, `POST /api/system/kill-switch` `{on}`, `POST /api/system/kill-switch/test` | Is the rule there, does it work; switch it (Windows asks the person at the PC, `busy` says so meanwhile); try it now. |
@@ -329,6 +339,28 @@ If you want such a claim anyway, tick **Allow choices this PC cannot really have
 dialog then lists what a website could catch for the open profile. Nothing it does affects your PC; it only changes what that profile tells websites.
 The Windows version and scale stay the PC's own. `python tests/mismatch_probe/run_probe.py --beyond` measures what is detectable on your PC.
 
+## Throw-away profiles
+
+"Throw-away profile..." (the three dots at the top) asks for a start page and a proxy, makes a random PC and opens it. When its browser is closed, by you, by GhostCore or by a crash, GhostCore erases it: cookies, logins, history, cache, the
+entry in the list with its name and note, its traffic counters, and its place in the backup copies of the list. If GhostCore or the PC goes off in the middle, the next start of GhostCore finishes the job. While a file is still in
+use, it tries again every half minute and says so at the profile.
+
+- **To keep it after all:** the three dots at the profile, "Keep this profile", before you close its browser. In the editor a new profile can be made a throw-away one with the switch "Throw-away: good for one visit"; an existing ordinary
+  profile cannot, so nothing you worked with is erased by a wrong click.
+- **What stays:** files you downloaded (they are in your Downloads folder), and lines in `ghostcore.log` that a profile with this name was open. Erased means deleted: somebody who examines the disk with special tools may find
+  remains. Websites, your proxy's seller and your internet provider know what they saw.
+- A throw-away profile is left out of backup files, cannot be packed for another PC, and cannot be started from a `.bat` file, because then nobody would erase it.
+
+## Templates
+
+A template holds what you would type again for every new profile: the kind of machine (gaming, office ...), "a free proxy", if you like one of a certain country, start page, languages, WebRTC mode, group, extensions, whether the cache is kept, and
+whether the profiles are throw-away ones. Every profile made from it still becomes a PC of its own, with its own graphics card, screen, canvas and audio noise. A template never holds a machine, a cookie or a login.
+
+- Make one under "Templates..." (the three dots at the top), or out of a profile: its three dots, "Make a template of it".
+- Use it from there, in the editor of a new profile ("Start from a template"), in "Create many" and for a throw-away profile.
+- "A free proxy" means a working one of the Proxies page that no profile uses yet. When there are not enough, GhostCore says so and makes nothing that would go out from your own address by accident.
+- Changing or deleting a template does not change the profiles made from it. Templates are part of the backup file. If a template has languages of its own, its profiles do not follow the language of their proxy any more.
+
 ## Moving a profile to another PC
 
 1. On the old PC: the three dots at the profile, **Take to another PC**. Leave its browser open if some website logs you out when the browser closes: GhostCore reads the cookies first and then closes it. Choose a password
@@ -352,12 +384,12 @@ python tests/fp_audit/run.py                # fingerprint audit in a real Chromi
 python tests/leak_audit/run.py --chromium PATH          # name lookups, IPv6, WebRTC, direct connections, contact with this PC, version sync (--quick: 20 seconds)
 python tests\mismatch_probe\run_probe.py    # on your Windows PC: the profile against the untouched browser
 python tests/dashboard_buttons_check.py --chromium PATH # and profile_editor_check, webrtc_editor_check, location_editor_check, chromium_modal_check, dashboard_safety_check, settings_and_traffic_check, check_window_check,
-                                            # groups_and_notes_check, move_profile_check:
+                                            # groups_and_notes_check, move_profile_check, templates_and_visits_check:
                                             # the real dashboard, clicked through in a real browser (they need Playwright)
 ```
 
-What the unit tests cover, by file name: storage and secrets (`test_store`, `test_secure_store`), groups, notes and last use (`test_groups_and_use`), a whole profile in one file (`test_profile_move`, which also moves a real one), the icon beside the clock and the start without a window (`test_tray`), the server and its login (`test_server_api`, `test_server_security`), starting, stopping and restarting (`test_launch_and_restart`),
-the private line (`test_private_line`), the supervisor (`test_supervisor_*`, `test_cdp_auth`), the kill switch (`test_kill_switch`), what websites may reach on this PC (`test_local_addresses`), the check of a profile and the report (`test_profile_check`, which also opens real browsers, `test_check_proxy`, `test_probe_*`, `test_report`), proxies (`test_proxy_bridge`, `test_bridge_upstreams`, `test_proxy_line`, `test_geo_exit`), cookies (`test_cookie_ops`), traffic, addresses and settings (`test_activity`, `test_traffic_count`, `test_round_one`), the engine installer (`test_engine_install`), the page script (`test_canvas_*`,
+What the unit tests cover, by file name: storage and secrets (`test_store`, `test_secure_store`), groups, notes and last use (`test_groups_and_use`), a whole profile in one file (`test_profile_move`, which also moves a real one), throw-away profiles (`test_throw_away`), templates (`test_templates`), the icon beside the clock and the start without a window (`test_tray`), the server and its login (`test_server_api`, `test_server_security`), starting, stopping and restarting (`test_launch_and_restart`),
+the private line (`test_private_line`), the supervisor (`test_supervisor_*`, `test_cdp_auth`), the kill switch (`test_kill_switch`), what websites may reach on this PC (`test_local_addresses`), the check of a profile and the report (`test_profile_check`, which also opens real browsers, `test_check_proxy`, `test_probe_*`, `test_report`), proxies (`test_proxy_bridge`, `test_bridge_upstreams`, `test_proxy_line`, `test_geo_exit`, `test_whose_address`), voices (`test_voices`), cookies (`test_cookie_ops`), traffic, addresses and settings (`test_activity`, `test_traffic_count`, `test_round_one`), the engine installer (`test_engine_install`), the page script (`test_canvas_*`,
 `test_noise_seeds`, `test_native_look`, `test_battery`, `test_webrtc_modes`, ...), the extension as a whole (`test_real_extension`), and the start files (`test_start_files`, which really runs `start.bat --check` on Windows).
 
 Tools: `tools/capture.html` + `tools/capture_to_preset.py` (turn a real PC into a preset), `tools/build_catalog.py` (regenerates
@@ -396,18 +428,19 @@ secure_store.py        DPAPI sealing of stored proxy passwords
 host_info.py           reads what this PC really is (threads, memory, screen, Windows build), once, through the real browser
 profile_rules.py       which machines a profile may claim: GPUs, threads, memory, screens, presets; what fits this PC, and which cards are related to its own
 gpu_strings.py         WebGL vendor / renderer strings in the shape a real Chrome reports; WebGPU names
+voices.py              the voices for reading aloud: which ones a profile shows, and which of them its extension has to offer
 client_hints.py        the Sec-CH-UA brand list exactly as Chromium builds it (one function, used by headers and JavaScript)
 os_support.py          converts saved macOS / Linux / mobile profiles to Windows (GhostCore is Windows-only)
 setup_portable_chromium.py   downloads, checks, installs and rolls back the browser engine
 
 ghostcore_extension/   the extension each profile gets a copy of: inject.js (page script; a marked part also runs in workers),
-                       background.js (login to the bridge, words typed into the address bar), popup (what this profile claims)
+                       background.js (login to the bridge, words typed into the address bar, reading aloud), popup (what this profile claims)
 index.html, app.js, index.css, boot.js, matrix_bg.js, rabbit.js, src/data/   the dashboard: plain JavaScript, no build step
                        (src/data/proxyLine.js reads and writes proxy lines; profileRules.js and deviceCatalog.js mirror profile_rules.py)
 tests/, tools/         see above
 ```
 
-Files GhostCore writes next to itself (all in `.gitignore`): `profiles.json`, `proxies.json` with their `.bak` files and `backups/`, `activity.json`, `settings.json`, `ghostcore.token`, `ghostcore.log`, `ghostcore_start.log`, `host_snapshot.json`,
+Files GhostCore writes next to itself (all in `.gitignore`): `profiles.json`, `proxies.json`, `templates.json` with their `.bak` files and `backups/`, `activity.json`, `settings.json`, `ghostcore.token`, `ghostcore.log`, `ghostcore_start.log`, `host_snapshot.json`,
 `browser_core/` (with the kill switch on also `chrome_direct.exe` in it), `browser_core_previous/`. The browser data of the profiles (cookies, logins, history) lies in `GhostCoreProfiles` in your user folder.
 
 ## Responsible use

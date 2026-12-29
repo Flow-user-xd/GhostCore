@@ -242,17 +242,17 @@ def warnings(d):
         if starts:
             break
         p.wait_for_timeout(100)
-    expect(('launch', {'id': 'p-2', 'accept': ['country']}) in d.sent and starts, '"Start anyway" starts it with the yes')
+    expect(('launch', {'id': 'p-2', 'front': True, 'accept': ['country']}) in d.sent and starts, '"Start anyway" starts it with the yes')
     d.runs(launching=[], errors={'p-2': {'text': 'The kill switch is meant to be on.', 'at': now + 8, 'ask': 'killswitch', 'accept': ['country', 'killswitch']}})
     p.click('.btn-launch-anyway')
     p.wait_for_timeout(300)
-    expect(d.sent[-1] == ('launch', {'id': 'p-2', 'accept': ['country', 'killswitch']}), 'a second question does not forget the first yes')
+    expect(d.sent[-1] == ('launch', {'id': 'p-2', 'front': True, 'accept': ['country', 'killswitch']}), 'a second question does not forget the first yes')
     d.runs(launching=[], errors={'p-2': {'text': 'the proxy did not answer', 'at': now + 7}})
     expect('not started' in d.text(row).lower() and p.locator('.btn-launch-anyway').count() == 0, 'an ordinary failure has no such button')
     d.runs(errors={})
     p.locator('.btn-launch-prof[data-id=p-2]').click()
     p.wait_for_timeout(300)
-    expect(d.sent[-1] == ('launch', {'id': 'p-2'}), 'the normal start says yes to nothing')
+    expect(d.sent[-1] == ('launch', {'id': 'p-2', 'front': True}), 'the normal start asks for the window and says yes to nothing')
     d.runs(launching=[])
 
 

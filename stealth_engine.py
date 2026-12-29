@@ -15,6 +15,7 @@ import client_hints
 import gpu_strings
 import host_info
 import profile_rules
+import voices
 from proxy_bridge import split_host_port
 try:
     import websockets
@@ -345,8 +346,8 @@ def usable_extensions(paths, user_data_dir):
 WRITTEN_AT_LAUNCH = ('config.js', 'proxy_auth.js', 'inject.js')      # files of the extension that GhostCore writes itself
 
 
-def _copy_extension(ext_dir):
-    """The page protection's files, fresh from the program's folder.  A file that cannot be copied stops the launch: with an old or missing page script the
+def _copy_extension(ext_dir, offered=()):
+    """The page protection's files, fresh from the program's folder.  `offered`: the voices for reading aloud it has to offer (voices.for_profile).  A file that cannot be copied stops the launch: with an old or missing page script the
     profile would show this PC.  Files that no longer belong to the extension are removed."""
     os.makedirs(ext_dir, exist_ok=True)
     wanted = os.listdir(EXTENSION_TEMPLATE_DIR)
@@ -365,10 +366,10 @@ def _copy_extension(ext_dir):
                 os.unlink(os.path.join(ext_dir, item))
             except OSError:
                 pass
-    _renew_version(ext_dir)
+    _renew_version(ext_dir, offered)
 
 
-def _renew_version(ext_dir):
+def _renew_version(ext_dir, offered=()):
     """Make the browser take the extension's files of THIS start.  It stores the service worker of an extension, with every file that one reads, at the first start and goes on
     using that copy as long as the extension's version and the worker's file name are the same.  So from the second start on, the worker had the bridge password of the first
     one: it never reported in, the first page waited three seconds for it, and tabs opened by a script did not load.  Its code was the one from the first start as well,
@@ -381,6 +382,7 @@ def _renew_version(ext_dir):
         manifest['version'] = '.'.join([own.split('.')[0]] + [str(stamp >> bits & 0xFFFF) for bits in (32, 16, 0)])
         manifest['version_name'] = own                                                       # what chrome://extensions shows
         manifest['background']['service_worker'] = f'{stamp}_{worker}'
+        manifest['tts_engine'] = voices.manifest_entry(offered)
         with open(os.path.join(ext_dir, worker), encoding='utf-8') as f:
             code = f.read()
     except (OSError, ValueError, KeyError, TypeError) as e:
@@ -389,11 +391,15 @@ def _renew_version(ext_dir):
     _write_extension_file(ext_dir, 'manifest.json', json.dumps(manifest, indent=2))
 
 
+def _worker_of(ext_dir):
+    """The file name the extension's service worker has at this start."""
+    with open(os.path.join(ext_dir, 'manifest.json'), encoding='utf-8') as f:
+        return json.load(f)['background']['service_worker']
+
+
 def prepare_profile_extension(profile_id, user_data_dir, webgl_vendor, webgl_renderer, cpu_cores, memory_gb, timezone_id="", width=1920, height=1080, useragent="", fingerprint_seed=None, locale="", accept_language="", webrtc="Engine", cdp_workers=None, os_name=None, beyond_pc=False, proxied=False):
     """Create this profile's own copy of the extension with its settings (config.js); returns the folder."""
     ext_dir = os.path.join(user_data_dir, 'ghostcore_ext')
-    _copy_extension(ext_dir)
-
     webgpu_vendor, webgpu_arch = gpu_strings.webgpu_adapter(webgl_renderer)
     seed_str = fingerprint_seed or profile_id
     seeds = compute_profile_fingerprint_seeds(seed_str)
@@ -407,6 +413,8 @@ def prepare_profile_extension(profile_id, user_data_dir, webgl_vendor, webgl_ren
     inset_w, inset_h = host_info.avail_inset(os_name or (_host(limits=False) or {}).get('os') or 'Windows 10', _host(limits=False))
     ua_override = build_ua_override_params(useragent or '', webgl_vendor, webgl_renderer, accept_language, locale, fingerprint_seed, profile_id, os_name)
     languages = [l for l in ua_override.get('acceptLanguage', '').split(',') if l]
+    offered, shown = voices.for_profile(languages[0] if languages else locale, host_info.installed_voices())
+    _copy_extension(ext_dir, offered)
     ua_meta = ua_override.get('userAgentMetadata', {})
     mode = profile_rules.webrtc_mode(webrtc)
     worker_script = '' if use_cdp_workers else build_worker_shim(
@@ -415,7 +423,7 @@ def prepare_profile_extension(profile_id, user_data_dir, webgl_vendor, webgl_ren
                "languages": languages, "language": languages[0] if languages else ''},
         canvas=_canvas_dict(seeds), rtc_off=mode == 'Disabled')
 
-    _write_extension_file(ext_dir, 'inject.js', page_script(with_devtools=use_cdp_workers))
+    _write_extension_file(ext_dir, 'inject.js', page_script(with_devtools=use_cdp_workers, with_voices=bool(shown)))
     write_profile_config(ext_dir, {
         'profileId': profile_id,
         'seedKey': hashlib.sha256(str(seed_str).encode('utf-8')).hexdigest()[:16],     # battery state and audio positions: a new fingerprint changes them too
@@ -443,6 +451,7 @@ def prepare_profile_extension(profile_id, user_data_dir, webgl_vendor, webgl_ren
         'timezone': timezone_id,
         'locale': languages[0] if languages else (locale or ''),
         'languages': languages,
+        'voices': shown,                               # the Windows voices a page may see, when this PC's own do not fit the language; else None (voices.py)
         'webrtc': mode,
         'proxied': bool(proxied),                      # only shown in the extension's own window
         'cdpWorkers': bool(use_cdp_workers),
@@ -592,12 +601,15 @@ __SHARED__
 FAR = ' ' * 65536
 
 
-def page_script(with_devtools=True):
-    """ghostcore_extension/inject.js the way a profile gets it.  with_devtools: the DevTools supervisor is on, so the functions that stand in for it are left out."""
+def page_script(with_devtools=True, with_voices=False):
+    """ghostcore_extension/inject.js the way a profile gets it.  with_devtools: the DevTools supervisor is on, so the functions that stand in for it are left out.
+    with_voices: this PC's voices for reading aloud have to be left out of the list (only then the two functions for that are in it)."""
     with open(os.path.join(EXTENSION_TEMPLATE_DIR, 'inject.js'), encoding='utf-8') as f:
         text = f.read()
     if with_devtools:
         text = '\n'.join(line for line in text.split('\n') if not ('/*far*/' in line and line.endswith('// without DevTools')))
+    if not with_voices:
+        text = '\n'.join(line for line in text.split('\n') if not ('/*far*/' in line and line.endswith('// for voices')))
     return text.replace('/*far*/', FAR)
 
 
@@ -1120,7 +1132,7 @@ def launch_stealth_profile(profile_id, name, width, height, useragent, proxy_str
                                                   geolocation=geolocation)
                 cdp_settings.pop('start_url', None)
                 details['settings'] = dict(cdp_settings)
-                cdp_settings.update(expected_pid=proc.pid, user_data_dir=user_data_dir, open_window=True, start_url=first_page)
+                cdp_settings.update(expected_pid=proc.pid, user_data_dir=user_data_dir, open_window=True, start_url=first_page, extension_worker=_worker_of(ext_dir))
                 supervisor = _supervise(where, cdp_settings, active_bridge, local_px_port, bridge_secret)
                 print("[Stealth Engine] CDP supervisor started (native UA / time zone / locale / worker overrides on every tab).", flush=True)
             except Exception as e:

@@ -241,6 +241,9 @@ button:disabled, .btn-primary:disabled, .btn-secondary:disabled, .btn-danger:dis
 
 .gc-chip { font-size: 0.72rem; color: var(--text-muted); background: rgba(15, 27, 51, 0.06); padding: 2px 8px; border-radius: 6px; }
 .gc-chip-rtc { color: var(--primary); background: var(--primary-soft); font-weight: 600; cursor: help; }
+.gc-chip-net { cursor: help; font-weight: 600; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gc-chip-net[data-network="hosting"] { color: var(--warning); background: rgba(180, 83, 9, 0.1); }
+.gc-chip-net[data-network="isp"] { color: var(--success); background: rgba(21, 128, 61, 0.1); }
 .gc-idchip { font-family: var(--font-mono); font-size: 0.72rem; color: var(--primary); background: var(--primary-soft); border: 1px solid rgba(29, 78, 216, 0.22); padding: 1px 7px; border-radius: 6px; user-select: all; letter-spacing: 0.3px; }
 .gc-seg { display: inline-flex; gap: 3px; background: var(--surface-sunk); border: 1px solid var(--border-strong); border-radius: 10px; padding: 3px; }
 .gc-seg button { min-height: 32px; padding: 0 12px; border: none; border-radius: 8px; background: transparent; color: var(--text-muted); font-family: inherit; font-size: 0.8rem; font-weight: 700; cursor: pointer; }
@@ -301,6 +304,12 @@ code { font-family: var(--font-mono); font-size: 0.78rem; color: var(--text-stro
 .gc-ask:has(input[value="secret"]:not(:checked)) .gc-ask-secret { display: none; }
 .gc-ask-field { display: flex; flex-direction: column; gap: 6px; font-size: 0.82rem; color: var(--text-muted); }
 .gc-ask-list { max-height: 260px; overflow: auto; border: 1px solid var(--border-color); border-radius: 10px; padding: 10px 14px; display: flex; flex-direction: column; gap: 10px; }
+.gc-ask-two { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+.gc-tpl { display: flex; align-items: center; justify-content: space-between; gap: 14px 20px; flex-wrap: wrap; border: 1px solid var(--border-color); border-radius: 10px; padding: 14px 16px; }
+.gc-tpl-text { flex: 1 1 280px; min-width: 0; display: flex; flex-direction: column; gap: 4px; line-height: 1.45; overflow-wrap: anywhere; }
+.gc-tpl-text strong { color: var(--text-strong); }
+.gc-tpl-text span { font-size: 0.8rem; color: var(--text-muted); }
+.gc-tpl-do { display: flex; gap: 8px; flex-wrap: wrap; }
 .gc-ask-buttons { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 10px; margin-top: 4px; }
 .gc-ask-shade[hidden] { display: none; }
 #gc-work progress { width: 100%; height: 10px; accent-color: var(--primary); }
@@ -311,6 +320,7 @@ code { font-family: var(--font-mono); font-size: 0.78rem; color: var(--text-stro
 
 .gc-row-note { margin-top: 5px; max-width: 260px; font-size: 0.75rem; line-height: 1.4; color: var(--warning); display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
 .gc-row-note.bad { color: var(--danger); }
+.gc-chip-once { color: #b42318; background: rgba(180, 35, 24, 0.09); font-weight: 700; cursor: help; }
 .gc-chip-group { display: inline-flex; align-items: center; gap: 4px; max-width: 220px; min-height: 0; border: 0; cursor: pointer; font: inherit; font-size: 0.72rem; font-weight: 700; color: #0f766e; background: rgba(15, 118, 110, 0.1); }
 .gc-chip-group span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .gc-chip-group:hover { background: rgba(15, 118, 110, 0.18); }

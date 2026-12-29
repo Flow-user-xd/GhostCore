@@ -60,6 +60,7 @@ if AVAILABLE:
                 (user, 'GetCursorPos', w.BOOL, [ctypes.POINTER(w.POINT)]), (user, 'MessageBoxW', ctypes.c_int, [w.HWND, w.LPCWSTR, w.LPCWSTR, w.UINT]),
                 (user, 'GetWindowThreadProcessId', w.DWORD, [w.HWND, ctypes.POINTER(w.DWORD)]), (user, 'IsWindowVisible', w.BOOL, [w.HWND]), (user, 'IsIconic', w.BOOL, [w.HWND]),
                 (user, 'GetWindow', w.HWND, [w.HWND, w.UINT]), (user, 'GetWindowTextLengthW', ctypes.c_int, [w.HWND]), (user, 'ShowWindow', w.BOOL, [w.HWND, ctypes.c_int]),
+                (user, 'SetWindowPos', w.BOOL, [w.HWND, w.HWND, *[ctypes.c_int] * 4, w.UINT]),
                 (shell, 'Shell_NotifyIconW', w.BOOL, [w.DWORD, ctypes.POINTER(_Icon)])):
             f = getattr(library, name)
             f.restype, f.argtypes = answer, arguments
@@ -232,9 +233,8 @@ class Tray:
         return {1: 'yes', 6: 'yes', 7: 'no'}.get(answer, 'cancel')
 
 
-def bring_to_front(pid):
-    """Show the windows of this program; True when it has one."""
-    user = _functions()[0]
+def _windows(user, pid):
+    """The windows of this program that a person can see, the one on top first."""
     found = []
 
     @ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
@@ -245,8 +245,27 @@ def bring_to_front(pid):
             found.append(window)
         return True
     user.EnumWindows(look, 0)
+    return found
+
+
+def bring_to_front(pid):
+    """Show the windows of this program (the person has just clicked on our icon, so Windows allows it); True when it has one."""
+    user = _functions()[0]
+    found = _windows(user, pid)
     for window in reversed(found):                                                  # the one that was on top of the others comes last, and so is on top again
         if user.IsIconic(window):
             user.ShowWindow(window, 9)
         user.SetForegroundWindow(window)
+    return bool(found)
+
+
+def lay_on_top(pid):
+    """Lay the windows of this program over all others; True when it has one.  The keyboard stays where it is: only the program somebody works with may call another window to the
+    front, for everybody else Windows opens it behind and lets its button in the taskbar blink.  Being "always on top" for a moment is open to all, and leaves the window above the others."""
+    user = _functions()[0]
+    found = _windows(user, pid)
+    for window in reversed(found):
+        if not user.IsIconic(window):
+            for place in (-1, -2):                                                  # HWND_TOPMOST, HWND_NOTOPMOST
+                user.SetWindowPos(window, place, 0, 0, 0, 0, 0x4013)                # neither moved nor resized nor activated, and without waiting for that program
     return bool(found)

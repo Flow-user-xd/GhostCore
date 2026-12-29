@@ -42,6 +42,11 @@ except ImportError:          # pragma: no cover
 
 AUTO_ATTACH = {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True}      # tell us about every new tab, frame and worker, and hold it until we say go
 
+# The browser lists the voices of an extension once its service worker listens for texts to read, and a page asks for the list only once.  At a new start that is a race
+# between the two, which the first page wins on a slow PC: it then had this PC's voices alone for as long as it was open.  So it waits until the worker says that the browser
+# has them (background.js), usually less than a tenth of a second, and no longer than this (the bridge waits as long for the extension's login).
+VOICES_SECONDS = 10.0
+
 
 class WrongBrowser(Exception):
     """Another browser answers on our port."""
@@ -105,6 +110,7 @@ class CdpSupervisor:
             worker_shim      JS source evaluated in every worker before it starts
             open_window      True: the browser was started without a window, open one
             start_url        what the first tab opens, once its overrides are applied
+            extension_worker file name of the extension's service worker: the first tab waits a moment for the voices it offers
             bridge_auth      {"host","port","username","password"}: the local proxy bridge's login.  When given, every tab answers
                              the bridge's 407 itself over DevTools (Fetch.authRequired).  This is the second way to log in,
                              next to the extension: it also covers requests the extension API is not allowed to see.
@@ -132,6 +138,7 @@ class CdpSupervisor:
         self._ws_path = None                                 # the browser's own id, known after the first connection
         self._tasks = set()                                  # running event handlers (the event loop itself only keeps weak references)
         self._ws = None
+        self._voices = None                                  # Event: the browser has the extension's voices
         self._started = False                                # the first tab has been looked after (only ever once, also when the connection was lost in between)
 
     # ---------------------------------------------------------------- public
@@ -297,6 +304,7 @@ class CdpSupervisor:
         self._sessions.clear()
         self._config_done.clear()
         self._origins.clear()
+        self._voices = asyncio.Event()
         reader = asyncio.ensure_future(self._reader(ws))
         try:
             if not await self._is_my_browser():
@@ -352,7 +360,24 @@ class CdpSupervisor:
         """The first tab has its settings: the browser is ready, and the tab may open its address."""
         self.state, self.reason = "active", ""
         self.ready.set()
-        await self._go(sid, self.s.get("start_url"))
+        url = self.s.get("start_url")
+        if url and url != "about:blank" and self.s.get("extension_worker"):
+            try:
+                await asyncio.wait_for(self._voices.wait(), VOICES_SECONDS)
+            except asyncio.TimeoutError:
+                self.stats["voices_late"] = True
+        await self._go(sid, url)
+
+    async def _wait_for_voices(self, sid):
+        """(Only a variable is read here.  A function the browser has for extensions, called from outside before the worker's own script has run, hangs the worker: the extension
+        then has no voices and cannot log in to the proxy.)"""
+        end = time.time() + VOICES_SECONDS + 2
+        while time.time() < end and sid in self._sessions:
+            r = await self._try(sid, "Runtime.evaluate", {"expression": "self.voicesAreThere === true", "returnByValue": True, "silent": True})
+            if ((r or {}).get("result") or {}).get("value") is True:
+                self._voices.set()
+                return
+            await asyncio.sleep(0.02 if r else 0.2)
 
     def open_tab(self, url, timeout=45):
         """One more tab with this address, for a program that uses GhostCore's own code (test_fingerprint.py).  Comes back when the tab is there, not when the page is."""
@@ -452,6 +477,8 @@ class CdpSupervisor:
             if held_service_worker:
                 await self._try(sid, "Runtime.runIfWaitingForDebugger")
                 waiting = False
+            if ttype == "service_worker" and self.s.get("extension_worker") and (info.get("url") or "").startswith("chrome-extension://") and info["url"].endswith("/" + self.s["extension_worker"]):
+                self._spawn(self._wait_for_voices(sid))
             if ttype in ("page", "iframe"):
                 resume, waiting = waiting, False
                 await self._configure_page(sid, resume)

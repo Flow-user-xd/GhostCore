@@ -54,10 +54,11 @@ class Manifest(unittest.TestCase):
     def test_the_extension_asks_for_what_it_uses(self):
         m = json.loads(read('ghostcore_extension', 'manifest.json'))
         code = read('ghostcore_extension', 'background.js') + read('ghostcore_extension', 'popup.js')
-        self.assertEqual(sorted(m['permissions']), ['webNavigation', 'webRequest', 'webRequestAuthProvider'])
+        self.assertEqual(sorted(m['permissions']), ['tts', 'ttsEngine', 'webNavigation', 'webRequest', 'webRequestAuthProvider'])
         for name in m['permissions']:
             if name != 'webRequestAuthProvider':
                 self.assertIn('chrome.%s.' % name, code)
+        self.assertNotIn('tts_engine', m)                            # the voices differ from profile to profile: written when it starts (stealth_engine._renew_version)
         self.assertNotIn('web_accessible_resources', m)              # a page could ask for them and find the extension
         script = m['content_scripts'][0]
         self.assertEqual((script['world'], script['run_at'], script['all_frames'], script['match_origin_as_fallback']), ('MAIN', 'document_start', True, True))

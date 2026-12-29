@@ -194,6 +194,85 @@ class TheEnd(unittest.TestCase):
             self.assertIsNone(s.proc.poll())
 
 
+class AfterLaunch(unittest.TestCase):
+    """Who clicks "Launch" wants to see the window; a script leaves the person's windows alone."""
+
+    def launch(self, front, **patches):
+        profile, laid = {'id': 'prof-t', 'name': 'Shop'}, patches.pop('lay_on_top', mock.Mock(return_value=True))
+        with mock.patch.multiple(server, load_profiles=lambda: [profile], open_profile=lambda *a, **k: {'pid': 77, 'port': None, 'notes': [], 'warnings': []}, running_processes={}, launch_errors={}), \
+                mock.patch.multiple(tray, AVAILABLE=patches.get('windows', True), lay_on_top=laid), mock.patch.object(server.time, 'sleep'):
+            server._launch_in_background(profile, None, front=front)
+            return laid, dict(server.launch_errors), sorted(server.running_processes)
+
+    def test_its_window_is_laid_over_the_others(self):
+        laid, errors, running = self.launch(True)
+        laid.assert_called_once_with(77)
+        self.assertEqual((errors, running), ({}, ['prof-t']))
+
+    def test_not_for_a_script_and_not_on_another_system(self):
+        self.assertFalse(self.launch(False)[0].called)
+        self.assertFalse(self.launch(True, windows=False)[0].called)
+
+    def test_a_window_that_comes_late_or_never(self):
+        self.assertEqual(self.launch(True, lay_on_top=mock.Mock(side_effect=[False, False, True]))[0].call_count, 3)
+        self.assertEqual(self.launch(True, lay_on_top=mock.Mock(return_value=False))[0].call_count, 20)
+        _laid, errors, running = self.launch(True, lay_on_top=mock.Mock(side_effect=OSError('no desktop')))
+        self.assertEqual((errors, running), ({}, ['prof-t']), 'the profile runs all the same')
+
+
+# A program with one window; its handle is printed, and it ends with its standard input.
+WINDOW = r'''
+import ctypes, sys, threading
+from ctypes import wintypes as w
+user = ctypes.WinDLL('user32')
+user.CreateWindowExW.restype, user.CreateWindowExW.argtypes = w.HWND, [w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD, *[ctypes.c_int] * 4, w.HWND, w.HMENU, w.HINSTANCE, w.LPVOID]
+window = user.CreateWindowExW(0, 'Static', sys.argv[1], 0x10CF0000, 40, 40, 500, 300, None, None, None, None)
+print(window, flush=True)
+threading.Thread(target=lambda: (sys.stdin.read(), user.PostThreadMessageW(first, 0x0012, 0, 0)), daemon=True).start()
+first = ctypes.WinDLL('kernel32').GetCurrentThreadId()
+m = w.MSG()
+while user.GetMessageW(ctypes.byref(m), None, 0, 0) > 0:
+    user.DispatchMessageW(ctypes.byref(m))
+'''
+
+
+@unittest.skipUnless(tray.AVAILABLE, 'only on Windows')
+class OnTop(unittest.TestCase):
+    """Windows opens the window of a program that nobody works with behind the others: "Launch" lays it over them."""
+
+    def order(self, *windows):
+        """These windows, the one on top first."""
+        import ctypes
+        found = []
+        look = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(lambda window, _more: found.append(window) or 1)
+        ctypes.WinDLL('user32').EnumWindows(look, None)
+        return [x for x in found if x in windows]
+
+    def test_a_covered_window_comes_above_the_others(self):
+        import ctypes
+        programs = []
+        try:
+            for name in ('below', 'above'):
+                programs.append(subprocess.Popen([sys.executable, '-c', WINDOW, name], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True))
+                programs[-1].window = int(programs[-1].stdout.readline())
+            below, above = programs
+            user = ctypes.WinDLL('user32')
+            user.SetWindowPos.argtypes = [ctypes.c_void_p] * 2 + [ctypes.c_int] * 4 + [ctypes.c_uint]
+            user.SetWindowPos(above.window, 0, 0, 0, 0, 0, 0x13)
+            self.assertEqual(self.order(below.window, above.window), [above.window, below.window])
+            self.assertTrue(tray.lay_on_top(below.pid))
+            end = time.time() + 8
+            while self.order(below.window, above.window)[0] != below.window and time.time() < end:
+                time.sleep(0.05)
+            self.assertEqual(self.order(below.window, above.window), [below.window, above.window])
+            time.sleep(0.3)
+            self.assertFalse(user.GetWindowLongW(ctypes.c_void_p(below.window), -20) & 8, 'it must not stay "always on top"')
+            self.assertFalse(tray.lay_on_top(0))
+        finally:
+            for program in programs:
+                program.communicate('', timeout=10)
+
+
 @unittest.skipUnless(tray.AVAILABLE, 'only on Windows')
 class TheIcon(unittest.TestCase):
     """(On a server without a taskbar the icon itself cannot be shown; its window and menu work all the same.)"""

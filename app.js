@@ -24,6 +24,9 @@
     engineNews: null,               // is there a newer browser engine?
     engineLook: 0,                  // when the server looked for one
     revision: 0,                    // the server's change counter this window has seen
+    templates: [],                  // what new profiles can start from (see "Templates, and profiles for one visit")
+    templatesOpen: false,
+    bulkTemplate: '',
     searchQuery: '',
     listGroup: 'all',               // which profiles the list shows: 'all', 'none' (without a group) or 'g:' and the name of a group
     listSort: 'added',              // and in which order, see GC_SORTS
@@ -97,8 +100,8 @@
 
   // A question with buttons that say what they do (the browser's own confirm() only knows OK and Cancel).
   // `body` is HTML (escape what is not ours).  buttons: [{ value, label, kind, id }].  Resolves to { value, form } or null (closed, Escape).
-  // `check(form)` may return a sentence to keep the window open and show it.
-  function gcAsk({ title, body, buttons, check, wide }) {
+  // `check(form)` may return a sentence to keep the window open and show it.  `ready(form element)`: called once it is on the page.
+  function gcAsk({ title, body, buttons, check, wide, ready }) {
     return new Promise(resolve => {
       const before = document.activeElement;
       const shade = document.createElement('div');
@@ -150,6 +153,7 @@
       form.addEventListener('submit', e => { e.preventDefault(); const main = buttons.find(b => b.kind === 'primary'); if (main) press(main.value); });
       document.addEventListener('keydown', keys, true);
       document.body.appendChild(shade);
+      if (ready) ready(form);
       (Array.from(form.querySelectorAll('.gc-ask-body input:not([type=checkbox]):not([type=radio]), .gc-ask-body select')).find(x => x.offsetParent) || form.querySelector('.gc-ask-buttons button') || form).focus();
     });
   }
@@ -194,14 +198,17 @@
     gcPending.forEach((p, id) => { if (!known.has(id)) out.unshift(p); });
     return out;
   }
+  const gcDeleting = new Set();                         // profiles this window is deleting right now: nothing has to be said about them twice
   // Take over a list from the server; false when it is older than what this window has seen already.
   function gcTakeProfiles(list, revision) {
     if (typeof revision === 'number') {
       if (revision < state.revision) return false;
       state.revision = revision;
     }
+    const before = state.profiles;
     state.profiles = gcWithPending(list);
-    const ids = new Set(state.profiles.map(p => p.id));
+    const ids = new Set(state.profiles.map(p => p.id)), gone = before.filter(p => p.throwAway === true && !ids.has(p.id) && !gcDeleting.has(p.id));
+    if (gone.length) gcToast(gone.length === 1 ? `"${gone[0].name}" was closed and is erased.` : `${gone.length} throw-away profiles were closed and are erased.`, 'info');
     state.selectedProfileIds = (state.selectedProfileIds || []).filter(id => ids.has(id));
     return true;
   }
@@ -209,7 +216,8 @@
   // Fetch profiles, proxies and proxy health
   async function fetchProfiles() {
     try {
-      const [data, pool, health] = await Promise.all([gcApi('/api/profiles'), gcApi('/api/proxies').catch(() => null), gcApi('/api/proxies/health').catch(() => null)]);
+      const [data, pool, health, templates] = await Promise.all([gcApi('/api/profiles'), gcApi('/api/proxies').catch(() => null), gcApi('/api/proxies/health').catch(() => null),
+        gcApi('/api/templates').catch(() => null)]);
       state.revision = 0;
       gcTakeProfiles(data.profiles || [], data.revision);
       if (pool) {
@@ -217,6 +225,7 @@
         if (typeof pool.revision === 'number' && typeof data.revision === 'number') state.revision = Math.min(pool.revision, data.revision);     // the older one: the next look then notices what changed in between
       }
       if (health) state.proxyHealthMap = health.health || {};
+      if (templates) state.templates = templates.templates || [];
       state.chromePath = data.chromePath || '';
       state.profilesDir = data.profilesDir || '';
       state.chromeAvailable = data.chromeAvailable;
@@ -299,7 +308,7 @@
     if (!state.launching.includes(profileId)) state.launching = state.launching.concat(profileId);
     renderPage();
     try {
-      await gcApi('/api/profiles/launch', accept ? { id: profileId, accept } : { id: profileId });
+      await gcApi('/api/profiles/launch', { id: profileId, front: true, ...(accept ? { accept } : {}) });
       return true;                                       // it is starting; the next look at the server says how it went
     } catch (e) {
       state.launching = state.launching.filter(id => id !== profileId);
@@ -377,7 +386,7 @@
         const e = state.launchErrors[id];
         if (gcSeenErrors[id] === e.at) return;
         gcSeenErrors[id] = e.at;
-        if (e.at >= gcOpenedAt - 2) gcToast(e.ask ? `"${gcNameOf(id)}" waits for your yes. ${e.text}` : `"${gcNameOf(id)}" was not started: ${e.text}`, e.ask ? 'warn' : 'bad');
+        if (e.at >= gcOpenedAt - 2) gcToast(e.erase ? `"${gcNameOf(id)}": ${e.text}` : e.ask ? `"${gcNameOf(id)}" waits for your yes. ${e.text}` : `"${gcNameOf(id)}" was not started: ${e.text}`, e.ask || e.erase ? 'warn' : 'bad');
       });
       Object.entries(data.warnings || {}).forEach(([id, w]) => {      // another country, an address two profiles share
         if (gcSeenWarnings[id] === w.at) return;
@@ -630,16 +639,18 @@
   function renderRowMenu() {
     const p = state.profiles.find(x => x.id === state.rowMenuId);
     if (!p) return '';
-    const id = esc(p.id);
+    const id = esc(p.id), once = p.throwAway === true;
     return `
       <div class="gc-menu" id="gc-row-menu" role="menu" data-for="${id}" style="position: fixed; left: 0; top: 0; right: auto; visibility: hidden; min-width: 230px;">
+        ${once ? `<button class="gc-menu-item btn-keep-prof" role="menuitem" data-id="${id}" title="It becomes an ordinary profile and is not erased any more">Keep this profile</button><div class="gc-menu-sep"></div>` : ''}
         <button class="gc-menu-item btn-cookies-prof" role="menuitem" data-id="${id}" title="Manage Profile Cookies & Sessions">Cookies</button>
-        <button class="gc-menu-item btn-export-cli" role="menuitem" data-id="${id}" title="Export Profile CLI">Command line (CLI)</button>
+        ${once ? '' : `<button class="gc-menu-item btn-export-cli" role="menuitem" data-id="${id}" title="Export Profile CLI">Command line (CLI)</button>`}
         <button class="gc-menu-item btn-sandbox-prof" role="menuitem" data-id="${id}" title="What this profile tells websites about itself">Profile summary</button>
         <button class="gc-menu-item btn-check-prof" role="menuitem" data-id="${id}" title="What a website that looks closely finds out about it">Check this profile…</button>
         <button class="gc-menu-item btn-memo-prof" role="menuitem" data-id="${id}">Group and note…</button>
         <button class="gc-menu-item btn-clone-prof" role="menuitem" data-id="${id}">Clone</button>
-        <button class="gc-menu-item btn-move-prof" role="menuitem" data-id="${id}" title="The whole profile in one encrypted file, with cookies and logins">Take to another PC…</button>
+        <button class="gc-menu-item btn-template-of" role="menuitem" data-id="${id}" title="For new profiles that have the same start page, extensions, group and so on">Make a template of it…</button>
+        ${once ? '' : `<button class="gc-menu-item btn-move-prof" role="menuitem" data-id="${id}" title="The whole profile in one encrypted file, with cookies and logins">Take to another PC…</button>`}
         <div class="gc-menu-sep"></div>
         <button class="gc-menu-item danger btn-delete-prof" role="menuitem" data-id="${id}">Delete profile…</button>
       </div>
@@ -704,24 +715,30 @@
     if (!list.length) return;
     const running = list.filter(gcIsRunning).length;
     const names = list.slice(0, 5).map(p => `<strong>${esc(p.name)}</strong>`).join(', ') + (list.length > 5 ? ` and ${list.length - 5} more` : '');
+    const once = list.filter(p => p.throwAway === true).length;
     const answer = await gcAsk({
       title: list.length === 1 ? 'Delete this profile?' : `Delete ${list.length} profiles?`,
       body: `<p>${names}${running ? `<br>${running === 1 ? 'One browser is' : running + ' browsers are'} open and will be closed.` : ''}</p>
+        ${once === list.length ? `<p>${once === 1 ? 'It is a throw-away profile: what its browser' : 'They are throw-away profiles: what their browsers'} stored is erased with ${once === 1 ? 'it' : 'them'}.</p>` : `
         <label class="gc-ask-check"><input type="checkbox" name="erase"> <span>Also erase what ${list.length === 1 ? 'its browser' : 'their browsers'} stored on this PC: cookies, logins, history. This cannot be undone.</span></label>
-        <p class="gc-ask-hint">Without the tick the browser data stays on this PC. You find it later under ⋯, Left-over browser data.</p>`,
+        <p class="gc-ask-hint">Without the tick the browser data stays on this PC. You find it later under ⋯, Left-over browser data.${once ? ' The data of throw-away profiles is erased in any case.' : ''}</p>`}`,
       buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Delete', kind: 'danger' }]
     });
     if (!answer) return;
+    const erase = answer.form.erase || once === list.length;
+    list.forEach(p => gcDeleting.add(p.id));
     try {
-      const data = await gcApi('/api/profiles/delete', { ids: list.map(p => p.id), erase: answer.form.erase });
+      const data = await gcApi('/api/profiles/delete', { ids: list.map(p => p.id), erase });
       if (!gcTakeProfiles(data.profiles, data.revision)) await fetchProfiles();
       renderPage();
       const left = data.notErased || [];
       if (left.length) gcToast(`Deleted, but the browser data of ${many(left.length, 'profile')} could not be erased (${left[0].error}). You find it under ⋯, Left-over browser data.`, 'bad');
-      else gcToast(`${many(list.length, 'profile')} deleted${answer.form.erase ? ', browser data erased' : ''}.`);
+      else gcToast(`${many(list.length, 'profile')} deleted${erase ? ', browser data erased' : ''}.`);
     } catch (e) {
       gcToast('Not deleted: ' + e.message, 'bad');
       fetchProfiles();
+    } finally {
+      list.forEach(p => gcDeleting.delete(p.id));
     }
   }
 
@@ -913,11 +930,12 @@
   }
 
   async function gcBackup() {
-    if (!state.profiles.length && !state.proxies.length) { gcToast('There is nothing to back up yet.', 'info'); return; }
+    const kept = state.profiles.filter(p => p.throwAway !== true), once = state.profiles.length - kept.length;
+    if (!kept.length && !state.proxies.length) { gcToast('There is nothing to back up yet.', 'info'); return; }
     const canEncrypt = !!(window.crypto && crypto.subtle);
     const answer = await gcAsk({
       title: 'Back up all profiles',
-      body: `<p>${many(state.profiles.length, 'profile')} and ${many(state.proxies.length, 'proxy', 'proxies')} go into one file. Cookies and logins are not in it: they stay in the browser folders on this PC.</p>
+      body: `<p>${many(kept.length, 'profile')}${state.templates.length ? `, ${many(state.templates.length, 'template')}` : ''} and ${many(state.proxies.length, 'proxy', 'proxies')} go into one file. Cookies and logins are not in it: they stay in the browser folders on this PC.${once ? ` Throw-away profiles are left out.` : ''}</p>
         <label class="gc-ask-check"><input type="radio" name="how" value="plain" checked> <span><strong>Without proxy passwords</strong><br>Whoever has the file can read the rest, your notes too. You type the passwords in again after a restore on another PC.</span></label>
         <label class="gc-ask-check"><input type="radio" name="how" value="secret" ${canEncrypt ? '' : 'disabled'}> <span><strong>With proxy passwords, encrypted</strong><br>${canEncrypt ? 'Choose a password for the file. Without it nobody can open the backup, also not you.' : 'Only possible when the dashboard is opened on this PC itself (localhost).'}</span></label>
         <label class="gc-ask-field gc-ask-secret">Password for the file<input type="password" name="password" class="input-field" autocomplete="new-password"></label>
@@ -928,7 +946,7 @@
     if (!answer) return;
     const secret = answer.form.how === 'secret';
     const clean = v => { const c = copyOf(v); [c, c.proxy].forEach(x => { if (x && x.password !== undefined && !secret) x.password = ''; }); delete c.status; delete c.pid; return c; };
-    let content = { ghostcoreBackup: 2, created: new Date().toISOString(), passwords: secret, profiles: state.profiles.map(clean), proxies: state.proxies.map(clean) };
+    let content = { ghostcoreBackup: 2, created: new Date().toISOString(), passwords: secret, profiles: kept.map(clean), proxies: state.proxies.map(clean), templates: state.templates };
     try { if (secret) content = await gcEncryptBackup(content, answer.form.password); } catch (e) { gcToast('The file could not be encrypted: ' + e.message, 'bad'); return; }
     gcDownload(`ghostcore_backup_${gcStamp()}${secret ? '_encrypted' : ''}.json`, JSON.stringify(content, null, 2), 'application/json');
     gcToast(secret ? 'Encrypted backup saved. Keep its password in a safe place.' : 'Backup saved without proxy passwords.');
@@ -958,9 +976,9 @@
       if (typeof p.id !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(p.id) || p.id.includes('..') || seen.has(p.id)) p.id = gcNewId('prof');
       seen.add(p.id);
       ['resolution', 'hardware', 'proxy', 'storage'].forEach(k => { if (p[k] !== undefined && (typeof p[k] !== 'object' || p[k] === null || Array.isArray(p[k]))) delete p[k]; });
-      delete p.status; delete p.pid;
+      delete p.status; delete p.pid; delete p.throwAway;           // (a file never makes a profile erase itself)
     });
-    return { profiles, proxies };
+    return { profiles, proxies, templates: listOf(file && file.templates).filter(t => typeof t.name === 'string') };
   }
 
   async function gcRestore(file) {
@@ -1002,12 +1020,218 @@
       else if (use.length) data = await gcApi('/api/profiles/update', { upsert: use, position: 'end' });
       if (data && !gcTakeProfiles(data.profiles, data.revision)) await fetchProfiles();
       const pool = found.proxies.length ? await gcAddProxies(found.proxies.filter(px => GCProxy.isPort(String(px.port))).map(px => ({ type: String(px.type || 'SOCKS5').toUpperCase(), ip: String(px.ip), port: String(px.port), username: String(px.username || ''), password: String(px.password || ''), guessed: false }))) : null;
+      let templates = 0;
+      for (const t of found.templates.filter(t => !state.templates.some(o => o.name.toLowerCase() === t.name.trim().toLowerCase()))) {
+        try { state.templates = (await gcApi('/api/templates/save', { template: { ...t, id: undefined } })).templates; templates++; } catch (e) {}
+      }
       renderPage();
-      gcToast(`Restored: ${many(use.length, 'profile')}${pool && pool.fresh ? `, ${many(pool.fresh, 'proxy', 'proxies')} added to the pool` : ''}.${missing ? ` ${many(missing, 'proxy password')} ${missing === 1 ? 'is' : 'are'} not in the file: type ${missing === 1 ? 'it' : 'them'} in again.` : ''}${doors ? ` In ${many(doors, 'profile')} the automation port or private addresses were allowed; that is switched off now, switch it on again where you need it.` : ''}`, missing || doors ? 'info' : 'ok');
+      gcToast(`Restored: ${many(use.length, 'profile')}${pool && pool.fresh ? `, ${many(pool.fresh, 'proxy', 'proxies')} added to the pool` : ''}${templates ? `, ${many(templates, 'template')}` : ''}.${missing ? ` ${many(missing, 'proxy password')} ${missing === 1 ? 'is' : 'are'} not in the file: type ${missing === 1 ? 'it' : 'them'} in again.` : ''}${doors ? ` In ${many(doors, 'profile')} the automation port or private addresses were allowed; that is switched off now, switch it on again where you need it.` : ''}`, missing || doors ? 'info' : 'ok');
     } catch (e) {
       gcToast('Not restored: ' + e.message, 'bad');
       fetchProfiles();
     }
+  }
+
+  // ---- Templates, and profiles for one visit -------------------------------------------------------------------------
+  // A template is what a group of new profiles has in common, typed once.  Every profile made from it still becomes a PC of its own, with its own canvas and audio noise.
+  const gcTemplate = id => state.templates.find(t => t.id === id) || null;
+  let gcRegions = null;
+  function gcCountryName(code) {
+    try { gcRegions = gcRegions || new Intl.DisplayNames(['en'], { type: 'region' }); return gcRegions.of(code) || code; } catch (e) { return code; }
+  }
+  // Saved proxies that no profile uses and that did not fail their last test.
+  function gcFreeProxies(country) {
+    const used = new Set(state.profiles.filter(p => p.proxy && p.proxy.enabled).map(p => GCProxy.key(p.proxy)));
+    return state.proxies.filter(px => !used.has(GCProxy.key(px)) && (!country || px.countryCode === country) && (state.proxyHealthMap[px.id] || { online: true }).online);
+  }
+  // "A free one of the saved proxies", of any country or of one, as <option>s with the values "free:" and "free:DE".  `offer`: also those of which none is left.
+  function gcFreeOptions(chosen, offer) {
+    const option = (code, name) => {
+      const n = gcFreeProxies(code).length, value = `free:${code}`;
+      return `<option value="${esc(value)}" ${value === chosen ? 'selected' : ''} ${n || offer ? '' : 'disabled'}>${esc(name)} (${n} free)</option>`;
+    };
+    const codes = Array.from(new Set(state.proxies.map(px => px.countryCode).concat(String(chosen || '').slice(5)))).filter(c => /^[A-Z]{2}$/.test(c || ''));
+    codes.sort((a, b) => gcCompare(gcCountryName(a), gcCountryName(b)));
+    return option('', 'A free one of the saved proxies') + (codes.length ? `<optgroup label="A free one from one country">${codes.map(c => option(c, gcCountryName(c))).join('')}</optgroup>` : '');
+  }
+  // Chooses one of these.  When none is free any more it stays chosen all the same and is refused when the window is confirmed: a profile that was to have a proxy
+  // must not go out from this PC's own address because nobody looked.
+  function gcChooseFree(select, value) {
+    let option = Array.from(select.options).find(o => o.value === value);
+    if (!option) select.add(option = new Option(`${value.slice(5) ? gcCountryName(value.slice(5)) : 'A free one of the saved proxies'} (0 free)`, value));
+    option.disabled = false;
+    select.value = value;
+  }
+  const gcNoFree = country => `No free proxy${country ? ` from ${gcCountryName(country)}` : ''} is left: every saved one${country ? ' from there' : ''} is used by a profile or did not work in its last test.`;
+  // "Shops 1", "Shops 2" ...: names no profile has yet
+  function gcFreeNames(base, count) {
+    const taken = new Set(state.profiles.map(p => p.name)), out = [];
+    for (let n = 1; out.length < count; n++) if (!taken.has(`${base} ${n}`)) out.push(`${base} ${n}`);
+    return out;
+  }
+
+  function gcTemplateWords(t) {
+    return [t.machine || 'any machine that fits this PC', t.proxy === 'free' ? `a free proxy${t.country ? ` from ${gcCountryName(t.country)}` : ''} for each` : 'no proxy',
+      t.languages && `languages ${t.languages.split(',').map(x => x.split(';')[0]).join(', ')}`, t.webrtc !== 'Engine' && `WebRTC: ${GC_WEBRTC_TEXT[t.webrtc][0]}`,
+      t.startUrl && `opens ${t.startUrl}`, t.extensions.length && many(t.extensions.length, 'extension'), t.group && `group "${t.group}"`,
+      !t.keepCache && 'cache emptied at every start', t.throwAway && 'throw-away: erased when closed'].filter(Boolean).join(' · ');
+  }
+  // What a profile and its template would have in common
+  function gcTemplateOf(p) {
+    const px = p.proxy || {}, hw = p.hardware || {}, card = gcR().gpuSpec(hw.webGlVendor, hw.webGlRenderer);
+    const machine = card && gcR().data.presets.find(x => x.gpu === card.key && x.threads === hw.cpuCores);
+    return { name: gcGroupOf(p) || p.name, machine: machine ? machine.category : '', proxy: px.enabled ? 'free' : 'none', country: px.enabled && /^[A-Z]{2}$/.test(px.countryCode || '') ? px.countryCode : '',
+      languages: px.autoGeo === false ? px.acceptLanguage || '' : '', webrtc: gcR().webrtcMode(px.webrtc), startUrl: p.startUrl && p.startUrl !== 'about:blank' ? p.startUrl : '',
+      extensions: (p.customExtensions || []).slice(), group: gcGroupOf(p), keepCache: p.keepCache !== false, throwAway: p.throwAway === true };
+  }
+  // A new profile as the template `t` says (null: none).  opts: name, tags, group, category, proxy (from gcProxyFrom or gcDirect), url
+  function gcProfileFrom(t, opts) {
+    const hw = gcRandomHardware(opts.category || (t && t.machine) || null);
+    const p = gcNewProfile(hw, { ...opts, name: opts.name || `${hw.presetName} #${Math.floor(Math.random() * 900 + 100)}` }), url = opts.url || (t && t.startUrl);
+    if (url) p.startUrl = url;
+    if (!t) return p;
+    p.proxy.webrtc = t.webrtc;
+    if (t.languages) Object.assign(p.proxy, { autoGeo: false, acceptLanguage: t.languages });
+    if (t.extensions.length) p.customExtensions = t.extensions.slice();
+    if (!t.keepCache) p.keepCache = false;
+    if (t.throwAway) p.throwAway = true;
+    return p;
+  }
+
+  // The form of a template.  `t`: the one to change, or null; `with_`: what it is filled with (of a profile, or what was typed before the server said no).
+  async function gcEditTemplate(t, with_) {
+    const v = { name: '', machine: '', proxy: state.proxies.length ? 'free' : 'none', country: '', languages: '', webrtc: 'Engine', startUrl: '', extensions: [], group: gcShownGroup(), keepCache: true, throwAway: false, ...(t || {}), ...(with_ || {}) };
+    if (!t && v.name && state.templates.some(o => o.name.toLowerCase() === v.name.toLowerCase())) for (let n = 2, base = v.name; state.templates.some(o => o.name.toLowerCase() === v.name.toLowerCase()); n++) v.name = `${base} ${n}`;
+    const fits = gcStrict() ? gcR().relatedPresets(gcHost())[0] : gcR().fittingPresets(gcHost());
+    const lines = text => String(text || '').split(/\r?\n/).map(x => x.trim().replace(/^"|"$/g, '')).filter(Boolean);
+    const answer = await gcAsk({
+      title: t ? `Template: ${t.name}` : 'New template', wide: true,
+      body: `<p>What new profiles have in common. Each one still becomes a PC of its own, with its own canvas and audio noise.</p>
+        <div class="gc-ask-two">
+          <label class="gc-ask-field">Name<input type="text" name="name" class="input-field" maxlength="60" autocomplete="off" placeholder="Shops Germany" value="${esc(v.name)}"></label>
+          ${gcGroupField(v.group, 'New profiles go into this group (optional)')}
+          <label class="gc-ask-field">Kind of PC<select name="machine" class="select-field"><option value="">Any machine that fits this PC (${fits.length})</option>
+            ${gcR().data.categories.map(c => `<option value="${esc(c)}" ${v.machine === c ? 'selected' : ''}>${esc(c)} (${fits.filter(x => x.category === c).length})</option>`).join('')}</select></label>
+          <label class="gc-ask-field">Proxy<select name="proxy" class="select-field"><option value="none">No proxy</option>${gcFreeOptions(v.proxy === 'free' ? `free:${v.country}` : '', true)}</select></label>
+          <label class="gc-ask-field">Start page (optional)<input type="url" name="startUrl" class="input-field" placeholder="https://…" value="${esc(v.startUrl)}"></label>
+          <label class="gc-ask-field">WebRTC<select name="webrtc" class="select-field">${Object.keys(GC_WEBRTC_TEXT).map(m => `<option value="${m}" ${v.webrtc === m ? 'selected' : ''}>${esc(GC_WEBRTC_TEXT[m][0])}</option>`).join('')}</select></label>
+        </div>
+        <label class="gc-ask-field">Languages (optional)<input type="text" name="languages" class="input-field" placeholder="empty: those of the proxy's country, the best choice for most" value="${esc(v.languages)}"></label>
+        <p class="gc-ask-hint">Typed languages, for example de-DE,de, switch "Match to the proxy automatically" off: the time zone still follows the proxy, but websites then get no location.</p>
+        <label class="gc-ask-field">Extensions (optional), one folder, .crx or .zip per line<textarea name="extensions" class="input-field" rows="2" style="font-family: var(--font-mono); font-size: 0.8rem; resize: vertical;">${esc(v.extensions.join('\n'))}</textarea></label>
+        <label class="gc-ask-check"><input type="checkbox" name="keepCache" ${v.keepCache ? 'checked' : ''}> <span>Keep the browser cache between starts</span></label>
+        <label class="gc-ask-check"><input type="checkbox" name="throwAway" ${v.throwAway ? 'checked' : ''}> <span>Throw-away: each profile is erased with everything in it when its browser is closed</span></label>`,
+      buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Save the template', kind: 'primary' }],
+      check: f => {
+        const name = f.name.trim().replace(/\s+/g, ' '), tag = f.languages.trim() ? f.languages.split(',').map(x => x.split(';')[0].trim()).find(x => !/^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/.test(x)) : undefined;
+        if (!name) return 'Give the template a name.';
+        if (state.templates.some(o => (!t || o.id !== t.id) && o.name.toLowerCase() === name.toLowerCase())) return `There is already a template called "${name}".`;
+        if (f.startUrl.trim() && !/^https?:\/\/\S+$/i.test(f.startUrl.trim())) return 'The start page must be a full address, for example https://example.com/';
+        if (tag !== undefined) return `"${tag}" is not a language code. Example: de-DE,de,en`;
+        return lines(f.extensions).some(x => x.includes(',')) ? 'The browser cannot load an extension from a folder with a comma in its name. Rename the folder first.' : '';
+      }
+    });
+    if (!answer) return;
+    const f = answer.form, typed = { name: f.name.trim(), machine: f.machine, proxy: f.proxy === 'none' ? 'none' : 'free', country: f.proxy === 'none' ? '' : f.proxy.slice(5), languages: f.languages.trim(), webrtc: f.webrtc,
+      startUrl: f.startUrl.trim(), extensions: lines(f.extensions), group: gcGroupName(f.group), keepCache: f.keepCache, throwAway: f.throwAway };
+    try {
+      const data = await gcApi('/api/templates/save', { template: { ...typed, ...(t ? { id: t.id } : {}) } });
+      state.templates = data.templates;
+      if (typeof data.revision === 'number') state.revision = Math.max(state.revision, data.revision);
+      if (state.templatesOpen) renderPopup();
+      gcToast(`Template "${typed.name}" saved. "New profile" and "Create many" can start from it.`);
+    } catch (e) {
+      gcToast('Not saved: ' + e.message, 'bad');
+      await gcEditTemplate(t, typed);
+    }
+  }
+  async function gcDeleteTemplate(t) {
+    const answer = await gcAsk({
+      title: 'Delete this template?', body: `<p><strong>${esc(t.name)}</strong><br>Profiles that were made from it stay as they are.</p>`,
+      buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Delete', kind: 'danger' }]
+    });
+    if (!answer) return;
+    try {
+      const data = await gcApi('/api/templates/delete', { id: t.id });
+      state.templates = data.templates;
+      if (typeof data.revision === 'number') state.revision = Math.max(state.revision, data.revision);
+      renderPopup();
+    } catch (e) { gcToast('Not deleted: ' + e.message, 'bad'); }
+  }
+  function renderTemplates() {
+    return `
+      <div style="position: fixed; inset: 0; z-index: 210; background: rgba(15,27,51,0.55); backdrop-filter: blur(3px); display: flex; align-items: center; justify-content: center; padding: 20px;">
+        <div class="glass-panel" style="width: 100%; max-width: 820px; max-height: 92vh; overflow: auto; padding: 24px; background: #fff; display: flex; flex-direction: column; gap: 14px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px;">
+            <h3 style="font-size: 1.15rem; font-weight: 700; color: var(--text-strong);">Templates for new profiles</h3>
+            <button id="close-templates" class="btn-secondary">Close</button>
+          </div>
+          <p style="font-size: 0.88rem; line-height: 1.5; color: var(--text-muted); margin: 0;">What a group of profiles has in common, typed once: kind of PC, country of the proxy, start page, extensions. Each new profile still becomes a PC of its own.</p>
+          ${state.templates.length ? state.templates.map(t => `
+            <div class="gc-tpl" data-template="${esc(t.id)}">
+              <div class="gc-tpl-text"><strong>${esc(t.name)}</strong><span>${esc(gcTemplateWords(t))}</span></div>
+              <div class="gc-tpl-do">
+                <button class="btn-primary btn-tpl-new" data-id="${esc(t.id)}">New profile</button>
+                <button class="btn-secondary btn-tpl-many" data-id="${esc(t.id)}">Create many…</button>
+                <button class="btn-secondary btn-tpl-change" data-id="${esc(t.id)}">Change…</button>
+                <button class="btn-danger btn-tpl-delete" data-id="${esc(t.id)}">Delete…</button>
+              </div>
+            </div>`).join('') : '<div class="gc-empty">No templates yet. Make one here, or out of a profile: its ⋯ menu, "Make a template of it".</div>'}
+          <div><button id="btn-tpl-add" class="btn-secondary">${gcIcon('plus', 14)} New template…</button></div>
+        </div>
+      </div>`;
+  }
+  function bindTemplates() {
+    gcClick('close-templates', gcClosePopup);
+    gcClick('btn-tpl-add', () => gcEditTemplate(null));
+    const each = (selector, fn) => gcEach(selector, 'click', btn => { const t = gcTemplate(btn.dataset.id); if (t) fn(t); });
+    each('.btn-tpl-new', t => { state.templatesOpen = false; gcOpenEditor(null, t); });
+    each('.btn-tpl-many', t => { Object.assign(state, { templatesOpen: false, bulkModalOpen: true, bulkTemplate: t.id }); renderPopup(); });
+    each('.btn-tpl-change', t => gcEditTemplate(t));
+    each('.btn-tpl-delete', gcDeleteTemplate);
+  }
+  const gcTemplateOptions = (chosen, none) => `<option value="">${esc(none)}</option>${state.templates.map(t => `<option value="${esc(t.id)}" ${t.id === chosen ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}`;
+
+  // A profile for one visit: made, opened, and erased by the server when its browser is closed (server.py, "throw-away profiles").
+  async function gcThrowAway() {
+    if (!state.chromeAvailable) { openChromiumInstallerModal(); return; }
+    const last = state.lastVisit || {}, first = state.proxies.length ? 'free:' : 'direct';
+    const px = x => `<option value="${esc(x.id)}">[${esc(x.type)}] ${esc(GCProxy.address(x))}${x.location ? ' (' + esc(x.location) + ')' : ''}</option>`;
+    const answer = await gcAsk({
+      title: 'Throw-away profile',
+      body: `<p>For one visit. It opens at once, as a PC of its own. When its browser is closed, GhostCore erases it: cookies, logins, history and the profile itself.</p>
+        ${state.templates.length ? `<label class="gc-ask-field">Start from<select name="template" class="select-field">${gcTemplateOptions(last.template, 'No template')}</select></label>` : ''}
+        <label class="gc-ask-field">Proxy<select name="proxy" class="select-field"><option value="direct">No proxy: websites see the address of this PC</option>${gcFreeOptions('')}
+          ${state.proxies.length ? `<optgroup label="This one">${state.proxies.map(px).join('')}</optgroup>` : ''}</select></label>
+        <label class="gc-ask-field">Start page (optional)<input type="url" name="url" class="input-field" placeholder="https://…" autocomplete="off"></label>
+        <p class="gc-ask-hint">Files you download stay in your Downloads folder. To keep the profile after all: its ⋯ menu, "Keep this profile", before you close it.</p>`,
+      buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Open it', kind: 'primary' }],
+      check: f => f.url.trim() && !/^https?:\/\/\S+$/i.test(f.url.trim()) ? 'The start page must be a full address, for example https://example.com/'
+        : f.proxy.startsWith('free:') && !gcFreeProxies(f.proxy.slice(5)).length ? gcNoFree(f.proxy.slice(5)) : '',
+      ready: form => {
+        const proxy = form.querySelector('[name=proxy]'), template = form.querySelector('[name=template]');
+        const set = value => { if (value.startsWith('free:')) gcChooseFree(proxy, value); else proxy.value = value; };
+        const follow = () => { const t = gcTemplate(template.value); if (t) { set(t.proxy === 'free' ? `free:${t.country}` : 'direct'); form.querySelector('[name=url]').value = t.startUrl; } };
+        set(last.proxy === undefined ? first : last.proxy);
+        if (template) { template.addEventListener('change', follow); follow(); }
+      }
+    });
+    if (!answer) return;
+    const f = answer.form, t = gcTemplate(f.template), how = f.proxy;
+    const chosen = how.startsWith('free:') ? gcFreeProxies(how.slice(5))[0] : state.proxies.find(x => x.id === how);
+    if (how !== 'direct' && !chosen) { gcToast(gcNoFree(how.startsWith('free:') ? how.slice(5) : ''), 'bad'); return; }
+    state.lastVisit = { template: f.template || '', proxy: how.startsWith('free:') || how === 'direct' ? how : undefined };
+    const p = gcProfileFrom(t, { name: gcFreeNames('Throw-away', 1)[0], tags: ['Chrome'], group: (t && t.group) || gcShownGroup(), proxy: chosen ? gcProxyFrom(chosen) : gcDirect() });
+    p.throwAway = true;
+    if (f.url.trim()) p.startUrl = f.url.trim(); else delete p.startUrl;
+    if (!await gcSaveProfiles([p])) await launchRealChrome(p.id);
+  }
+  async function gcKeepProfile(id) {
+    const p = state.profiles.find(x => x.id === id);
+    if (!p) return;
+    const c = copyOf(p);
+    delete c.throwAway;
+    if (!await gcSaveProfiles([c])) gcToast(`"${c.name}" stays from now on, with its cookies and logins.`);
   }
 
   // ---- A whole profile in one file -------------------------------------------------------------------------------------
@@ -1192,9 +1416,28 @@
   }
 
   // ---- Proxies: test -------------------------------------------------------------------------------------------------
+  // Whose address a proxy comes out at, as the lookup service said it: [on the chip, in a sentence, what it means].
+  const GC_NETWORKS = {
+    hosting: ['Hosting company', 'a hosting company', 'Websites can look that up, and many are stricter with such addresses than with those of an internet provider.'],
+    isp: ['Internet provider', 'an internet provider', 'Home and mobile connections have addresses like this, so it does not stand out.'],
+    business: ['Company', 'a company', 'Neither a hosting company nor an internet provider for homes.'],
+    education: ['School or university', 'a school or university', 'Unusual for an ordinary visitor.'],
+    government: ['Public authority', 'a public authority', 'Unusual for an ordinary visitor.']
+  };
+  const gcNetwork = x => (x && Object.prototype.hasOwnProperty.call(GC_NETWORKS, x.networkKind) && GC_NETWORKS[x.networkKind]) || null;
+  // "a hosting company (M247 Europe SRL)", or only the name when nobody said what kind of network it is, or ''.
+  function gcWhose(x) {
+    const net = gcNetwork(x), name = (x && x.network) || '';
+    return net ? net[1] + (name ? ` (${name})` : '') : name;
+  }
+  function gcNetworkChip(x) {
+    const net = gcNetwork(x), name = (x && x.network) || '';
+    if (!net && !name) return '';
+    return `<span class="gc-chip gc-chip-net" data-network="${esc(net ? x.networkKind : 'unknown')}" title="${esc(net ? `The address websites see belongs to ${gcWhose(x)}. ${net[2]}` : `The address websites see belongs to ${name}. What kind of network that is could not be looked up.`)}">${esc(net ? net[0] : name)}</span>`;
+  }
   function gcTestSentence(r) {
     if (r.status !== 'online' && !r.success) return r.error || 'It does not work.';
-    const where = r.exitIp ? `websites see ${r.exitIp}${r.location ? ` (${r.location})` : ''}` : r.placeOf === 'entry' && r.location ? `its own address is in ${r.location}; where it comes out could not be looked up` : 'where it comes out could not be looked up';
+    const where = r.exitIp ? `websites see ${r.exitIp}${r.location ? ` (${r.location})` : ''}${gcWhose(r) ? `, an address of ${gcWhose(r)}` : ''}` : r.placeOf === 'entry' && r.location ? `its own address is in ${r.location}; where it comes out could not be looked up` : 'where it comes out could not be looked up';
     return `Works: ${r.detectedType}, ${r.latency} ms, ${where}.${r.notice ? ' ' + r.notice : ''}`;
   }
   async function gcTestProxy(px) {
@@ -1307,13 +1550,14 @@
   }
 
   function gcPopupOpen() {
-    return !!(state.modalOpen || state.bulkModalOpen || state.cookieModalProfileId || state.showSandboxId || state.checkId || state.cliExportProfile || state.chromiumInstallerOpen);
+    return !!(state.modalOpen || state.bulkModalOpen || state.templatesOpen || state.cookieModalProfileId || state.showSandboxId || state.checkId || state.cliExportProfile || state.chromiumInstallerOpen);
   }
   function renderPopup() {
     const wasOpen = !!gcRoot('gc-popup').firstElementChild, before = document.activeElement;
     gcDraw(gcRoot('gc-popup'), `
       ${state.modalOpen ? gcSafeModal('profile editor', renderProfileModal, () => { state.modalOpen = false; state.editingProfile = null; }) : ''}
       ${state.bulkModalOpen ? gcSafeModal('bulk create', renderBulkCreateModal, () => { state.bulkModalOpen = false; }) : ''}
+      ${state.templatesOpen ? gcSafeModal('templates', renderTemplates, () => { state.templatesOpen = false; }) : ''}
       ${state.cookieModalProfileId ? gcSafeModal('cookies', renderCookieModal, () => { state.cookieModalProfileId = null; }) : ''}
       ${state.showSandboxId ? gcSafeModal('summary', renderSummary, () => { state.showSandboxId = null; }) : ''}
       ${state.checkId ? gcSafeModal('check', renderCheck, () => { state.checkId = null; }) : ''}
@@ -1402,6 +1646,9 @@
               <button class="btn-secondary gc-icon-btn" id="btn-more-menu" data-menu-toggle="more" aria-haspopup="menu" aria-expanded="${state.moreMenuOpen ? 'true' : 'false'}" aria-label="More actions" title="More actions">${gcIcon('dots')}</button>
               ${state.moreMenuOpen ? `
                 <div class="gc-menu" role="menu">
+                  <button class="gc-menu-item" id="btn-throw-away" role="menuitem" title="For one visit: it is erased when its browser is closed">Throw-away profile…</button>
+                  <button class="gc-menu-item" id="btn-templates" role="menuitem" title="What new profiles have in common, typed once">Templates…</button>
+                  <div class="gc-menu-sep"></div>
                   <button class="gc-menu-item" id="btn-backup-profiles" role="menuitem" title="Save the settings of all profiles in one file">Back up all profiles…</button>
                   <button class="gc-menu-item" id="btn-restore-profiles-label" role="menuitem" title="Restore profiles from a JSON backup file">Restore from a backup file…</button>
                   <div class="gc-menu-sep"></div>
@@ -1476,7 +1723,7 @@
     const port = (/^Port (\d+)$/.exec(state.activeRunningPids[p.id] || '') || [])[1];
     return isRunning ? `<span class="badge badge-active"${port ? ` title="Automation port for Puppeteer or Playwright: http://127.0.0.1:${esc(port)}"` : ''}><span class="pulse-dot"></span> Running</span>${port ? `<div class="gc-port">port ${esc(port)}</div>` : ''}`
       : isStarting ? '<span class="badge badge-starting"><span class="pulse-dot"></span> Starting…</span>'
-      : failed ? `<span class="badge ${failed.ask ? 'badge-starting' : 'badge-failed'}">${failed.ask ? 'Waiting for you' : 'Not started'}</span>` : '<span class="badge badge-stopped">Stopped</span>';
+      : failed ? `<span class="badge ${failed.ask ? 'badge-starting' : 'badge-failed'}">${failed.ask ? 'Waiting for you' : failed.erase ? 'Not erased yet' : 'Not started'}</span>` : '<span class="badge badge-stopped">Stopped</span>';
   }
   // In words what is not right with this profile, on a line of its own under it: there is room for whole sentences.
   function gcNoteRow(p, isRunning, isStarting) {
@@ -1572,6 +1819,7 @@
                         <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 4px;">
                           <span class="gc-idchip" title="Profile ID: click to select it, then copy">${esc(p.id)}</span>
                           ${gcGroupOf(p) && !byGroup ? `<button class="gc-chip gc-chip-group btn-show-group" data-group="${esc(gcGroupOf(p))}" title="Show this group alone">${gcIcon('folder', 12)}<span>${esc(gcGroupOf(p))}</span></button>` : ''}
+                          ${p.throwAway === true ? `<span class="gc-chip gc-chip-once" title="Erased with everything in it when its browser is closed. To keep it: ⋯, Keep this profile.">Throw-away</span>` : ''}
                           ${gcRowTags(p).map(t => `<span class="gc-chip">#${esc(t)}</span>`).join('')}
                           ${(() => { const rtc = gcWebrtcInfo(p); return `<span class="gc-chip gc-chip-rtc" data-webrtc="${esc(rtc.mode)}" title="${esc(rtc.title)}">WebRTC · ${esc(rtc.label)}</span>`; })()}
                         </div>
@@ -1615,7 +1863,7 @@
                       <td style="text-align: right;">
                         <div style="display: flex; justify-content: flex-end; align-items: center; gap: 8px;">
                           ${isRunning ? `
-                            <button class="btn-danger btn-stop-prof" data-id="${esc(p.id)}" style="min-width: 92px;">${gcIcon('stop', 14)} Stop</button>
+                            <button class="btn-danger btn-stop-prof" data-id="${esc(p.id)}" ${p.throwAway === true ? 'title="Closes its browser and erases the profile"' : ''} style="min-width: 92px;">${gcIcon('stop', 14)} Stop</button>
                           ` : isStarting ? `
                             <button class="btn-secondary" disabled style="min-width: 92px;">Starting…</button>
                           ` : `
@@ -1665,6 +1913,7 @@
                       (px.location || '').toLowerCase().includes(q) ||
                       (px.username || '').toLowerCase().includes(q) ||
                       (px.exitIp || '').toLowerCase().includes(q) ||
+                      `${(gcNetwork(px) || [''])[0]} ${px.network || ''}`.toLowerCase().includes(q) ||
                       (px.type || '').toLowerCase().includes(q);
         if (!match) return false;
       }
@@ -1768,7 +2017,7 @@
 
         <div class="glass-panel" style="padding: 12px 16px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;">
           <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
-            <input type="text" id="proxy-search-input" value="${esc(state.proxySearchQuery || '')}" placeholder="Search by IP, port, country or user" aria-label="Search proxies" class="input-field" style="width: 300px; max-width: 100%; height: 40px;">
+            <input type="text" id="proxy-search-input" value="${esc(state.proxySearchQuery || '')}" placeholder="Search by IP, country, network or user" aria-label="Search proxies" class="input-field" style="width: 300px; max-width: 100%; height: 40px;">
             <div class="gc-seg" role="group" aria-label="Show proxies by status">
               ${segStatus('all', `All (${totalProxies})`)}
               ${segStatus('online', `Working (${onlineCount})`)}
@@ -1802,14 +2051,15 @@
                 ` : filteredProxies.map(px => {
                   const testing = state.testingAll || state.testingProxies.includes(px.id);
                   const h = state.proxyHealthMap[px.id];
-                  let latencyBadge = `<span style="font-size: 0.78rem; color: var(--text-muted); font-weight: 600;">Not tested yet</span>`;
+                  let latencyBadge = `<span style="font-size: 0.78rem; color: var(--text-muted); font-weight: 600;">Not tested yet</span>`, trouble = '';
                   if (h !== undefined) {
                     if (h.online) {
                       const ms = h.latency || px.latency || 50;
                       const col = ms < 250 ? 'var(--success)' : 'var(--warning)';
                       latencyBadge = `<span style="color: ${col}; font-size: 0.78rem; font-weight: 700;">${esc(ms)} ms · working</span>`;
                     } else {
-                      latencyBadge = `<span style="color: var(--danger); font-size: 0.78rem; font-weight: 700;">Not working</span>${h.error ? `<div class="gc-row-note bad" title="${esc(h.error)}">${esc(h.error)}</div>` : ''}`;
+                      latencyBadge = `<span style="color: var(--danger); font-size: 0.78rem; font-weight: 700;">Not working</span>`;
+                      trouble = h.error ? `<div class="gc-row-note bad" title="${esc(h.error)}">${esc(h.error)}</div>` : '';
                     }
                   } else if (px.latency && px.latency > 0) {
                     latencyBadge = `<span style="color: var(--success); font-size: 0.78rem; font-weight: 700;">${esc(px.latency)} ms</span>`;
@@ -1829,7 +2079,8 @@
                       <td><span style="font-size: 0.84rem; color: ${px.username ? 'var(--text-strong)' : 'var(--text-dim)'};">${px.username ? esc(px.username) : 'None'}</span></td>
                       <td>
                         <div style="font-size: 0.84rem; color: var(--text-strong);">${esc(px.location || 'Place not looked up yet')}${px.exitIp ? ` <span style="color: var(--text-muted); font-family: var(--font-mono); font-size: 0.76rem;" title="The address websites see">→ ${esc(px.exitIp)}</span>` : ''}</div>
-                        <div style="margin-top: 2px;">${latencyBadge}</div>
+                        <div style="margin-top: 2px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">${latencyBadge}${gcNetworkChip(px)}</div>
+                        ${trouble}
                       </td>
                       <td>
                         ${gcTrafficSpan('proxies', px.id)}
@@ -2292,6 +2543,9 @@
           <div id="gc-modal-body" style="padding: 24px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 20px;">
             
             <div class="gc-step" data-step="start" role="tabpanel" style="display: flex; flex-direction: column; gap: 20px;" ${state.editStep === 'start' ? '' : 'hidden'}>
+            ${p.isNew && state.templates.length ? `
+            <label class="gc-ask-field" for="gc-editor-template">Start from a template<select id="gc-editor-template" class="select-field">${gcTemplateOptions(state.editorTemplate, 'No template: a random PC')}</select>
+              ${gcTemplate(state.editorTemplate) ? `<span style="font-size: 0.76rem;">${esc(gcTemplateWords(gcTemplate(state.editorTemplate)))}</span>` : ''}</label>` : ''}
             <!-- Advanced: claims this PC cannot really have -->
             <div style="background: rgba(180,83,9,0.06); border: 1px solid rgba(180,83,9,0.3); padding: 14px 16px; border-radius: 8px; display: flex; flex-direction: column; gap: 8px;">
               <label style="display: flex; align-items: flex-start; gap: 10px; cursor: pointer;">
@@ -2356,6 +2610,11 @@
               <input type="checkbox" id="modal-automation" ${p.automationPort === true ? 'checked' : ''}>
               <span><strong>Automation port, for scripts (Playwright, Puppeteer)</strong><br>Only for a profile that a program is to drive. While it is open, every program on this PC can read its cookies and use its logins through that port. Off: only GhostCore can talk to the browser, over a private line.</span>
             </label>
+            ${p.isNew || p.throwAway === true ? `
+            <label class="gc-switch">
+              <input type="checkbox" id="modal-throw-away" ${p.throwAway === true ? 'checked' : ''}>
+              <span><strong>Throw-away: good for one visit</strong><br>When its browser is closed, GhostCore erases the profile with everything in it: cookies, logins, history, its entry in the list. This cannot be undone.</span>
+            </label>` : ''}
 
             </div>
             <div class="gc-step" data-step="hardware" role="tabpanel" style="display: flex; flex-direction: column; gap: 20px;" ${state.editStep === 'hardware' ? '' : 'hidden'}>
@@ -2565,6 +2824,7 @@
       ['Screen', `${res.width} × ${res.height}`, real.screen ? `this PC: ${Math.round(real.screen[0] * (real.dpr || 1))} × ${Math.round(real.screen[1] * (real.dpr || 1))}` : ''],
       ['Connection', px.enabled ? `${px.type} ${GCProxy.address(px)}` : 'direct, with this PC\'s own address', px.enabled ? 'pages load through the proxy or not at all' : 'websites see your real address'],
       ...(px.enabled ? [['Address websites see', out ? `${out.ip} (${[out.city, out.country || out.countryCode].filter(Boolean).join(', ')})` : 'known after the first start', out ? `at the last start, ${gcDay(out.at)}` : ''],
+        ...(gcWhose(out) ? [['It belongs to', gcWhose(out), (gcNetwork(out) || [])[2] || 'what kind of network that is could not be looked up']] : []),
         ['Traffic', gcTrafficText('profiles', p.id) || 'nothing counted yet', gcTrafficMore('profiles', p.id)]] : []),
       ['Time zone', where, ''],
       ['Languages', px.acceptLanguage || p.acceptLanguage || (px.enabled ? 'from the proxy\'s country' : 'en-US'), ''],
@@ -2573,6 +2833,7 @@
       ['Canvas and audio', 'a small noise that is this profile\'s own and stays the same', ''],
       ['Extensions', (p.customExtensions || []).length ? p.customExtensions.join(', ') : 'none added', ''],
       ['Browser cache', p.keepCache === false ? 'emptied at every start' : 'kept between starts (at most 256 MB)', ''],
+      ...(p.throwAway === true ? [['When it is closed', 'everything about it is erased', 'a throw-away profile']] : []),
       ['Automation port', p.automationPort === true ? 'open while the profile runs' : 'closed', p.automationPort === true ? 'every program on this PC can use it, cookies included' : 'only GhostCore can talk to this browser']
     ];
     return `
@@ -2618,7 +2879,7 @@
     if (state.check && state.check.state === 'running' && !c)
       return `<p>"${esc(state.check.name)}" is being checked right now. Two checks at a time would disturb each other, so this one has to wait until that one is finished.</p>`;
     if (c && c.state === 'running') return `
-      <p>Browser windows open and close by themselves now. Please leave them alone.</p>
+      <p>Browser windows open and close by themselves now, maybe behind this one. Please leave them alone.</p>
       <ol class="gc-check-steps" aria-live="polite">${(c.steps.length ? c.steps : ['Getting ready']).map((t, i, all) => `<li class="${i === all.length - 1 ? 'now' : 'done'}">${esc(t)}</li>`).join('')}</ol>
       <div class="gc-ask-buttons">${button('btn-check-stop', 'Stop the check')}</div>`;
     if (c && c.state === 'done') {
@@ -2635,7 +2896,7 @@
       ${c && c.state === 'failed' ? `<div class="gc-row-note bad" role="alert">${esc(c.error)}</div>` : c && c.state === 'stopped' ? '<p role="status">The check was stopped.</p>' : ''}
       <p>GhostCore opens this profile once and compares it with an ordinary browser on this PC: what does a website that looks closely find out?</p>
       <ul class="gc-check-facts">
-        <li>Browser windows open and close by themselves. Please leave them alone. It takes about half a minute.</li>
+        <li>Browser windows open and close by themselves, maybe behind this one. Please leave them alone. It takes about half a minute.</li>
         <li>The profile starts in an empty folder. Its cookies, logins and tabs are not touched, and it may stay open.</li>
         <li>${p.proxy && p.proxy.enabled ? 'No website is opened. Your proxy is only asked where it comes out, as at every start.' : 'No website is opened, all test pages come from this PC.'}</li>
       </ul>
@@ -2837,6 +3098,9 @@
             <button id="close-bulk-modal" style="background: none; border: none; color: var(--text-muted); cursor: pointer; font-size: 1.3rem;">✕</button>
           </div>
 
+          ${state.templates.length ? `<label class="gc-ask-field" for="bulk-template">Start from a template (optional)<select id="bulk-template" class="select-field">${gcTemplateOptions(state.bulkTemplate, 'No template')}</select>
+            <span id="bulk-template-about" style="font-size: 0.76rem;"></span></label>` : ''}
+
           <div style="display: grid; grid-template-columns: 1fr 2fr; gap: 16px;">
             <div>
               <label style="font-size: 0.8rem; color: var(--text-muted); display: block; margin-bottom: 6px;">Number of Profiles</label>
@@ -2862,6 +3126,7 @@
             <select id="bulk-proxy-mode" class="select-field">
               <option value="direct">Direct Connection (No Proxy)</option>
               <option value="pool" ${state.proxies.length > 0 ? '' : 'disabled'}>Round-Robin from Saved Proxy Pool (${state.proxies.length} available)</option>
+              ${gcFreeOptions('')}
               <option value="custom">Paste Custom Proxies List (Round-Robin)</option>
             </select>
           </div>
@@ -3030,12 +3295,17 @@
 
   // ---- The editor ----------------------------------------------------------------------------------------------------
   // It works on a copy: Cancel really cancels, and what other parts of the page do meanwhile cannot get into it.
-  function gcOpenEditor(profile) {
-    const dh = profile ? null : gcRandomHardware();           // (another machine every time, or all profiles made by hand would be the same one)
-    state.editingProfile = profile ? copyOf(profile) : {
-      id: gcNewId('prof'), name: 'New Custom Profile', tags: ['Custom', 'Chrome'], status: 'stopped', os: dh.os, browser: gcBrowserLabel(), useragent: gcUserAgent(),
-      resolution: dh.resolution, hardware: dh.hardware, proxy: gcDirect(), customExtensions: [], isNew: true, ...(gcShownGroup() ? { group: gcShownGroup() } : {})
-    };
+  // `template`: what a new profile starts from (see "Templates, and profiles for one visit")
+  function gcOpenEditor(profile, template) {
+    if (profile) {
+      state.editingProfile = copyOf(profile);
+    } else {                                                   // (another machine every time, or all profiles made by hand would be the same one)
+      const free = template && template.proxy === 'free' ? gcFreeProxies(template.country)[0] : null;
+      if (template && template.proxy === 'free' && !free) gcToast(gcNoFree(template.country) + ' Choose one yourself under 3. Network and location.', 'warn');
+      state.editingProfile = { customExtensions: [], ...gcProfileFrom(template || null, { name: template ? gcFreeNames(template.name, 1)[0] : 'New Custom Profile', tags: ['Custom', 'Chrome'],
+        group: (template && template.group) || gcShownGroup(), proxy: free ? gcProxyFrom(free) : gcDirect() }), isNew: true };
+    }
+    state.editorTemplate = template ? template.id : '';
     state.modalTest = null;
     state.modalOpen = true;
     state.editStep = 'start';
@@ -3115,6 +3385,7 @@
     if (startUrl) out.startUrl = startUrl; else delete out.startUrl;
     if (el('modal-keep-cache') && !el('modal-keep-cache').checked) out.keepCache = false; else delete out.keepCache;
     if (el('modal-automation') && el('modal-automation').checked) out.automationPort = true; else delete out.automationPort;
+    if (el('modal-throw-away') && el('modal-throw-away').checked) out.throwAway = true; else delete out.throwAway;
     delete out.isNew;
     if (!out.storage) out.storage = { cookiesCount: 0 };
     return { profile: out };
@@ -3148,7 +3419,7 @@
       const answer = await gcAsk({ title: 'Close this window?', body: '<p>The cookies in the box were not imported yet.</p>', buttons: [{ value: 'cancel', label: 'Stay here' }, { value: 'ok', label: 'Close', kind: 'danger' }] });
       if (!answer) return;
     }
-    Object.assign(state, { bulkModalOpen: false, cookieModalProfileId: null, showSandboxId: null, checkId: null, cliExportProfile: null, cli: null, chromiumInstallerOpen: false });
+    Object.assign(state, { bulkModalOpen: false, bulkTemplate: '', templatesOpen: false, cookieModalProfileId: null, showSandboxId: null, checkId: null, cliExportProfile: null, cli: null, chromiumInstallerOpen: false });
     renderPopup();
   }
 
@@ -3250,11 +3521,15 @@
 
     // header
     gcClick('btn-create-modal', () => gcOpenEditor(null));
-    gcClick('btn-bulk-create-modal', () => { state.bulkModalOpen = true; renderPopup(); });
+    gcClick('btn-bulk-create-modal', () => { Object.assign(state, { bulkModalOpen: true, bulkTemplate: '' }); renderPopup(); });
     gcClick('btn-quick-random-profile', () => {
       const hw = gcRandomHardware();
       gcSaveProfiles([gcNewProfile(hw, { name: `${hw.presetName} #${Math.floor(Math.random() * 900 + 100)}`, tags: ['Randomized', 'Chrome'], group: gcShownGroup() })]);
     });
+    gcClick('btn-throw-away', gcThrowAway);
+    gcClick('btn-templates', () => { state.templatesOpen = true; renderPopup(); });
+    gcEach('.btn-keep-prof', 'click', btn => gcKeepProfile(btn.dataset.id));
+    gcEach('.btn-template-of', 'click', btn => { const p = state.profiles.find(x => x.id === btn.dataset.id); if (p) gcEditTemplate(null, gcTemplateOf(p)); });
     gcClick('btn-backup-profiles', gcBackup);
     gcClick('btn-restore-profiles-label', () => { const f = el('btn-restore-profiles-file'); if (f) f.click(); });
     gcClick('btn-leftovers', gcShowLeftovers);
@@ -3364,6 +3639,7 @@
     if (state.cliExportProfile) bindCli();
     if (state.cookieModalProfileId) bindCookies();
     if (state.bulkModalOpen) bindBulkCreate();
+    if (state.templatesOpen) bindTemplates();
     if (state.chromiumInstallerOpen) bindInstaller();
   }
 
@@ -3481,6 +3757,15 @@
       [modalCpuSelect, modalRamSelect, modalResSelect, modalOsSelect].forEach(x => { if (x) x.addEventListener('change', refreshCoherence); });
     }
 
+    const fromTemplate = el('gc-editor-template');
+    if (fromTemplate) fromTemplate.addEventListener('change', async () => {
+      const typed = gcEditorText() !== state.editorAtFirst;
+      if (typed && !await gcAsk({ title: 'Fill the form again?', body: '<p>What you have changed in this window so far is replaced.</p>', buttons: [{ value: 'cancel', label: 'Cancel' }, { value: 'ok', label: 'Fill it again', kind: 'primary' }] })) {
+        fromTemplate.value = state.editorTemplate;
+        return;
+      }
+      gcOpenEditor(null, gcTemplate(fromTemplate.value));
+    });
     let lastAutoName = null;
     if (devicePresetSelect) {
       devicePresetSelect.addEventListener('change', (e) => {
@@ -3533,7 +3818,12 @@
     if (save) save.addEventListener('click', async () => {
       const read = gcReadEditor();
       if (read.error) { gcShowEditorError(read); return; }
-      const isNew = !!state.editingProfile.isNew, wasRunning = gcIsRunning(read.profile);
+      const isNew = !!state.editingProfile.isNew, wasRunning = gcIsRunning(read.profile), t = isNew ? gcTemplate(state.editorTemplate) : null;
+      if (t && t.proxy === 'free' && !read.profile.proxy.enabled) {
+        const answer = await gcAsk({ title: 'Save it without a proxy?', body: `<p>The template "${esc(t.name)}" gives its profiles a proxy, and this one has none. Websites will see the address of this PC.</p>`,
+          buttons: [{ value: 'cancel', label: 'Choose a proxy' }, { value: 'ok', label: 'Save without a proxy', kind: 'danger' }] });
+        if (!answer) { gcShowStep('network'); return; }
+      }
       save.disabled = true;
       save.textContent = 'Saving...';
       const failed = await gcSaveProfiles([read.profile], { position: isNew ? 'end' : 'start', quiet: true });
@@ -3628,13 +3918,33 @@
 
   function bindBulkCreate() {
     const mode = el('bulk-proxy-mode');
-    if (mode) mode.addEventListener('change', () => { el('bulk-custom-proxies-wrap').style.display = mode.value === 'custom' ? 'block' : 'none'; });
+    const showCustom = () => { el('bulk-custom-proxies-wrap').style.display = mode.value === 'custom' ? 'block' : 'none'; };
+    if (mode) mode.addEventListener('change', showCustom);
+    const template = el('bulk-template');
+    const follow = () => {                               // the template fills in what this window asks for too; it can still be changed here
+      const t = gcTemplate(template.value);
+      state.bulkTemplate = template.value;
+      el('bulk-template-about').textContent = t ? gcTemplateWords(t) : '';
+      el('bulk-error').hidden = true;
+      if (!t) return;
+      el('bulk-category').value = t.machine || 'all';
+      if (t.group) el('bulk-group').value = t.group;
+      if (t.proxy === 'free') gcChooseFree(mode, `free:${t.country}`); else mode.value = 'direct';
+      if (t.proxy === 'free' && !gcFreeProxies(t.country).length) { el('bulk-error').textContent = gcNoFree(t.country); el('bulk-error').hidden = false; }
+      showCustom();
+    };
+    if (template) { template.addEventListener('change', follow); follow(); }
     const go = el('btn-submit-bulk-create');
     if (go) go.addEventListener('click', async () => {
       const count = Math.min(50, Math.max(1, parseInt(el('bulk-count').value, 10) || 5)), category = el('bulk-category').value || 'all', group = gcGroupName(el('bulk-group').value);
       const problem = text => { const box = el('bulk-error'); box.textContent = text; box.hidden = !text; };
       let pool = [];
+      const t = template ? gcTemplate(template.value) : null;
       if (mode.value === 'pool') pool = state.proxies;
+      if (mode.value.startsWith('free:')) {
+        pool = gcFreeProxies(mode.value.slice(5));
+        if (pool.length < count) { problem(pool.length ? `Only ${many(pool.length, 'free proxy', 'free proxies')} ${pool.length === 1 ? 'is' : 'are'} left. Create ${pool.length}, or choose another assignment.` : gcNoFree(mode.value.slice(5))); return; }
+      }
       if (mode.value === 'custom') {
         const lines = el('bulk-custom-proxies-area').value.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
         pool = lines.map(GCProxy.parse).filter(Boolean);
@@ -3642,14 +3952,15 @@
       }
       go.disabled = true;
       go.textContent = 'Creating...';
-      const made = [];
+      const made = [], names = t ? gcFreeNames(t.name, count) : [];
       for (let i = 0; i < count; i++) {
-        const hw = gcRandomHardware(category === 'all' ? null : category);
-        made.push(gcNewProfile(hw, { name: `${hw.presetName} #${Math.floor(Math.random() * 900 + 100)}`, tags: ['Bulk', hw.os.split(' ')[0]], group, proxy: pool.length ? gcProxyFrom(pool[i % pool.length]) : gcDirect() }));
+        const one = gcProfileFrom(t && { ...t, machine: '' }, { name: names[i], category: category === 'all' ? null : category, group, proxy: pool.length ? gcProxyFrom(pool[i % pool.length]) : gcDirect() });
+        one.tags = ['Bulk', one.os.split(' ')[0]];
+        made.push(one);
       }
       const failed = await gcSaveProfiles(made, { quiet: true });
       if (failed) { go.disabled = false; go.textContent = '⚡ Generate Profiles'; problem('Not saved: ' + failed); return; }
-      state.bulkModalOpen = false;
+      Object.assign(state, { bulkModalOpen: false, bulkTemplate: '' });
       renderPopup();
       gcToast(`${many(count, 'profile')} created.`);
     });

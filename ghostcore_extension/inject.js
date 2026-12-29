@@ -60,7 +60,8 @@
     getParameter: f => ({ getParameter/*far*/(...args) { return f(this, args); } }).getParameter,
     readPixels: f => ({ readPixels/*far*/(...args) { return f(this, args); } }).readPixels
   };
-  // A line that ends in "without DevTools" is left out while the DevTools supervisor is on: the browser then has these values itself.
+  // A line that ends in "without DevTools" is left out while the DevTools supervisor is on: the browser then has these values itself.  One that ends in "for voices" is only
+  // there in a profile that needs it (coverVoices).
   const GETTER = {
     platform: f => getterIn({ get platform/*far*/() { return f(this); } }, 'platform'),
     hardwareConcurrency: f => getterIn({ get hardwareConcurrency/*far*/() { return f(this); } }, 'hardwareConcurrency'),
@@ -499,6 +500,7 @@
     getChannelData: f => ({ getChannelData/*far*/(...args) { return f(this, args); } }).getChannelData,
     copyFromChannel: f => ({ copyFromChannel/*far*/(...args) { return f(this, args); } }).copyFromChannel,
     copyToChannel: f => ({ copyToChannel/*far*/(...args) { return f(this, args); } }).copyToChannel,
+    getVoices: f => ({ getVoices/*far*/(...args) { return f(this, args); } }).getVoices,                                        // for voices
     getFloatFrequencyData: f => ({ getFloatFrequencyData/*far*/(...args) { return f(this, args); } }).getFloatFrequencyData,
     getHighEntropyValues: f => ({ getHighEntropyValues/*far*/(...args) { return f(this, args); } }).getHighEntropyValues,       // without DevTools
     toJSON: f => ({ toJSON/*far*/(...args) { return f(this, args); } }).toJSON,                                                 // without DevTools
@@ -523,6 +525,7 @@
     dischargingTime: f => getterIn({ get dischargingTime/*far*/() { return f(this); } }, 'dischargingTime'),
     contentWindow: f => getterIn({ get contentWindow/*far*/() { return f(this); } }, 'contentWindow'),
     contentDocument: f => getterIn({ get contentDocument/*far*/() { return f(this); } }, 'contentDocument'),
+    default: f => getterIn({ get default/*far*/() { return f(this); } }, 'default'),                            // for voices
     brands: f => getterIn({ get brands/*far*/() { return f(this); } }, 'brands'),                               // without DevTools
     mobile: f => getterIn({ get mobile/*far*/() { return f(this); } }, 'mobile')                                // without DevTools
   });
@@ -691,6 +694,29 @@
     fixedGetter(P, 'architecture', cfg.webgpuArch || '');
   }
 
+  // The voices for reading aloud, only in a profile whose language does not fit the voices of this PC: cfg.voices names the Windows voices a page may see (voices.py).  Those
+  // are real voices as well, offered by GhostCore's extension; here this PC's own are left out and the others stand in Windows' order.  The default voice is the first one, as
+  // in every Chrome.  The list a page gets is the browser's own array, and what is in it are the browser's own objects.
+  function coverVoices(W) {
+    const names = cfg.voices, V = W.SpeechSynthesisVoice && W.SpeechSynthesisVoice.prototype;
+    if (!names || !names.length || !V || !W.SpeechSynthesis) return;
+    const nameOf = descriptor(V, 'name').get, isLocal = descriptor(V, 'localService').get;
+    hook(W.SpeechSynthesis.prototype, 'getVoices', (original, self, args) => {
+      const list = apply(original, self, args), local = { __proto__: null }, network = { __proto__: null };
+      let count = 0, n = 0;
+      for (let i = 0; i < list.length; i++) {
+        if (!apply(isLocal, list[i], [])) { network[count++] = list[i]; continue; }
+        const name = apply(nameOf, list[i], []);
+        if (!local[name]) local[name] = list[i];
+      }
+      for (let i = 0; i < names.length; i++) if (local[names[i]]) list[n++] = local[names[i]];
+      for (let i = 0; i < count; i++) list[n++] = network[i];
+      list.length = n;
+      return list;
+    });
+    hookGetter(V, 'default', (value, self) => apply(nameOf, self, []) === names[0]);
+  }
+
   // Without DevTools nothing reaches a worker from outside; one that is made from a Blob gets the worker script in front of its own code.
   function coverBlobWorkers(W) {
     if (cfg.cdpWorkers || !cfg.workerShim) return;
@@ -738,7 +764,7 @@
     const noise = cfg.canvasSalt === undefined ? null : { stride: cfg.canvasStride, salt: cfg.canvasSalt, phase: cfg.canvasPhase };
     const gpu = cfg.webglVendor && cfg.webglRenderer ? { vendor: cfg.webglVendor, renderer: cfg.webglRenderer } : null;
     for (const part of [coverNavigator, coverClientHints, coverScreen, w => coverGraphics(w, noise, gpu, 1), coverAudio, coverBattery, coverTime,
-      coverWebRtc, coverWebGpu, coverBlobWorkers, coverFrames]) {
+      coverWebRtc, coverWebGpu, coverVoices, coverBlobWorkers, coverFrames]) {
       try { part(W); } catch (e) { fail(e); }                          // one part that does not fit this browser must not take the others with it
     }
     realm = before;

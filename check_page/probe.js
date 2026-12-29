@@ -9,6 +9,10 @@
   // A question to a part of the system that never answers (a sound driver that hangs) must not hold up the rest.
   const late = () => new Promise((_, no) => setTimeout(() => no(new Error('no answer within 12 s')), 12000));
   const TA = async (f, d) => { try { const v = await Promise.race([f(), late()]); return v === undefined ? null : v; } catch (e) { return d === undefined ? 'ERR:' + e.message : d; } };
+  // A picture from an address.  Not with decode(): that never answers while nobody can see the page, and another window may cover this one completely.
+  const loaded = src => new Promise((yes, no) => { const i = new Image(); i.onload = () => yes(i); i.onerror = () => no(new Error('no picture')); i.src = src; });
+  // Where the page is: GhostCore says so when it does not come to its end.
+  const at = part => { fetch('/at?' + new URLSearchParams({ key: asked.get('key') || '', part, seen: document.visibilityState })).catch(() => 0); };
 
   // ---------- core identity as read from one window/worker global ----------
   function ident(g) {
@@ -30,11 +34,13 @@
     r.rtcNames = T(() => Object.getOwnPropertyNames(g).filter(x => /^(webkitRTC|RTC)/.test(x)).length);
     return r;
   }
+  at('names and numbers');
   out.main = ident(window);
   // A zone can have two names, and a browser prints the one it knows: 'Asia/Kolkata' comes out as 'Asia/Calcutta', in an ordinary Chrome too.
   if (asked.get('tz')) out.zoneAsPrinted = T(() => new Intl.DateTimeFormat('en', { timeZone: asked.get('tz') }).resolvedOptions().timeZone);
 
   // ---------- other contexts, read the moment they exist ----------
+  at('other windows and workers');
   const ctx = {};
   try { const f = document.createElement('iframe'); document.body.appendChild(f); ctx.iframe_sync = ident(f.contentWindow); } catch (e) { ctx.iframe_sync = 'ERR:' + e.message; }
   try { const f = document.createElement('iframe'); f.setAttribute('sandbox', 'allow-scripts allow-same-origin'); f.srcdoc = '<p>x</p>'; document.body.appendChild(f);
@@ -114,6 +120,7 @@
   out.seams.gpc = T(() => ('globalPrivacyControl' in navigator ? navigator.globalPrivacyControl : 'absent'));
 
   // ---------- canvas coherence ----------
+  at('canvas');
   const cv = {};
   function mk(w, h) { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; }
   { // solid fill must read back exactly
@@ -127,7 +134,7 @@
     const run = async () => {
       const c = mk(70, 5), x = c.getContext('2d');
       cols.forEach((v, n) => { x.fillStyle = '#' + v.map(q => q.toString(16).padStart(2, '0')).join(''); x.fillRect(5 * n, 0, 5 * (n + 1), 5); });
-      const url = c.toDataURL(); const img = new Image(); img.src = url; await img.decode().catch(() => 0);
+      const url = c.toDataURL(), img = await loaded(url).catch(() => new Image());
       const c2 = mk(70, 5), x2 = c2.getContext('2d'); x2.drawImage(img, 0, 0); const d = x2.getImageData(0, 0, 70, 5).data; let bad = 0;
       cols.forEach((v, n) => { for (let yy = 0; yy < 5; yy++) for (let xx = 0; xx < 5; xx++) { const o = (yy * 70 + 5 * n + xx) * 4; if (d[o] !== v[0] || d[o + 1] !== v[1] || d[o + 2] !== v[2] || d[o + 3] !== 255) bad++; } });
       return { bad, url };
@@ -142,7 +149,7 @@
     cv.roiDiffPixels = diff; cv.roiTotal = tot;
     const f2 = x.getImageData(0, 0, 200, 120).data; let rep = 0; for (let i = 0; i < full.length; i++) if (full[i] !== f2[i]) rep++; cv.repeatDiffBytes = rep;
     // toDataURL vs getImageData (decode the png in a clean canvas)
-    const url = c.toDataURL('image/png'); const img = new Image(); img.src = url; await img.decode().catch(() => 0);
+    const url = c.toDataURL('image/png'), img = await loaded(url).catch(() => new Image());
     const c2 = mk(200, 120), x2 = c2.getContext('2d'); x2.drawImage(img, 0, 0); const dec = x2.getImageData(0, 0, 200, 120).data; let dd = 0; for (let i = 0; i < full.length; i++) if (Math.abs(full[i] - dec[i]) > 0) dd++; cv.dataUrlVsGetImageDataBytes = dd;
     // toBlob vs toDataURL
     const blob = await new Promise(r => c.toBlob(r, 'image/png')); const bu = await new Promise(r => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(blob); }); cv.blobEqualsDataUrl = (bu === url);
@@ -163,17 +170,32 @@
   out.canvas = cv;
 
   // ---------- WebGPU ----------
+  at('graphics card');
   out.gpu = await TA(async () => { if (!navigator.gpu) return 'no navigator.gpu'; const a = await navigator.gpu.requestAdapter(); if (!a) return 'no adapter'; const i = a.info || (a.requestAdapterInfo && await a.requestAdapterInfo()) || {};
     return { vendor: i.vendor, arch: i.architecture, device: i.device, desc: i.description, maxTex2D: a.limits.maxTextureDimension2D, maxBuf: String(a.limits.maxBufferSize), feats: a.features.size }; });
 
-  // ---------- media / codecs / DRM / speech ----------
+  // ---------- voices for reading aloud ----------
+  at('voices');
+  // The list comes a moment after the first question, and once more when Windows has told its part: it is read when it has stayed the same for a while.
+  out.voices = await TA(async () => {
+    const frame = document.createElement('iframe'); document.body.appendChild(frame);
+    const list = () => speechSynthesis.getVoices(), inFrame = () => frame.contentWindow.speechSynthesis.getVoices(), names = l => l.map(v => v.name).join('|');
+    let n = -1, calm = 0;
+    for (const t = performance.now(); calm < 8 && performance.now() - t < (n > 0 ? 5000 : 2000); await new Promise(r => setTimeout(r, 100))) { const now = list().length + inFrame().length; calm = now && now === n ? calm + 1 : 0; n = now; }
+    const own = v => { try { structuredClone(v); return false; } catch (e) { return e.name === 'DataCloneError' && v instanceof SpeechSynthesisVoice && !Object.getOwnPropertyNames(v).length; } };
+    const r = { list: list().map(v => [v.name, v.lang, v.localService, v.default]), frame: names(inFrame()) === names(list()), real: list().every(own), online: navigator.onLine };
+    frame.remove();
+    return r;
+  });
+
+  // ---------- media / codecs / DRM ----------
+  at('sound and video formats');
   const v = document.createElement('video'), au = document.createElement('audio');
   out.media = {
     h264: T(() => v.canPlayType('video/mp4; codecs="avc1.42E01E"')), aac: T(() => au.canPlayType('audio/mp4; codecs="mp4a.40.2"')), mp3: T(() => au.canPlayType('audio/mpeg')),
     vp9: T(() => v.canPlayType('video/webm; codecs="vp9"')), av1: T(() => v.canPlayType('video/mp4; codecs="av01.0.05M.08"')), hevc: T(() => v.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"')),
     msH264: T(() => MediaSource.isTypeSupported('video/mp4; codecs="avc1.42E01E"')),
     widevine: await TA(async () => { try { const a = await navigator.requestMediaKeySystemAccess('com.widevine.alpha', [{ initDataTypes: ['cenc'], videoCapabilities: [{ contentType: 'video/mp4; codecs="avc1.42E01E"' }] }]); return 'yes'; } catch (e) { return 'no:' + (e.name || e.message); } }),
-    voices: await TA(async () => { const s = speechSynthesis; let vs = s.getVoices(); if (!vs.length) await new Promise(r => { s.onvoiceschanged = r; setTimeout(r, 1500); }); vs = s.getVoices(); return vs.length + ':' + vs.slice(0, 3).map(x => x.name).join('|'); }),
     mediaDevices: await TA(async () => { const d = await navigator.mediaDevices.enumerateDevices(); return d.map(x => x.kind).join(','); }),
   };
 
@@ -196,6 +218,7 @@
     return list.filter(f => base.some(b => { c.font = `72px '${f}', ${b}`; return c.measureText(txt).width !== bw[b]; })).join('|'); });
 
   // ---------- header echo (what the server saw) ----------
+  at('headers');
   out.net.echo = await TA(async () => (await fetch('/echo')).json());
   out.net.echoWorkerFetch = await viaWorker(() => new Worker(URL.createObjectURL(new Blob(['onmessage=async()=>{try{postMessage(await (await fetch("' + location.origin + '/echo?w=1")).json())}catch(e){postMessage("ERR")}}'], { type: 'text/javascript' }))));
   out.net.echoHigh = await TA(async () => { const h = await navigator.userAgentData.getHighEntropyValues(['platformVersion', 'architecture', 'bitness', 'model', 'fullVersionList', 'uaFullVersion', 'wow64']); return h; });
@@ -215,6 +238,7 @@
     const c4 = mk(200, 120); const x4 = scene(c4); ev.firstReadVsDataUrlStable = (c4.toDataURL() === c4.toDataURL()); }
   out.evasion = ev;
   // ---------- what a page knows must stay exact, a copy shows the same picture, colours are rounded the way this machine does it (a small and a large canvas: Chrome may draw them with different renderers) ----------
+  at('canvas, pixel by pixel');
   out.exact = await TA(async () => {
     const r = {}, same = (a, b) => { let n = 0; for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) n++; return n; };
     // Differences that no ordinary Chrome shows.  A half-transparent colour is kept multiplied by its transparency.  The processor divides it again for small blocks and for
@@ -243,14 +267,14 @@
       let parts = 0, odd = 0; for (const [bx, by, bw, bh] of [[3, 3, 60, 30], [100, 20, 9, 9], [w - 20, h - 20, 40, 40], [77, 31, 1, 1], [12, 30, 1, 1], [40, 25, 3, 7]]) { const b = x.getImageData(bx, by, bw, bh).data; for (let y = 0; y < bh; y++) for (let q = 0; q < bw; q++) if (bx + q < w && by + y < h) { const one = b.subarray((y * bw + q) * 4, (y * bw + q) * 4 + 4), other = whole.subarray(((by + y) * w + bx + q) * 4, ((by + y) * w + bx + q) * 4 + 4); parts += same(one, other); odd += strange(one, other); } } s.parts = parts;
       const k = mk(w, h), kx = k.getContext('2d'); kx.drawImage(c, 0, 0); s.copyHash = hash(kx.getImageData(0, 0, w, h).data);
       const m = mk(w, h), mx = m.getContext('2d'); mx.drawImage(await createImageBitmap(c), 0, 0); s.bitmapHash = hash(mx.getImageData(0, 0, w, h).data);
-      const n = new Image(); n.src = c.toDataURL(); await n.decode(); const d = mk(w, h), dx = d.getContext('2d'); dx.drawImage(n, 0, 0); const read = dx.getImageData(0, 0, w, h).data; s.fromUrl = same(read, whole); odd += strange(read, whole);
+      const n = await loaded(c.toDataURL()), d = mk(w, h), dx = d.getContext('2d'); dx.drawImage(n, 0, 0); const read = dx.getImageData(0, 0, w, h).data; s.fromUrl = same(read, whole); odd += strange(read, whole);
       let last = x.getImageData(0, 0, w, h); for (let i = 0; i < 6; i++) { x.putImageData(last, 0, 0); last = x.getImageData(0, 0, w, h); } s.writtenBack = same(last.data, whole); s.strange = odd + strange(last.data, whole);
       const named = mk(w, h); named.id = 'captcha'; s.namedHash = hash(draw(named).getImageData(0, 0, w, h).data); r[size] = s;
     }
     { // a picture of many colours, some of them see-through
       const w = 500, h = 220, c = mk(w, h), x = c.getContext('2d'); x.font = 'bold 30px Arial';
       ['rgb(0,102,153)', 'rgba(102,204,0,0.7)', '#f60', 'rgba(200,30,90,0.35)', 'rgba(17,130,201,0.9)', '#222'].forEach((f, i) => { x.fillStyle = x.strokeStyle = f; x.fillText('Cwm fjordbank glyphs vext', 4 + i * 5, 34 + i * 34); x.beginPath(); x.arc(400 - i * 60, 110, 40 + i * 6, 0, 5); x.lineWidth = 1 + i; x.stroke(); });
-      const whole = x.getImageData(0, 0, w, h).data, address = c.toDataURL(), n = new Image(); n.src = address; await n.decode(); const d = mk(w, h), dx = d.getContext('2d'); dx.drawImage(n, 0, 0);
+      const whole = x.getImageData(0, 0, w, h).data, address = c.toDataURL(), n = await loaded(address), d = mk(w, h), dx = d.getContext('2d'); dx.drawImage(n, 0, 0);
       const all = [dx.getImageData(0, 0, w, h).data, await unpack(await (await fetch(address)).blob()), await unpack(await new Promise(ok => c.toBlob(ok)))], s = { hash: hash(whole) };
       const b = x.getImageData(30, 40, 60, 60).data; let parts = 0, odd = 0; for (let y = 0; y < 60; y++) { const o = ((40 + y) * w + 30) * 4, one = b.subarray(y * 240, y * 240 + 240), other = whole.subarray(o, o + 240); parts += same(one, other); odd += strange(one, other); }
       let last = x.getImageData(0, 0, w, h); for (let i = 0; i < 6; i++) { x.putImageData(last, 0, 0); last = x.getImageData(0, 0, w, h); } all.push(last.data);
@@ -290,6 +314,7 @@
   out.webdriverNative = T(() => navigator.webdriver);
 
   // ---------- audio: repeat reads must be stable, copyFromChannel must match getChannelData ----------
+  at('sound');
   out.audio = await TA(async () => {
     const oc = new OfflineAudioContext(1, 44100, 44100), o = oc.createOscillator(); o.type = 'triangle'; o.frequency.value = 10000;
     const comp = oc.createDynamicsCompressor(); o.connect(comp); comp.connect(oc.destination); o.start(0);
@@ -309,7 +334,7 @@
     const c = document.createElement('canvas'); c.width = 128; c.height = 96; const gl = c.getContext('webgl', { preserveDrawingBuffer: true });
     gl.enable(gl.SCISSOR_TEST); for (let i = 0; i < 12; i++) { gl.scissor(i * 10, i * 7, 40, 30); gl.clearColor(i / 12, 1 - i / 12, (i * 37 % 255) / 255, 1); gl.clear(gl.COLOR_BUFFER_BIT); }
     const px = new Uint8Array(128 * 96 * 4); gl.readPixels(0, 0, 128, 96, gl.RGBA, gl.UNSIGNED_BYTE, px);
-    const img = new Image(); img.src = c.toDataURL('image/png'); await img.decode(); const c2 = document.createElement('canvas'); c2.width = 128; c2.height = 96; const x2 = c2.getContext('2d'); x2.drawImage(img, 0, 0); const dec = x2.getImageData(0, 0, 128, 96).data;
+    const img = await loaded(c.toDataURL('image/png')), c2 = document.createElement('canvas'); c2.width = 128; c2.height = 96; const x2 = c2.getContext('2d'); x2.drawImage(img, 0, 0); const dec = x2.getImageData(0, 0, 128, 96).data;
     let d = 0; for (let y = 0; y < 96; y++) for (let x = 0; x < 128; x++) { const a = ((95 - y) * 128 + x) * 4, b = (y * 128 + x) * 4; if (px[a] !== dec[b] || px[a + 1] !== dec[b + 1] || px[a + 2] !== dec[b + 2]) d++; }
     r.glReadVsUrlDiffPixels = d; r.glPixels = 128 * 96;
     const px2 = new Uint8Array(128 * 96 * 4); gl.readPixels(0, 0, 128, 96, gl.RGBA, gl.UNSIGNED_BYTE, px2); let rep = 0; for (let i = 0; i < px.length; i++) if (px[i] !== px2[i]) rep++; r.glRepeatDiffBytes = rep;
@@ -325,6 +350,7 @@
   // How many threads can this browser really run at once?  This is what a website measures with parallel workers and compares with
   // navigator.hardwareConcurrency: one worker runs a fixed amount of work alone (T1), then k workers run it together (wall time W);
   // k * T1 / W is the real parallelism.  Nothing here is changed by GhostCore; it is reported next to the claim.
+  at('processor');
   out.parallel = await TA(async () => {
     const claim = navigator.hardwareConcurrency, k = Math.min(Math.max(claim, 2), 32);
     const src = 'onmessage=e=>{if(e.data==="warm"){postMessage("ready");return}const t0=performance.now();let x=0;for(let i=0;i<3e7;i++){x+=Math.sqrt(i+x%7)}postMessage({t:performance.now()-t0,x:x>0})}';
@@ -341,6 +367,7 @@
   // Found by running a scanner in a profile and in an ordinary Chrome (2026-12-06): the profile gathered no ICE candidates at all and its
   // window held 4 more names.  Both are read here from the profile and from the untouched browser, so the difference (or its absence) is on record.
   // No STUN server is contacted unless run_probe.py --stun asks for it: host candidates only (Chrome shows them as .local names).
+  at('calls');
   out.webrtc = await TA(async () => {
     // `type` / `webkitType` tell a switched-off WebRTC (mode "Disabled": both undefined) from a working one
     // `inWin` / `webkitIn`: the NAME exists even when its value is undefined (fix 16's "Disabled" left it there; a browser without WebRTC has no such name)
@@ -396,6 +423,7 @@
 
   // An ordinary link that opens a new tab (target="_blank", so without an opener), last because it takes the focus.  Chromium 158 gives such a page no renderer
   // before the DevTools supervisor lets it go; the supervisor waited for answers first, and the tab stayed empty for 50 s (found 27 Dec 2026).
+  at('a new tab');
   out.newTab = await TA(() => new Promise(done => {
     const channel = new BroadcastChannel('probe-tab'), a = document.createElement('a'), t0 = Date.now();
     const give = v => { channel.close(); done(v); };

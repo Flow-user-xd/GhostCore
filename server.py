@@ -107,6 +107,7 @@ if not (1024 <= PORT <= 65535):
     PORT = 3000
 PROFILES_FILE = os.path.join(BASE_DIR, 'profiles.json')
 PROXIES_FILE = os.path.join(BASE_DIR, 'proxies.json')
+TEMPLATES_FILE = os.path.join(BASE_DIR, 'templates.json')
 PROFILES_BASE_DIR = stealth_engine.PROFILES_DIR            # one folder per profile: <id>_<name>
 settings = app_settings.Settings(os.path.join(BASE_DIR, 'settings.json'), logger)
 activity = activity_mod.Activity(None, logger)             # traffic, and where each profile came out the last time.  main() gives it its file: who only imports this module (the tests) leaves the numbers alone
@@ -188,6 +189,7 @@ def _forget_process(profile_id):
             logger.warning(f"[Stop] The proxy connection could not be closed: {e}")
     if info.get('user_data_dir'):
         cdp_client.remove_runtime_marker(info['user_data_dir'])
+    throw_away(profile_id)
 
 
 def sweep_closed_browsers():
@@ -266,6 +268,7 @@ def _default_profiles(host=None):
 # ---------------------------------------------------------------------------
 _profiles_store = store_mod.get_store(PROFILES_FILE, logger)
 _proxies_store = store_mod.get_store(PROXIES_FILE, logger)
+_templates_store = store_mod.get_store(TEMPLATES_FILE, logger)
 _profiles_lock = _profiles_store.lock
 
 
@@ -407,6 +410,7 @@ def _sanitize_geo(result):
     out['countryCode'] = code if len(code) == 2 else 'US'
     out['country'] = _clean_geo_text(out.get('country')) or out['countryCode']
     out['city'] = _clean_geo_text(out.get('city'))
+    out['network'] = _clean_geo_text(out.get('network'))
     flag = str(out.get('flag') or '')
     if not (len(flag) == 2 and all(ch in _REGIONAL for ch in flag)):
         flag = country_code_to_flag(out['countryCode'])
@@ -428,6 +432,11 @@ def _languages(country_code):
     return locale, profile_rules.accept_language_header(langs)
 
 
+def _network_of(name, kind=''):
+    """Whose address it is.  ipwho.is says what kind of network that is, too; ipinfo.io only names it ("AS3320 Deutsche Telekom AG")."""
+    return {'network': re.sub(r'^AS\d+\s+', '', str(name or '')), 'networkKind': kind if kind in tuple(activity_mod.NETWORKS) else ''}
+
+
 def _geo_from_ipwho(data):
     """Turn an ipwho.is style answer into a geo dict (not yet sanitised); None if it is not a usable answer."""
     if not isinstance(data, dict) or not data.get('success'):
@@ -439,9 +448,11 @@ def _geo_from_ipwho(data):
     loc_str = f"{flag} {city}, {country}".strip() if city else f"{flag} {country}".strip()
     tz = (data.get('timezone') or {}).get('id') or ('Asia/Kolkata' if code == 'IN' else 'UTC')
     loc, lang = _languages(code)
+    net = data['connection'] if isinstance(data.get('connection'), dict) else {}
     return {
         'timezone': tz, 'location': loc_str, 'country': country, 'countryCode': code, 'city': city, 'flag': flag,
         'lat': data.get('latitude', 0.0), 'lng': data.get('longitude', 0.0), 'locale': loc, 'acceptLanguage': lang,
+        **_network_of(net.get('isp') or net.get('org'), net.get('type')),
     }
 
 
@@ -466,7 +477,7 @@ def _geo_from_ipinfo(data):
     tz = data.get('timezone') or ('Asia/Kolkata' if code == 'IN' else 'UTC')
     return {
         'timezone': tz, 'location': loc_str, 'country': code, 'countryCode': code, 'city': city, 'flag': flag,
-        'lat': lat, 'lng': lng, 'locale': loc, 'acceptLanguage': lang,
+        'lat': lat, 'lng': lng, 'locale': loc, 'acceptLanguage': lang, **_network_of(data.get('org')),
     }
 
 
@@ -964,7 +975,8 @@ def test_single_proxy(px, look_up=True):
                 typeChanged=geo_lookup.bridge_type(current_type) != detected, notice=found['notice'],
                 exitIp=(exit_geo or {}).get('exitIp', ''), placeOf='exit' if exit_geo else 'entry' if geo.get('known', True) else 'unknown',
                 location=geo.get('location') or 'Online', country=geo.get('country', ''), countryCode=geo.get('countryCode', ''),
-                city=geo.get('city', ''), timezone=geo.get('timezone', 'UTC'))
+                city=geo.get('city', ''), timezone=geo.get('timezone', 'UTC'),
+                network=(exit_geo or {}).get('network', ''), networkKind=(exit_geo or {}).get('networkKind', ''))             # (of the exit: the entry of a home proxy is a hosting company's)
 
 
 def _remember_test_results(results):
@@ -982,7 +994,7 @@ def _remember_test_results(results):
                     continue
                 news = {'latency': r['latency'], 'type': r['detectedType'] if r.get('typeChanged') else sp.get('type')}
                 if r.get('placeOf') != 'unknown':          # a lookup that failed does not wipe out a place that was known
-                    news.update({k: r.get(k, '') for k in ('location', 'country', 'countryCode', 'city', 'timezone', 'exitIp')})
+                    news.update({k: r.get(k, '') for k in ('location', 'country', 'countryCode', 'city', 'timezone', 'exitIp', 'network', 'networkKind')})
                 if any(sp.get(k) != v for k, v in news.items()):
                     sp.update(news)
                     changed = True
@@ -1052,6 +1064,8 @@ def housekeeping_loop():
         try:
             sweep_closed_browsers()
             activity.save(force=False)
+            for pid in [pid for pid, due in list(_doomed.items()) if due and time.time() >= due]:
+                throw_away(pid)
             if settings.get('killSwitch') and _shield['tested'] is None and not _shield['busy'] and not host_info.pending() and not kill_switch_problem():
                 _shield['tested'] = {'at': int(time.time()), 'result': 'unknown'}                      # (once, also when the test itself fails)
                 _in_the_background('testing', _test_kill_switch)
@@ -1206,7 +1220,7 @@ def open_profile(profile, port=None, url=None, accept=frozenset()):
     place, more, seen = place_for_launch(profile)
     now, warnings = None, []
     if seen and seen.get('exitIp'):
-        now = {'ip': seen['exitIp'], 'countryCode': seen.get('countryCode'), 'country': seen.get('country'), 'city': seen.get('city'), 'proxy': activity_mod.proxy_key(profile['proxy'])}
+        now = {'ip': seen['exitIp'], **{k: seen.get(k) for k in ('countryCode', 'country', 'city', 'network', 'networkKind')}, 'proxy': activity_mod.proxy_key(profile['proxy'])}
         warnings = exit_warnings(profile, now, accept)
     details = {'notes': notes + more}
     pid, port, bridge = stealth_engine.launch_stealth_profile(
@@ -1225,7 +1239,7 @@ def _how(info):
     return f"CDP port {info['port']}" if info.get('port') else 'private line'
 
 
-def _launch_in_background(profile, port, accept=frozenset()):
+def _launch_in_background(profile, port, accept=frozenset(), front=False):
     profile_id = profile['id']
     try:
         with profile_lock(profile_id):
@@ -1247,6 +1261,20 @@ def _launch_in_background(profile, port, accept=frozenset()):
             cdp_client.release_port(port)
         with _profile_locks_guard:
             _launching.pop(profile_id, None)
+    if front and tray.AVAILABLE:
+        _lay_on_top(profile_id)
+
+
+def _lay_on_top(profile_id):
+    """The window of a profile somebody has just started, over the other windows: Windows opens it behind them (see tray.lay_on_top)."""
+    try:
+        for _ in range(20):                                    # it may take a moment until the window is there
+            info = running_processes.get(profile_id)
+            if not info or tray.lay_on_top(info['pid']):
+                return
+            time.sleep(0.25)
+    except Exception as ex:                                    # the profile runs, only behind the others
+        logger.warning(f"[Launch] The window of {profile_id} could not be laid over the others ({ex}).")
 
 
 def adopt_running(profile):
@@ -1367,6 +1395,8 @@ def stop_profile(profile_id):
             time.sleep(0.3)
 
         _forget_process(profile_id)
+        if not info and outcome != 'not-running':           # (one that was open, but not in our list)
+            throw_away(profile_id)
         if user_data_dir and os.path.isdir(user_data_dir):
             stealth_engine.clear_stale_locks(user_data_dir)
             if outcome != 'not-running' or not mine():
@@ -1381,13 +1411,14 @@ def _looks_like_browser_data(path):
 
 
 PASSING_FOLDERS = ('_erasing_', '_incoming_')         # on their way out of the disk, or into the list (see "moving a whole profile")
+_passing = set()                                      # the ones this GhostCore is busy with
 
 
 def tidy_profiles_folder():
     """Remove what a GhostCore that was killed in the middle of it left behind."""
     try:
         for name in os.listdir(PROFILES_BASE_DIR):
-            if name.startswith(PASSING_FOLDERS):
+            if name.startswith(PASSING_FOLDERS) and name not in _passing:
                 shutil.rmtree(profile_move.long_path(os.path.join(PROFILES_BASE_DIR, name)), ignore_errors=True)
     except OSError as e:
         logger.warning(f'[Profiles] {e}')
@@ -1406,6 +1437,7 @@ def erase_browser_data(path):
         raise ValueError('its browser is still open')
     # renaming first is all or nothing: when a file is still in use Windows refuses, and the folder stays complete
     doomed = os.path.join(base, f'_erasing_{uuid.uuid4().hex[:12]}')
+    _passing.add(os.path.basename(doomed))
     for attempt in range(12):
         try:
             os.rename(path, doomed)
@@ -1458,14 +1490,17 @@ def delete_profiles(ids, erase):
     for lock in locks:
         lock.acquire()
     try:
+        for_one_visit = {pid for pid in ids if is_throw_away(pid)}              # (the promise holds here too, tick or no tick)
         for pid in ids:
             folders[pid] = get_profile_user_data_dir(pid)
             stop_profile(pid)
         profiles = update_profiles(remove=ids)
         activity.forget(ids)
+        forget_in_backups(for_one_visit)
         for pid in ids:
             launch_errors.pop(pid, None)
-            if erase:
+            _doomed.pop(pid, None)
+            if erase or pid in for_one_visit:
                 try:
                     erase_browser_data(folders[pid])
                 except (OSError, ValueError) as e:
@@ -1474,6 +1509,66 @@ def delete_profiles(ids, erase):
         for lock in locks:
             lock.release()
     return {"success": True, "profiles": with_status(profiles), "revision": _revision['n'], "notErased": problems}
+
+
+# ---------------------------------------------------------------------------------------------- throw-away profiles
+# A profile with `throwAway` is good for one visit: once its browser is closed, by whomever, everything GhostCore has about it is erased.  "Keep this profile" in the dashboard
+# takes the mark away in time.  If GhostCore or the PC goes off in the middle, the next start of GhostCore finishes the job.
+_doomed = {}                   # the ones that are closed and not erased yet: profile id -> 0 (somebody is at it) or when to try again (a file was still in use)
+ERASE_AGAIN_SECONDS = 30
+
+
+def is_throw_away(profile_id):
+    stored = _profiles_store.read(default=[])
+    return any(isinstance(p, dict) and p.get('id') == profile_id and p.get('throwAway') is True for p in stored) if isinstance(stored, list) else False
+
+
+def throw_away(profile_id):
+    """Erase it if it is one of these.  In the background: whoever saw that its browser is gone may hold its lock, and a big folder takes a moment."""
+    if is_throw_away(profile_id):
+        _doomed[profile_id] = 0
+        threading.Thread(target=erase_throw_away, args=(profile_id,), daemon=True).start()
+    else:
+        _doomed.pop(profile_id, None)
+
+
+def forget_in_backups(ids):
+    """The copies of the profile list (.bak and the daily ones) hold name, note and proxy of profiles that are gone.  Right for the others, but not for these."""
+    if ids:
+        _profiles_store.scrub(lambda data: [p for p in data if not (isinstance(p, dict) and p.get('id') in ids)]
+                              if isinstance(data, list) and any(isinstance(p, dict) and p.get('id') in ids for p in data) else None)
+
+
+def erase_throw_away(profile_id):
+    """What its browser stored, its entry in the list, its counters, its place in the backups.  Returns True when nothing is left to do."""
+    try:
+        with profile_lock(profile_id):
+            if not is_throw_away(profile_id) or profile_id in running_processes:              # deleted or kept in the meantime, or open again
+                _doomed.pop(profile_id, None)
+                return True
+            erase_browser_data(get_profile_user_data_dir(profile_id))
+            update_profiles(remove=[profile_id])
+            activity.forget([profile_id])
+            forget_in_backups([profile_id])
+            launch_errors.pop(profile_id, None)
+            _doomed.pop(profile_id, None)
+        logger.info(f"[Throw-away] '{profile_id}' was closed and is erased.")
+        return True
+    except Exception as e:
+        _doomed[profile_id] = time.time() + ERASE_AGAIN_SECONDS
+        reason = str(getattr(e, 'strerror', None) or e)
+        launch_errors[profile_id] = {'text': f'This throw-away profile is closed, but its data could not be erased yet ({reason}). GhostCore tries again.', 'at': (launch_errors.get(profile_id) or {}).get('at') or int(time.time()), 'erase': True}
+        logger.warning(f"[Throw-away] '{profile_id}' could not be erased yet: {reason}")
+        return False
+
+
+def erase_closed_throw_aways():
+    """At the start: the ones whose browser was closed while GhostCore did not run.  One that was never opened stays."""
+    used = activity.all_used()
+    for p in load_profiles():
+        pid = p.get('id')
+        if p.get('throwAway') is True and is_valid_profile_id(pid) and pid not in running_processes and (pid in used or cdp_client.read_runtime_marker(get_profile_user_data_dir(pid))):
+            throw_away(pid)
 
 
 # ---------------------------------------------------------------------------------------------- start without GhostCore (.bat and command line)
@@ -1673,6 +1768,8 @@ def _real_proxy(profile, seen, notes):
         if seen and seen.get('exitIp'):
             add(True, 'the time zone belongs to the place where your proxy comes out')
             add(None, 'your proxy comes out in', f"{', '.join(t for t in (seen.get('city'), seen.get('country')) if t) or 'a place nobody knows'} (answers in {tested['latency']} ms)")
+            if activity_mod.whose(seen) or seen.get('network'):
+                add(None, 'its address belongs to', activity_mod.whose(seen) or seen['network'])
         elif notes:
             add(False, 'the time zone belongs to the place where your proxy comes out', ' '.join(notes))
         else:
@@ -2021,6 +2118,8 @@ def _checked_profiles(profiles):
         if not isinstance(p.get('name'), str) or not p['name'].strip():
             p['name'] = p['id']
         p['name'] = p['name'][:120]
+        if p.get('throwAway') is not True:                   # (only a clear yes: this mark erases things)
+            p.pop('throwAway', None)
         for key, limit in (('group', GROUP_LIMIT), ('notes', NOTES_LIMIT)):
             text = _plain_text(p.get(key), limit, lines=key == 'notes')
             if text:
@@ -2028,6 +2127,45 @@ def _checked_profiles(profiles):
             else:
                 p.pop(key, None)
     return profiles
+
+
+# A template is what a group of new profiles has in common, typed once (templates.json).  It never holds a machine, a noise seed, a cookie or a login: every profile made from it
+# (by the dashboard, app.js "Templates") becomes a PC of its own.  Of the proxy it only says how one is chosen.
+TEMPLATES_LIMIT, EXTENSIONS_LIMIT = 200, 50
+
+
+def _checked_template(t):
+    """A template in the form it is stored in, with nothing else in it.  Raises ApiError with a sentence when something in it cannot be used."""
+    name, start, typed = _plain_text(t.get('name'), 60), _plain_text(t.get('startUrl'), 2000), _plain_text(t.get('languages'), 200)
+    if not name:
+        raise ApiError(400, 'The template needs a name.')
+    if start and _safe_start_url(start) == 'about:blank':
+        raise ApiError(400, 'The start page must be a full address, for example https://example.com/')
+    if typed and not profile_rules.valid_language_list([tag.split(';')[0].strip() for tag in typed.split(',')]):
+        raise ApiError(400, f'"{typed}" is not a list of languages. Example: de-DE, de, en')
+    extensions = t.get('extensions') or []
+    if not isinstance(extensions, list) or any(not isinstance(e, str) for e in extensions):
+        raise ApiError(400, 'The list of extensions is damaged, so nothing was saved.')
+    extensions = [e for e in dict.fromkeys(_plain_text(e, 400) for e in extensions) if e]
+    if len(extensions) > EXTENSIONS_LIMIT or any(',' in e for e in extensions):
+        raise ApiError(400, 'The browser cannot load an extension from a folder with a comma in its name. Rename the folder first.' if len(extensions) <= EXTENSIONS_LIMIT
+                       else f'A template can hold {EXTENSIONS_LIMIT} extensions at most.')
+    country = str(t.get('country') or '').strip().upper()
+    return {'id': t['id'] if is_valid_profile_id(t.get('id')) else 'tpl-' + uuid.uuid4().hex[:12], 'name': name, 'machine': t['machine'] if t.get('machine') in profile_rules.CATEGORIES else '',
+            'proxy': 'free' if t.get('proxy') == 'free' else 'none', 'country': country if t.get('proxy') == 'free' and re.fullmatch('[A-Z]{2}', country) else '',
+            'languages': clean_accept_language(typed), 'webrtc': profile_rules.webrtc_mode(t.get('webrtc')), 'startUrl': start, 'extensions': extensions,
+            'group': _plain_text(t.get('group'), GROUP_LIMIT), 'keepCache': t.get('keepCache') is not False, 'throwAway': t.get('throwAway') is True}
+
+
+def load_templates():
+    """The stored templates.  What somebody changed in the file by hand is cleaned, or left out when it cannot be used."""
+    out, stored = [], _templates_store.read(default=[])
+    for t in stored if isinstance(stored, list) else []:
+        try:
+            out.append(_checked_template(t))
+        except (ApiError, AttributeError):
+            continue
+    return out
 
 
 def _checked_proxies(proxies):
@@ -2198,7 +2336,8 @@ NO_AUTOMATION = ('This profile is open without an automation port, so other prog
 def api_launch(req, data):
     """`accept`: what the person says yes to, one name or a list: 'country' (it comes out in another country than last time, see the setting askCountryChange),
     'killswitch' (the kill switch is wanted, but does not work right now).
-    `automation`: true opens a DevTools port for this start, for Playwright, Puppeteer and the like (a profile can also have it switched on for good)."""
+    `automation`: true opens a DevTools port for this start, for Playwright, Puppeteer and the like (a profile can also have it switched on for good).
+    `front`: somebody has just clicked and waits for the window: it is laid over the others (the dashboard says so; a script leaves the person's windows alone)."""
     profile_id, accept = data.get('id'), accepted(data.get('accept'))
     profile = next((p for p in load_profiles() if p.get('id') == profile_id), None)
     if not profile or not is_valid_profile_id(profile_id):
@@ -2227,6 +2366,8 @@ def api_launch(req, data):
         if existing and _process_entry_dead(existing):
             _forget_process(profile_id)
             existing = None
+        if profile_id in _doomed and not existing:
+            raise ApiError(409, 'This was a throw-away profile: its browser is closed, and it is being erased.')
         existing = existing or adopt_running(profile)
         if existing:
             with _profile_locks_guard:
@@ -2238,7 +2379,7 @@ def api_launch(req, data):
             port = cdp_client.reserve_port(in_use={i.get('port') for i in list(running_processes.values())})
         _launching[profile_id] = port
         logger.info(f"Launching Chrome Profile: '{profile.get('name')}' (id={profile_id})...")
-        threading.Thread(target=_launch_in_background, args=(profile, port, accept), daemon=True).start()
+        threading.Thread(target=_launch_in_background, args=(profile, port, accept, data.get('front') is True), daemon=True).start()
     except Exception as e:
         if port:
             cdp_client.release_port(port)
@@ -2297,6 +2438,8 @@ def api_pack(req, data):
     profile = next((p for p in load_profiles() if p.get('id') == pid), None)
     if profile is None or not is_valid_profile_id(pid):
         raise ApiError(404, 'This profile does not exist any more.')
+    if profile.get('throwAway') is True:
+        raise ApiError(409, 'This is a throw-away profile. Choose "Keep this profile" first, then it can be moved.')
     _pack_problem['text'] = ''
     with profile_lock(pid):                                 # nobody starts it meanwhile
         about, blocks = pack_profile(profile, data.get('close') is True)
@@ -2449,6 +2592,39 @@ def api_proxies_test_all(req, data):
     return {"success": True, "results": test_all_proxies_concurrent(proxies)}
 
 
+def api_templates(req, data):
+    return {"templates": load_templates()}
+
+
+def _store_templates(templates):
+    _templates_store.write(templates)
+    _changed()                                             # (another window of the dashboard then looks again)
+    return {"success": True, "templates": templates, "revision": _revision['n']}
+
+
+def api_templates_save(req, data):
+    """{"template": {...}}: a new one, or the new version of the one with this id."""
+    if not isinstance(data.get('template'), dict):
+        raise ApiError(400, 'The request holds no template, so nothing was saved.')
+    new = _checked_template(data['template'])
+    with _templates_store.lock:
+        known = load_templates()
+        if any(t['id'] != new['id'] and t['name'].casefold() == new['name'].casefold() for t in known):
+            raise ApiError(409, f'There is already a template called "{new["name"]}". Choose another name.')
+        changed = [new if t['id'] == new['id'] else t for t in known]
+        if new not in changed:
+            if len(known) >= TEMPLATES_LIMIT:
+                raise ApiError(400, f'{TEMPLATES_LIMIT} templates are the most GhostCore keeps. Delete one first.')
+            changed.append(new)
+        return dict(_store_templates(changed), id=new['id'])
+
+
+def api_templates_delete(req, data):
+    """{"id": ...}.  Profiles that were made from it stay as they are."""
+    with _templates_store.lock:
+        return _store_templates([t for t in load_templates() if t['id'] != data.get('id')])
+
+
 def _keys_of_proxies():
     """{id in the pool: its key in the counters}.  Read without the passwords: unsealing them takes time, and this is asked every few seconds."""
     stored = _proxies_store.read(default=[])
@@ -2528,6 +2704,8 @@ def _profile_from_query(req):
     prof = next((p for p in load_profiles() if p.get('id') == req.query.get('id', '')), None)
     if not prof or not is_valid_profile_id(prof.get('id')):
         raise ApiError(404, 'This profile does not exist any more.')
+    if prof.get('throwAway') is True:
+        raise ApiError(409, 'A throw-away profile is started from GhostCore, which erases it afterwards. Started from a file, its data would stay. Choose "Keep this profile" first.')
     return prof
 
 
@@ -2673,6 +2851,7 @@ GET_ROUTES = {
     '/api/profile/resolve-proxy-geo': api_resolve_geo,
     '/api/proxies': api_proxies,
     '/api/proxies/health': api_proxies_health,
+    '/api/templates': api_templates,
     '/api/system/chromium-versions': api_chromium_versions,
     '/api/system/chromium-status': api_chromium_status,
     '/api/system/engine-news': api_engine_news,
@@ -2701,6 +2880,8 @@ POST_ROUTES = {
     '/api/proxies/update': api_proxies_update,
     '/api/proxies/test-all': api_proxies_test_all,
     '/api/proxy/test': api_proxy_test,
+    '/api/templates/save': api_templates_save,
+    '/api/templates/delete': api_templates_delete,
     '/api/system/install-chromium': api_install_chromium,
     '/api/system/engine-rollback': api_engine_rollback,
     '/api/system/engine-look': api_engine_look,
@@ -3053,10 +3234,13 @@ def end_program(close_browsers):
     if _ending.is_set():
         return
     _ending.set()
-    logger.info(f"[GhostCore] Ends{', and closes ' + str(len(running_processes)) + ' browsers' if close_browsers and running_processes else ''}.")
+    logger.info(f"[GhostCore] Ends{f', and closes {len(running_processes)} browser' + 's' * (len(running_processes) != 1) if close_browsers and running_processes else ''}.")
     if close_browsers and running_processes:
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             list(pool.map(stop_profile, list(running_processes)))
+        until = time.time() + 15                             # throw-away profiles among them are erased now (what is not finished by then, the next start does)
+        while 0 in list(_doomed.values()) and time.time() < until:
+            time.sleep(0.1)
     for server in SERVERS:
         threading.Thread(target=server.shutdown, daemon=True).start()
     if _icon['tray']:
@@ -3252,6 +3436,7 @@ def main(argv):
     _link['host'] = link_host
     _seal_stored_passwords()
     reconcile_running_processes()
+    erase_closed_throw_aways()
     host_info.start_background(CHROME_EXEC)        # reads this PC through the real browser once (about 3 s); profiles are limited to it
     threading.Thread(target=profile_check.sweep, daemon=True).start()
     threading.Thread(target=tidy_profiles_folder, daemon=True).start()

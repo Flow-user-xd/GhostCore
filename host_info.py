@@ -15,6 +15,7 @@ GHOSTCORE_HOST_SNAPSHOT=0 turns the browser run off (system values only).
 GHOSTCORE_HOST_LIMITS=0 stops profiles from being limited to this PC (not recommended).
 """
 import json
+import locale
 import logging
 import os
 import platform
@@ -101,6 +102,48 @@ def desktop_key():
         return '%dx%d at %d' % (user32.GetSystemMetrics(0), user32.GetSystemMetrics(1), user32.GetDpiForSystem())
     except Exception:
         return ''
+
+
+def installed_voices():
+    """This PC's voices for reading aloud as its browser lists them: [(name, 'de-DE')], the default one first.  They stand in the registry; the browser prefers the newer of two
+    places.  None when nobody can say (not Windows, or the registry looks different)."""
+    try:
+        import winreg
+    except ImportError:
+        return None
+
+    def value(key, name):
+        try:
+            return str(winreg.QueryValueEx(key, name)[0])
+        except OSError:
+            return ''
+
+    def tag(number):                       # '409' is en-US
+        try:
+            return locale.windows_locale.get(int(number.split(';')[0], 16), '').replace('_', '-')
+        except ValueError:
+            return ''
+
+    reading = winreg.KEY_READ | winreg.KEY_WOW64_64KEY                # (the browser's own view, also from a 32-bit Python)
+    for place in (r'SOFTWARE\Microsoft\Speech_OneCore\Voices', r'SOFTWARE\Microsoft\Speech\Voices'):
+        found, default = [], ''
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, place + r'\Tokens', 0, reading) as tokens:
+                for n in range(winreg.QueryInfoKey(tokens)[0]):
+                    token = winreg.EnumKey(tokens, n)
+                    with winreg.OpenKey(tokens, token) as voice, winreg.OpenKey(voice, 'Attributes') as about:
+                        if value(voice, ''):
+                            found.append((token.lower(), value(voice, ''), tag(value(about, 'Language'))))
+            for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                try:
+                    with winreg.OpenKey(root, place, 0, reading) as key:
+                        default = default or value(key, 'DefaultTokenId').rsplit('\\', 1)[-1].lower()
+                except OSError:
+                    continue
+        except OSError:
+            continue
+        return [(name, language) for _token, name, language in sorted(found, key=lambda f: f[0] != default)]
+    return None
 
 
 def system_values():

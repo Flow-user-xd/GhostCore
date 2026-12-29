@@ -1,5 +1,5 @@
-// GhostCore per-profile service worker.  Two jobs: it answers the login question of GhostCore's own proxy bridge, and it turns words typed into the
-// address bar into a search.  It reads no page and changes no request: User-Agent, client hints and Accept-Language are written by the browser itself, from
+// GhostCore per-profile service worker.  Three jobs: it answers the login question of GhostCore's own proxy bridge, it turns words typed into the address bar into
+// a search, and it speaks for the voices the profile shows besides those of this PC.  It reads no page and changes no request: User-Agent, client hints and Accept-Language are written by the browser itself, from
 // one profile spec (cdp_supervisor.py).
 for (const file of ['config.js', 'proxy_auth.js']) {
   try { importScripts(file); } catch (e) { console.warn('[GhostCore] ' + file + ' was not loaded:', e); }
@@ -82,3 +82,49 @@ chrome.webNavigation.onBeforeNavigate.addListener(details => {
   const words = typedWords(details.url), search = cfg.searchUrl || 'https://www.google.com/search?q={searchTerms}';
   if (words) chrome.tabs.update(details.tabId, { url: search.split('{searchTerms}').join(encodeURIComponent(words)) }).catch(() => {});     // the tab may be gone
 }, { url: [{ schemes: ['http'] }] });
+
+// ---- Reading aloud -------------------------------------------------------------------------------------------------------------------------------------------
+// The manifest offers voices this PC does not have ("tts_engine", see voices.py): Chrome's 19 network voices, and the Windows voices of the profile's language.  When a page
+// uses one of them, a voice of this PC reads the text.  Nothing is sent to Google.
+// The browser speaks one text at a time, and ours would have to wait for the page's.  So the page's text ends first, and is then heard.  A text without volume is not
+// spoken: it only takes the time it would take.
+if (chrome.ttsEngine && chrome.tts) {
+  let quiet = null, heard = null;                                                      // a text without volume: { timer, left, since, end }; one that is heard right now: { tab }
+  const count = q => { q.since = Date.now(); q.timer = setTimeout(() => { quiet = null; q.end(); }, q.left); };
+  const drop = () => { if (quiet) clearTimeout(quiet.timer); quiet = null; };
+  const language = v => String(v || '').toLowerCase(), base = v => language(v).split(/[-_]/)[0];
+
+  chrome.ttsEngine.onSpeak.addListener((text, options, send) => {
+    const end = () => send({ type: 'end', charIndex: text.length });
+    drop();
+    send({ type: 'start', charIndex: 0 });
+    chrome.tts.getVoices(all => {
+      const own = (all || []).filter(v => !v.extensionId);
+      const voice = own.find(v => language(v.lang) === language(options.lang)) || own.find(v => base(v.lang) === base(options.lang)) || own[0];
+      if (!text.trim() || options.volume === 0 || !voice) {
+        quiet = { end, left: Math.min(25000, 200 + text.length * 65 / (options.rate || 1)) };
+        count(quiet);
+        return;
+      }
+      end();
+      const reading = heard = { tab: null };
+      chrome.tabs.query({ active: true, lastFocusedWindow: true }, tabs => { if (tabs && tabs[0]) reading.tab = tabs[0].id; });
+      const number = (v, usual) => (typeof v === 'number' ? v : usual);
+      chrome.tts.speak(text, { voiceName: voice.voiceName, rate: number(options.rate, 1), pitch: number(options.pitch, 1), volume: number(options.volume, 1), enqueue: true,
+        onEvent: e => { if (heard === reading && ['end', 'interrupted', 'cancelled', 'error'].includes(e.type)) heard = null; } }, () => void chrome.runtime.lastError);
+    });
+  });
+  chrome.ttsEngine.onStop.addListener(drop);
+  // (both or none: with one of the two the browser looks for a page of the extension that would write a warning, and there is none)
+  chrome.ttsEngine.onPause.addListener(() => { if (quiet) { clearTimeout(quiet.timer); quiet.left = Math.max(0, quiet.left - (Date.now() - quiet.since)); } });
+  chrome.ttsEngine.onResume.addListener(() => { if (quiet) { clearTimeout(quiet.timer); count(quiet); } });
+  // The supervisor holds the first page until the browser lists our voices (cdp_supervisor.py).  Without a network it leaves the network voices out.
+  const look = left => chrome.tts.getVoices(all => {
+    if (!left || !navigator.onLine || (all || []).some(v => v.extensionId === chrome.runtime.id)) self.voicesAreThere = true; else setTimeout(look, 10, left - 1);
+  });
+  look(300);
+  // The browser silences a page that is closed or left.  It does not know that this text belonged to one.
+  const left = tab => { if (heard && heard.tab === tab) { heard = null; chrome.tts.stop(); } };
+  chrome.tabs.onRemoved.addListener(tab => left(tab));
+  chrome.webNavigation.onCommitted.addListener(details => { if (details.frameId === 0) left(details.tabId); });
+}

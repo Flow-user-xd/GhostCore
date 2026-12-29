@@ -60,9 +60,10 @@ desktop.ini
 # Files moved aside by tools/retire_dead_files.py
 _retired/
 
-# How much traffic each profile and proxy used, the last address of every profile; the settings of the dashboard
+# How much traffic each profile and proxy used, the last address of every profile; the settings of the dashboard; the templates for new profiles
 /activity.json*
 /settings.json*
+/templates.json*
 
 # What this PC's real browser reports (screen, graphics card, ...)
 host_snapshot.json
