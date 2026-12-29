@@ -89,6 +89,16 @@ Known residual risks:
 - The extension-only fallback (`GHOSTCORE_CDP_SUPERVISOR=0`) is easier to detect than the native DevTools layer.
 - `GHOSTCORE_ALLOW_LAN=1` offers the login page to your network, and everything travels unencrypted.
 
+## What GitHub's security check still names, and why it stays
+
+`codeql.yml` looks at every push. Looked into on 29 December 2026:
+
+| Place | What it says | Why it stays |
+| --- | --- | --- |
+| `store.py`, writing a file | a secret is stored in clear text | It is the key of the automatic backup, and it is sealed with Windows DPAPI before it gets there (`secure_store.seal_key`: sealed or not stored). The check does not know that function |
+| `stealth_engine.py`, `proxy_auth.js` | a secret is stored in clear text | The browser has to read it: the word its extension gives to the proxy bridge. A new one at every start, good only for this browser, on this PC, while it runs |
+| `stand_in.py` | a password is hashed with SHA-256 | Not a way to store a password: a keyed fingerprint (HMAC, with a key only the server has) that the dashboard gets instead of it. Without the key nothing can be tried out |
+
 ## Fingerprint-detectability findings
 
 A site being able to tell you are using GhostCore is not a security vulnerability, but it is a bug we want. Please open a normal issue with the

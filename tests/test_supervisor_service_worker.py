@@ -17,6 +17,7 @@ Run: python -m unittest discover -s tests -v"""
 import asyncio
 import os
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -30,23 +31,29 @@ RESUME = 'Runtime.runIfWaitingForDebugger'
 
 
 class Browser(CdpSupervisor):
-    """records every command; a session on a target of a held type (default: service workers) is silent until a resume reached that target"""
+    """records every command; a session on a target of a held type (default: service workers) is silent until a resume reached that target: from every session in `needs[target]`, as in the real browser"""
     def __init__(self, settings=SETTINGS, silent_until_resumed=('service_worker',)):
         super().__init__(9222, settings, log=lambda m: None)
         self.calls = []
         self.silent = set(silent_until_resumed)
-        self.resumed = {}
+        self.resumed, self.needs, self.gone_ahead = {}, {}, {}
 
     def _event(self, tid):
         if tid not in self.resumed:
             self.resumed[tid] = asyncio.Event()
         return self.resumed[tid]
 
-    async def _try(self, sid, method, params=None):
+    async def _try(self, sid, method, params=None, written=None):
         self.calls.append((sid, method))
+        if written is not None:
+            written.set()
         tid, ttype = self._sessions.get(sid, (None, None))
         if method == RESUME:
-            self._event(tid).set()
+            self.gone_ahead.setdefault(tid, set()).add(sid)
+            if self.needs.get(tid, set()) <= self.gone_ahead[tid]:
+                self._event(tid).set()
+            elif ttype in self.silent:
+                await self._event(tid).wait()
             return {}
         if ttype in self.silent and not self._event(tid).is_set():
             await self._event(tid).wait()
@@ -86,18 +93,28 @@ class HeldServiceWorker(unittest.TestCase):
         self.assertGreaterEqual(len(evaluates), 2)                # the shim, and the check that its platform value stuck
 
     def test_two_sessions_on_one_held_service_worker_do_not_wait_for_each_other(self):
-        """the real browser attaches the same service worker twice (browser-level and page-level auto-attach): before the change this took 8 s"""
-        sup = Browser()
+        """The real browser attaches the same service worker twice (browser-level and page-level auto-attach) and starts it when BOTH said go; only then it answers the first.
+        Waiting for an answer took 8 s once (fix 19), and 2 s from part 4 of round 6 until the evening of the same day: this test's browser was content with one go-ahead."""
+        for first, second in (('s1', 's2'), ('s2', 's1')):
+            sup = Browser()
+            sup.needs['T1'] = {'s1', 's2'}
 
-        async def both():
-            await asyncio.gather(sup._on_attached(attached('s1', 'service_worker', 'T1')), sup._on_attached(attached('s2', 'service_worker', 'T1')))
-        run(both(), limit=3)
-        self.assertIn(RESUME, sup.methods('s1') + sup.methods('s2'))
+            async def both():
+                await asyncio.gather(sup._on_attached(attached(first, 'service_worker', 'T1')), sup._on_attached(attached(second, 'service_worker', 'T1')))
+                return True
+            begin = time.monotonic()
+            self.assertTrue(run(both(), limit=1.5))
+            self.assertLess(time.monotonic() - begin, 1)
+            sent = [c for c in sup.calls if c[1] != 'Runtime.evaluate']
+            go = [sent.index((s, RESUME)) for s in (first, second)]
+            self.assertLess(go[0], go[1], 'the one with the settings first')
+            self.assertEqual({m for s, m in sent[:go[1]] if s == first} - {RESUME}, {'Emulation.setUserAgentOverride', 'Network.setUserAgentOverride', 'Emulation.setHardwareConcurrencyOverride', 'Emulation.setTimezoneOverride', 'Emulation.setLocaleOverride'},
+                             'all settings are on their way before the last go-ahead')
 
     def test_a_second_session_lets_it_go_after_the_first_and_does_not_wait_for_ever(self):
         sup = Browser()
         sup._live['T1'] = 's1'
-        sup._config_done['T1'] = asyncio.Event()                  # the first session is "still configuring" and never finishes in this test
+        sup._on_its_way['T1'] = asyncio.Event()                   # the first session has not sent its settings, and never does in this test
 
         async def second():
             task = asyncio.ensure_future(sup._on_attached(attached('s2', 'service_worker', 'T1')))

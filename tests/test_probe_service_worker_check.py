@@ -49,11 +49,17 @@ class ServiceWorkerTiming(unittest.TestCase):
     def test_the_late_start_of_the_old_supervisor_fails(self):
         rows = judge(start(8031), start(15))
         r = statuses(rows)
-        late = [s for name, s in r.items() if 'within 3 s' in name]
+        late = [s for name, s in r.items() if 'about as soon as' in name]
         self.assertEqual(late, ['FAIL'])
         detail = [d for s, name, d in rows if s == 'FAIL'][0]
         self.assertIn('8031', detail)                      # the number is in the report, next to the untouched browser's
         self.assertIn('untouched browser: 15 ms', detail)
+
+    def test_a_wait_of_two_seconds_fails(self):
+        """The numbers of a real report: every other check passed that day, and this was one line of information among many."""
+        self.assertIn('FAIL', statuses(judge(start(2051), start(20))).values())
+        self.assertNotIn('FAIL', statuses(judge(start(2051), start(1400))).values())      # (a PC that is this slow by itself)
+        self.assertNotIn('FAIL', statuses(judge(start(900), start(20))).values())
 
     def test_a_slow_but_normal_start_passes(self):
         """an untouched Chrome on a busy PC was seen at 1.0 - 1.4 s"""

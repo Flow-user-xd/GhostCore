@@ -299,6 +299,7 @@ class ProxyBridge:
 
     def _tls_wrap(self, sock):
         ctx = ssl.create_default_context()
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2          # (Python's own rule since 3.10; said here so that nothing on this PC can lower it)
         try:
             return ctx.wrap_socket(sock, server_hostname=self.remote_ip)
         except Exception:

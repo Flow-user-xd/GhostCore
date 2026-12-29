@@ -1,5 +1,27 @@
 # Changelog
 
+## Wave 5, after round 6 - what a real PC and GitHub's security check showed (29 Dec 2026)
+
+The evening after round 6: a report from the user's PC, where all 148 checks (without a proxy) and all 162 (with one, kill switch on) had passed, and the first run of the security check.
+
+### Fixed
+
+- **A new service worker started 2 seconds late** in every profile, since part 4 of round 6. An ordinary browser needs about 0.02 seconds, and so does a profile again. The browser reports such a worker twice and starts it when both reports are answered; GhostCore
+  waited with the second answer for a result that only comes after the start. All checks passed, because a start was only called late above 3 seconds. The check compares with the ordinary browser of the same PC now, and fails at one second more.
+- **The user name of a proxy could stay readable on the disk.** Round 6 began to seal user names as passwords have always been. A list from before, with its password sealed and its user name not, was meant to be brought up to date at the next start.
+  Instead GhostCore took its own work for a mistake, left the file as it was, and wrote "Could not seal proxies.json" into the log. The password was sealed all the time. The older copies (`.bak.1`, `.bak.2`, `backups/`) are brought up to date now too.
+- **A key is sealed or not stored.** If Windows' own encryption failed at that very moment, the key of the automatic backup, or of an open profile with a password, was written readable. Now it is tried once more, and then the person is told.
+- Said explicitly, though Python did it already: TLS 1.2 is the least for a proxy that is spoken to encrypted.
+
+### GitHub's security check
+
+- It found six places. Three are changed (the TLS version, a fingerprint kept in memory, an address on a test page). Three stay, with the reasons in SECURITY.md.
+
+### Tests
+
+- `test_supervisor_service_worker`: its stand-in for the browser was content with one answer, the real one waits for both. `test_secure_store`: half sealed files, all copies of all lists, keys that cannot be sealed. `test_probe_service_worker_check`: a wait of
+  two seconds fails. All of them fail with the version before.
+
 ## Wave 5, round 6, part 6 - scripts, GitHub, order in the code, Hindi (29 Dec 2026)
 
 Nos. 45, 48, 47, 19, 28, 18 and the rest of 43 of the improvement list. Only no. 49 (one .exe) is left, on purpose.

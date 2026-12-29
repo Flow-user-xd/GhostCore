@@ -24,7 +24,7 @@ function ok(p) { return p.then(() => 'ok', e => 'err:' + String(e).slice(0, 60))
     ok(fetch('http://localhost:LOCAL_PORT/name', { mode: 'no-cors' })),
     new Promise(r => { const i = new Image(); i.onload = () => r('ok'); i.onerror = () => r('err'); i.src = `http://${own}/img.png`; }),
     new Promise(r => { try { const s = new WebSocket(`ws://${own}/ws`); s.onopen = () => r('open'); s.onerror = () => r('err'); } catch (e) { r('err'); } }),
-    new Promise(r => { const f = document.createElement('iframe'); f.onload = () => r('done'); f.src = `http://${own}/frame`; document.documentElement.append(f); })
+    new Promise(r => { const f = document.createElement('iframe'); f.onload = () => r('done'); f.src = `${location.protocol}//${own}/frame`; document.documentElement.append(f); })
   ])]);
   const cands = [];
   try {

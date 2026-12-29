@@ -85,7 +85,11 @@ class AutoBackup:
     def _note(self, known, **news):
         known = dict(known, **news)
         text = lambda b: base64.b64encode(b).decode('ascii')
-        self._store.write({'folder': known['folder'], 'salt': text(known['salt']), 'rounds': known['rounds'], 'key': secure_store.protect_secret(text(known['key'])),
+        try:
+            key = secure_store.seal_key(text(known['key']))
+        except secure_store.CannotSeal as e:
+            raise BackupError(str(e)) from None
+        self._store.write({'folder': known['folder'], 'salt': text(known['salt']), 'rounds': known['rounds'], 'key': key,
                            'last': known['last'], 'problem': known['problem']}, backups=False)
         return known
 

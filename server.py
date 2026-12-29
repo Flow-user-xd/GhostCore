@@ -1113,12 +1113,22 @@ def hand_over(open_browser=True):
     return False
 
 
+def _with_its_copies(path):
+    """A stored list, its rolling backups and its daily copies (store.py)."""
+    folder, name = os.path.join(os.path.dirname(path), store_mod.DAILY_FOLDER), re.compile(re.escape(os.path.basename(path)[:-len('.json')]) + r'-\d{4}-\d\d-\d\d\.json')
+    try:
+        daily = [os.path.join(folder, n) for n in sorted(os.listdir(folder)) if name.fullmatch(n)]
+    except OSError:
+        daily = []
+    return [path, *(path + suffix for suffix in store_mod.BACKUP_SUFFIXES), *daily]
+
+
 def _seal_stored_passwords():
     ok = secure_store.is_available()
     if not ok and sys.platform == 'win32':
         time.sleep(secure_store._RETRY_AFTER + 0.2)        # one bad moment at start-up must not switch encryption off
         ok = secure_store.is_available()
-    for path in (PROFILES_FILE, PROXIES_FILE, PROFILES_FILE + '.bak', PROXIES_FILE + '.bak', BIN_FILE):
+    for path in [p for stored in (PROFILES_FILE, PROXIES_FILE, BIN_FILE) for p in _with_its_copies(stored)]:
         if secure_store.migrate_file(path, logger) == 'failed':
             logger.warning(f"[Secrets] Could not seal {os.path.basename(path)}; it was left unchanged.")
     if ok:

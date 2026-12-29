@@ -14,7 +14,6 @@ the answer describes the exit address and the proxy's own address never leaves t
 No credential is logged or returned by anything in this module.
 """
 import base64
-import hashlib
 import http.client
 import json
 import os
@@ -85,9 +84,8 @@ def lookup_urls():
 
 
 def _cache_key(ptype, ip, port, user, password):
-    # hashed so a credential never sits in a readable dict key
-    raw = '\x00'.join(str(x) for x in (ptype, ip, port, user, password))
-    return hashlib.sha256(raw.encode('utf-8', 'replace')).hexdigest()
+    # (only for the memory of this run: Python's own hash, which is another one at every start, so nothing can be worked out from it)
+    return hash(tuple(str(x) for x in (ptype, ip, port, user, password)))
 
 
 def fetch_json_via_bridge(bridge_port, url, timeout=6.0, bridge_secret=''):

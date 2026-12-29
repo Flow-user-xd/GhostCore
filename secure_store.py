@@ -182,6 +182,23 @@ def protect_secret(value):
         return value
 
 
+class CannotSeal(OSError):
+    """Windows did not encrypt something that must never lie on the disk in plain text."""
+
+
+def seal_key(value):
+    """Like protect_secret, for the keys GhostCore keeps for itself (the automatic backup, an open profile with a password): sealed, or not stored at all.  A proxy login that
+    cannot be sealed stays readable, because it would be lost otherwise; a key is made from a password somebody knows, so it can be asked for again.  Where Windows' encryption
+    does not exist (only tests run there) nothing is refused."""
+    for wait in (0, _RETRY_AFTER + 0.2):
+        if wait:
+            time.sleep(wait)                      # one bad moment is not the end
+        sealed = protect_secret(value)
+        if is_protected(sealed) or sys.platform != 'win32':
+            return sealed
+    raise CannotSeal('Windows could not encrypt a key just now, so nothing was stored. Please try again.')
+
+
 def reveal_secret(value):
     """Sealed string -> plain text. Plain text passes through; undecryptable values stay unchanged."""
     if not is_protected(value):
@@ -235,11 +252,23 @@ def count_plaintext(data) -> int:
     return n
 
 
+def _only_sealed(before, after, secret=False) -> bool:
+    """Is the only difference that plain logins are sealed now, and does each of them open again to what it was?  A value that was sealed before
+    (the password, by a version that did not seal user names yet; or on another PC, so that it cannot be opened here) has to be the very same text."""
+    if isinstance(before, dict):
+        return isinstance(after, dict) and before.keys() == after.keys() and all(_only_sealed(v, after[k], k in _SECRET_KEYS) for k, v in before.items())
+    if isinstance(before, list):
+        return isinstance(after, list) and len(before) == len(after) and all(map(_only_sealed, before, after))
+    if secret and isinstance(before, str) and before != '' and not is_protected(before):
+        return is_protected(after) and reveal_secret(after) == before
+    return type(before) is type(after) and before == after
+
+
 def migrate_file(path, logger=None) -> str:
     """Seal plain-text logins in one JSON file. Returns 'migrated', 'clean', 'skipped' or 'failed'.
 
-    The new file is re-read and compared with the original (after decrypting) before it replaces
-    the old one, so a failure at any step leaves the original untouched.
+    The new file is re-read and compared with the original before it replaces the old one, so a
+    failure at any step leaves the original untouched.
     """
     def log(msg):
         if logger:
@@ -262,8 +291,8 @@ def migrate_file(path, logger=None) -> str:
         with open(tmp, 'w', encoding='utf-8') as f:
             json.dump(sealed, f, indent=2)
         with open(tmp, 'r', encoding='utf-8') as f:
-            check = reveal_all(json.load(f))
-        if check != original:
+            written = json.load(f)
+        if not _only_sealed(original, written):
             os.remove(tmp)
             return 'failed'
         os.replace(tmp, path)

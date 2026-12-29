@@ -240,7 +240,7 @@ GhostCore holds proxy logins and session cookies, so the dashboard is hardened o
 - **Input validation**: profile ids, request sizes, start pages (http / https only), command lines and `.bat` files (no `shell=True` anywhere), extension archives (size limits), and extension folders on
   other computers (refused: Windows would send your account's password hash there).
 - **Secrets at rest.** The password, the user name and the link for a new address of every proxy are sealed with **Windows DPAPI** (bound to your Windows account) and verified by a round trip before they replace the plain text; anything that cannot be
-  sealed stays readable rather than being lost. This protects files at rest — backups, cloud-sync folders, copied folders, accidental commits. It does **not** protect against malware already running as you.
+  sealed stays readable rather than being lost. (Not so the keys GhostCore keeps for itself, for the automatic backup and for an open profile with a password: sealed, or not stored.) This protects files at rest — backups, cloud-sync folders, copied folders, accidental commits. It does **not** protect against malware already running as you.
   A list that comes from another PC or another Windows account cannot be opened: GhostCore says so and asks for the login again, instead of sending something senseless to the proxy.
 - **Extensions.** One from the Chrome Web Store is only used when it is signed with the key that belongs to its id. What it may do is shown before it is added, and again when a newer version wants more. It can still do all of that: an
   extension that may read all websites can read your logins. One with the right to change the proxy could send a profile around its proxy; the kill switch prevents that.

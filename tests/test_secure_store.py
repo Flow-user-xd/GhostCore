@@ -103,6 +103,80 @@ class SecureStoreTests(unittest.TestCase):
             self.assertEqual(ss.migrate_file(path), 'clean')
             self.assertFalse(os.path.exists(path + '.migrating'))
 
+    def test_a_key_is_sealed_or_not_stored(self):
+        """Found by GitHub's security check on 2026-12-29: when Windows' encryption failed at that moment, the key of the automatic backup was written in plain text."""
+        self.assertTrue(ss.is_protected(ss.seal_key('a-key')))
+        self.assertEqual(ss.reveal_secret(ss.seal_key('a-key')), 'a-key')
+        with mock.patch.object(ss, '_RETRY_AFTER', 0), mock.patch.object(ss.time, 'sleep') as slept:
+            ss._set_backend_for_tests(BrokenBackend())
+            with mock.patch.object(ss.sys, 'platform', 'win32'), self.assertRaises(ss.CannotSeal) as e:
+                ss.seal_key('another-key')
+            self.assertNotIn('another-key', str(e.exception))
+            self.assertEqual(slept.call_count, 1, 'a second try, after a moment')
+            with mock.patch.object(ss.sys, 'platform', 'linux'):
+                self.assertEqual(ss.seal_key('another-key'), 'another-key')
+
+    def test_nobody_stores_a_key_that_could_not_be_sealed(self):
+        import auto_backup
+        import vault
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ss, 'protect_secret', lambda value: value), mock.patch.object(ss.sys, 'platform', 'win32'), mock.patch.object(ss.time, 'sleep'):
+            backup = auto_backup.AutoBackup(os.path.join(d, 'auto_backup.json'), lambda: {}, [])
+            with self.assertRaises(auto_backup.BackupError):
+                backup._note({'folder': d, 'salt': b's', 'rounds': 1, 'key': b'k' * 32, 'last': None, 'problem': None})
+            with self.assertRaises(OSError):
+                vault.Vaults(d, lambda text: None)._hold('p-1', {'rounds': 1, 'salt': '', 'key': ''}, b'k' * 32)
+            self.assertEqual(os.listdir(d), [])
+
+    def test_a_file_that_is_half_sealed(self):
+        """Found 2026-12-29 on the user's PC: the password was sealed by a version that did not seal user names yet.  Compared with its opened self the file looked changed,
+        so it was left alone at every start, with the user name in plain text."""
+        with tempfile.TemporaryDirectory() as d:
+            path, sealed, foreign = os.path.join(d, 'proxies.json'), ss.protect_secret('pw-1'), ss.PREFIX + 'AAAA'
+            original = [{'id': 'px-1', 'username': 'name', 'password': sealed, 'latency': 90}, {'id': 'px-2', 'username': 'n2', 'password': foreign, 'rotateUrl': 'https://x.example/new'}, {'id': 'px-3', 'username': '', 'password': ''}]
+            with open(path, 'w', encoding='utf-8') as f:
+                json.dump(original, f)
+            self.assertEqual(ss.migrate_file(path), 'migrated')
+            with open(path, encoding='utf-8') as f:
+                text = f.read()
+            rows = json.loads(text)
+            self.assertEqual([rows[0]['password'], rows[1]['password']], [sealed, foreign], 'what was sealed is the same text, also when it cannot be opened here')
+            for word in ('"name"', '"n2"', 'x.example'):
+                self.assertNotIn(word, text)
+            self.assertEqual([(r['id'], r['username'], r.get('rotateUrl')) for r in ss.load_json_revealed(path)], [('px-1', 'name', None), ('px-2', 'n2', 'https://x.example/new'), ('px-3', '', None)])
+            self.assertEqual((rows[0]['latency'], rows[2]), (90, original[2]))
+            self.assertEqual(ss.migrate_file(path), 'clean')
+
+    def test_only_a_file_that_opens_to_the_same_replaces_the_old_one(self):
+        before = [{'username': 'name', 'password': ss.protect_secret('pw'), 'port': '1080', 'n': [1, 2]}]
+        def after(**change):
+            return [dict(ss.protect_all(before)[0], **change)]
+        self.assertTrue(ss._only_sealed(before, after()))
+        for change in ({'username': 'name'}, {'username': ss.protect_secret('other')}, {'username': ss.PREFIX + 'AAAA'}, {'username': ''}, {'password': ss.protect_secret('pw2')}, {'password': 'pw'}, {'port': 1080}, {'n': [1]}, {'more': 1}):
+            self.assertFalse(ss._only_sealed(before, after(**change)), change)
+        self.assertFalse(ss._only_sealed(before, []))
+        self.assertFalse(ss._only_sealed([{'port': 1}], [{'port': True}]))
+
+    def test_the_start_of_ghostcore_seals_every_copy(self):
+        os.environ.setdefault('GHOSTCORE_API_TOKEN', 'unit-test-token-0123456789abcdef0123456789')
+        import server
+        with tempfile.TemporaryDirectory() as d:
+            os.mkdir(os.path.join(d, 'backups'))
+            names = ['proxies.json', 'proxies.json.bak', 'proxies.json.bak.1', 'proxies.json.bak.2', 'backups/proxies-2026-12-28.json', 'profiles.json', 'backups/profiles-2026-12-29.json', 'recycle_bin.json']
+            others = ['backups/proxies-notes.json', 'backups/settings-2026-12-29.json']
+            for n in names + others:
+                with open(os.path.join(d, n), 'w', encoding='utf-8') as f:
+                    json.dump([{'username': 'somebody', 'password': ss.protect_secret('pw')}], f)
+            with mock.patch.multiple(server, PROFILES_FILE=os.path.join(d, 'profiles.json'), PROXIES_FILE=os.path.join(d, 'proxies.json'), BIN_FILE=os.path.join(d, 'recycle_bin.json')), \
+                    self.assertLogs('GhostCore', 'INFO') as said:
+                server._seal_stored_passwords()
+            plain = []
+            for n in names + others:
+                with open(os.path.join(d, n), encoding='utf-8') as f:
+                    if 'somebody' in f.read():
+                        plain.append(n)
+            self.assertEqual(plain, others, 'only what is not one of these lists is left alone')
+            self.assertFalse([l for l in said.output if 'WARNING' in l], said.output)
+
     def test_migrate_failure_leaves_original(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, 'profiles.json')

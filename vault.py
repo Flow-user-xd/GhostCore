@@ -265,9 +265,9 @@ class Vaults:
             return None, None
 
     def _hold(self, pid, record, key):
-        path = self.path(pid, '.key')
+        path, sealed = self.path(pid, '.key'), secure_store.seal_key(_text(key))
         with open(path + '.new', 'w', encoding='utf-8') as f:
-            json.dump({'record': {k: record[k] for k in ('rounds', 'salt', 'key')}, 'key': secure_store.protect_secret(_text(key))}, f)
+            json.dump({'record': {k: record[k] for k in ('rounds', 'salt', 'key')}, 'key': sealed}, f)
             f.flush()
             os.fsync(f.fileno())
         _again(os.replace, path + '.new', path)

@@ -38,7 +38,8 @@ CONTEXTS = ('iframe_sync', 'iframe_srcdoc_sandbox', 'iframe_sandbox_opaque', 'if
 
 
 NEW_TAB_LIMIT_MS = 3000                # allowed on top of the untouched browser's time (a profile that waited for answers took 50 s)
-SERVICE_START_LIMIT_MS = 3000          # an untouched browser answers in 200 - 1400 ms; the late start of fix 19's bug was about 8000 ms
+SERVICE_START_LIMIT_MS = 3000          # an untouched browser answers in 20 - 1400 ms; the late start of fix 19's bug was about 8000 ms
+SERVICE_START_EXTRA_MS = 1000          # ... and this much more than the untouched browser of the same PC: a wait of 2000 ms passed the first limit for a day (29 Dec 2026)
 
 
 RTC_NAME = re.compile(r'^(webkitRTC|RTC)')
@@ -260,7 +261,9 @@ def judge(native, ghost, exp):
     if isinstance(ss, dict) and isinstance(ss.get('replyMs'), (int, float)):
         nat = ('untouched browser: %s ms%s' % (sn.get('replyMs'), '' if sn.get('cold') else ' (not a first start)')) if isinstance(sn, dict) and sn.get('replyMs') is not None else 'untouched browser: not measured'
         if ss.get('cold'):
-            ck('a new service worker answers within 3 s of registering (CreepJS gives up after 4 s)', ss['replyMs'] < SERVICE_START_LIMIT_MS, 'took %s ms (%s)' % (ss['replyMs'], nat))
+            ordinary = sn['replyMs'] if isinstance(sn, dict) and sn.get('cold') and isinstance(sn.get('replyMs'), (int, float)) else None
+            ck('a new service worker answers about as soon as in an ordinary browser (a page can measure it, and CreepJS gives up after 4 s)',
+               ss['replyMs'] < (SERVICE_START_LIMIT_MS if ordinary is None else min(SERVICE_START_LIMIT_MS, ordinary + SERVICE_START_EXTRA_MS)), 'took %s ms (%s)' % (ss['replyMs'], nat))
         else:
             info('service worker timing (the worker existed already, so this is not a first start)', '%s ms, %s' % (ss['replyMs'], nat))
         ck('the service worker that answers is a ServiceWorkerGlobalScope (not a shared-worker fallback)', 'ServiceWorkerGlobalScope' in str(ss.get('scope')), ss.get('scope'))

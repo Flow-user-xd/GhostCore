@@ -144,6 +144,7 @@ class CdpSupervisor:
         self._types = {}
         self._origins = {}               # targetId -> {timeOrigin of each worker instance already configured}
         self._config_done = {}           # targetId -> Event set once its overrides are applied
+        self._on_its_way = {}            # targetId of a held service worker -> Event set once its settings and its go-ahead are written (not answered)
         self._live = {}                  # targetId -> sessionId of the session that configured it (only while alive)
         self._sessions = {}              # sessionId -> (targetId, type) for every attached session
         self._parents = {}               # sessionId -> the session it was attached from (None: the browser itself)
@@ -315,7 +316,7 @@ class CdpSupervisor:
         self._ws = ws
         self._pending = {}
         self._handled = set()
-        for known in (self._live, self._sessions, self._config_done, self._origins, self._parents, self._urls):
+        for known in (self._live, self._sessions, self._config_done, self._on_its_way, self._origins, self._parents, self._urls):
             known.clear()
         self._voices = asyncio.Event()
         reader, sleep = asyncio.ensure_future(self._reader(ws)), self._spawn(self._let_workers_sleep())
@@ -435,7 +436,8 @@ class CdpSupervisor:
                 if info.get("type") == "page" and not info.get("attached"):
                     self._spawn(self._attach(info["targetId"]))
 
-    async def _send(self, session_id, method, params=None, timeout=10):
+    async def _send(self, session_id, method, params=None, timeout=10, written=None):
+        """Ask the browser something and wait for its answer.  `written`: an Event that says when the question itself is out."""
         mid = self._ws.number()
         fut = asyncio.get_running_loop().create_future()
         self._pending[mid] = fut
@@ -443,11 +445,13 @@ class CdpSupervisor:
         if session_id:
             payload["sessionId"] = session_id
         await self._ws.send(payload)
+        if written is not None:
+            written.set()
         return await asyncio.wait_for(fut, timeout)
 
-    async def _try(self, sid, method, params=None):
+    async def _try(self, sid, method, params=None, written=None):
         try:
-            return await self._send(sid, method, params)
+            return await self._send(sid, method, params, written=written)
         except Exception as e:
             self.stats["errors"] += 1
             if self.trace is not None:
@@ -476,7 +480,9 @@ class CdpSupervisor:
         if tid and tid in self._live:
             # A second session on a target we already configure: wait until that is finished, then just let it run
             # (resuming earlier would start the page / worker before the overrides are in place).
-            done = self._config_done.get(tid)
+            # A new service worker starts when EVERY session has said go, and only then answers the first one.  Waiting for that answer here cost it 2 seconds at each first start (found 29 Dec
+            # 2026 in the report of a real PC; an ordinary browser needs 20 ms).  What counts is that the settings are on their way before this go-ahead: the browser keeps the order.
+            done = self._on_its_way.get(tid) if held_service_worker else self._config_done.get(tid)
             if done is not None:
                 try:
                     # (a page that waits for every session's go-ahead may not have answered the first one yet, see _configure_page: do not make it wait for that)
@@ -491,6 +497,8 @@ class CdpSupervisor:
         if tid:
             self._live[tid] = sid
             self._config_done[tid] = asyncio.Event()
+            if held_service_worker:
+                self._on_its_way[tid] = asyncio.Event()
         try:
             if ttype == "service_worker" and self.s.get("extension_worker") and (info.get("url") or "").startswith("chrome-extension://") and info["url"].endswith("/" + self.s["extension_worker"]):
                 self._spawn(self._wait_for_voices(sid))
@@ -504,7 +512,7 @@ class CdpSupervisor:
                 await self._try(sid, "Target.setAutoAttach", AUTO_ATTACH)
             if is_worker:
                 waiting = waiting and not held_service_worker
-                await self._worker_overrides(sid, held_service_worker)
+                await self._worker_overrides(sid, held_service_worker, self._on_its_way.get(tid))
                 self.stats["workers"] += 1
         finally:
             if waiting:
@@ -611,6 +619,7 @@ class CdpSupervisor:
         if tid and self._live.get(tid) == sid:
             del self._live[tid]
             self._config_done.pop(tid, None)
+            self._on_its_way.pop(tid, None)
             self._origins.pop(tid, None)
         self._types.pop(sid, None)
         # Chromium keeps timezone / locale overrides per renderer process and drops them when the session that
@@ -705,9 +714,10 @@ class CdpSupervisor:
             }))
         return calls
 
-    async def _worker_overrides(self, sid, go_on=False):
+    async def _worker_overrides(self, sid, go_on=False, written=None):
         """Apply everything to a worker in ONE burst (commands are queued back to back, not awaited one by one), the shim first.
-        `go_on`: a held service worker, whose go-ahead belongs into the burst (see _on_attached).  Dedicated and shared workers answer while they are held and get theirs afterwards."""
+        `go_on`: a held service worker, whose go-ahead belongs into the burst (see _on_attached).  Dedicated and shared workers answer while they are held and get theirs afterwards.
+        `written`: set as soon as all of it is sent; the answers of a held one can take longer."""
         s = self.s
         jobs = []
         if s.get("worker_shim"):
@@ -722,7 +732,7 @@ class CdpSupervisor:
         if s.get("locale"):
             jobs.append(self._try(sid, "Emulation.setLocaleOverride", {"locale": s["locale"]}))
         if go_on:
-            jobs.append(self._try(sid, "Runtime.runIfWaitingForDebugger"))
+            jobs.append(self._try(sid, "Runtime.runIfWaitingForDebugger", written=written))          # (the last one: each writes its command before it waits, in this order)
         if jobs:
             await asyncio.gather(*jobs)
         if s.get("worker_shim"):
